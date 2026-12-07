@@ -38,6 +38,23 @@
 //! 4. `recab settings reset` of the edited file; restart: `/etc` shows the
 //!    file the root ships.
 //!
+//! The account race (in step 2). On AcornOS, whose `passwd` and `adduser` are
+//! BusyBox's, BusyBox changes `msacct`'s password and adds users while Recipe
+//! adds one system account in each of several changes: those are the tools
+//! that take the `<file>+` locks Recipe's account write waits for. The
+//! writers' counts of users made and `passwd` runs that worked must grow
+//! across each change, and the loop must still be running after the last one:
+//! a loop that ended early cannot stand behind the evidence. Once the writers
+//! stop, no `/etc/<file>+` is left, every user BusyBox's `adduser` made is
+//! still in the running `/etc/passwd`, and every account the changes added is
+//! in the running `/etc` and in the other root's own `/etc` with the same uid,
+//! gid and a shadow line. One more change declares all of them again: that
+//! adds back an account a BusyBox writer wrote over from the copy it read
+//! before Recipe renamed the file (the remaining risk stated at
+//! `write_running_accounts`, `tools/recipe/src/system.rs`). A system whose
+//! `passwd` and `adduser` are not both BusyBox's does not run the race, and
+//! the evidence says so.
+//!
 //! This module also holds the local release channel the other update
 //! scenarios of topic 01 serve.
 
@@ -57,7 +74,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::guest_shell::host_address;
 use super::machine_state::{BOOTED, Machine, SETTINGS_DIR, Settings, Sys, require_mode, retired_present};
@@ -78,6 +95,23 @@ const ACCOUNT: &str = "msacct";
 const OWNED: &str = "usr/share/machine-state/owned";
 /// The setting saved between `recab update` and the restart.
 const LATE: &str = "/etc/machine-state-late";
+
+/// The account race's files in the guest (step 2).
+const RACE_DIR: &str = "/run/ms-race";
+const RACE_STOP: &str = "/run/ms-race.stop";
+const RACE_DONE: &str = "/run/ms-race.done";
+const RACE_ADDED: &str = "/run/ms-race.added";
+const RACE_PASSED: &str = "/run/ms-race.passed";
+const RACE_LOG: &str = "/run/ms-race.log";
+/// The password the BusyBox `passwd` runs give the Recipe-created account.
+const RACE_PASSWORD: &str = "ms-race-pass-1";
+/// The changes that run with the BusyBox writers going (versions 1.0 to
+/// `1.<n-1>`, adding `msrace0` to `msrace<n-1>`), and then the one that
+/// declares every account again.
+const RACE_ROUNDS: usize = 4;
+/// The most users the BusyBox writers add: enough to keep them changing the
+/// account files for about 40 s, and small enough that the files stay small.
+const RACE_USERS: u32 = 800;
 
 /// Run a host program; its standard output, or the facts when it fails.
 pub(super) fn host(program: &str, args: &[&str], stdout: Option<&Path>) -> Result<Vec<u8>> {
@@ -452,6 +486,229 @@ fn hidden_paths(list: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Whether this system's `passwd` and `adduser` both resolve into BusyBox.
+/// Those two are the account tools that take the `<file>+` locks Recipe's
+/// account write waits for (AcornOS); LevitateOS's shadow-utils take
+/// `/etc/.pwd.lock` instead, so the race means nothing there.
+fn busybox_accounts(sys: &mut Sys) -> Result<bool> {
+    let found = sys.probe(
+        "for t in passwd adduser; do p=$(command -v \"$t\" 2>/dev/null) || continue; readlink -f \"$p\" 2>/dev/null; done | grep -c busybox",
+    )?;
+    Ok(found.trim() == "2")
+}
+
+/// The BusyBox writers of the account race: `adduser` makes one user (with
+/// the uid it names) and `passwd` changes the Recipe-created account's
+/// password, one after the other, until `RACE_STOP` exists, with 50 ms
+/// between rounds so they keep running through the Recipe changes. It writes
+/// the users it made, the `passwd` runs that worked, and its count into
+/// `RACE_ADDED`, `RACE_PASSED` and `RACE_DONE`.
+fn race_script() -> String {
+    format!(
+        r#"#!/bin/sh
+pw='{RACE_PASSWORD}'
+i=0
+while [ ! -e {RACE_STOP} ] && [ "$i" -lt {RACE_USERS} ]; do
+    i=$((i+1))
+    if adduser -D -H -u $((2000 + i)) -s /bin/sh "msracer$i" >/dev/null 2>&1; then
+        echo "msracer$i" >> {RACE_ADDED}
+        if printf '%s\n%s\n' "$pw" "$pw" | passwd {ACCOUNT} >/dev/null 2>&1; then
+            echo "msracer$i" >> {RACE_PASSED}
+        fi
+    fi
+    sleep 0.05
+done
+echo "$i" > {RACE_DONE}
+"#
+    )
+}
+
+/// The race's Recipe: a system tree whose `usr/lib/sysusers.d` file declares
+/// `names` (one account each), at `version`.
+fn race_recipe(version: &str, names: &[String]) -> String {
+    let lines: String = names
+        .iter()
+        .map(|name| format!("u {name} - machine-state-race / /sbin/nologin\\n"))
+        .collect();
+    format!(
+        "const RECIPE_API = 1;\n\
+         const NEEDS = #{{ outputs: #{{ system: \"directory\" }} }};\n\
+         const PACKAGE = #{{ name: \"msrace\", version: \"{version}\", description: \"machine-state-update account race fixture\" }};\n\
+         fn build(src, out) {{\n\
+             mkdir(out + \"/usr/lib/sysusers.d\");\n\
+             write_file(out + \"/usr/lib/sysusers.d/msrace.conf\", \"{lines}\");\n\
+         }}\n"
+    )
+}
+
+/// Write `text` to `path` in the guest, as is.
+fn write_guest(sys: &mut Sys, path: &str, text: &str) -> Result<()> {
+    sys.sh(&format!(
+        "printf '%s' {} | base64 -d > {path}",
+        shell_quote(&STANDARD.encode(text))
+    ))
+    .with_context(|| format!("writing {path} in the guest"))?;
+    Ok(())
+}
+
+/// Wait (until `within` has passed on this host) for `path` to exist in the
+/// guest. The deadline, not a count of probes, bounds the wait: each probe may
+/// take its whole [`Budget::Command`], so counting probes would let one slow
+/// probe stretch the wait far past the time the message names.
+fn wait_for_file(sys: &mut Sys, path: &str, within: Duration) -> Result<bool> {
+    let deadline = Instant::now() + within;
+    loop {
+        if !sys.probe(&format!("test -e {path} && echo yes"))?.is_empty() {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Lines in the race's two record files (`RACE_ADDED`, `RACE_PASSED`), 0 while
+/// a file is not there yet.
+fn race_counts(sys: &mut Sys) -> Result<(u32, u32)> {
+    let count = |sys: &mut Sys, path: &str| -> Result<u32> {
+        let out = sys.probe(&format!("wc -l < {path} 2>/dev/null"))?;
+        Ok(out.trim().parse::<u32>().unwrap_or(0))
+    };
+    Ok((count(sys, RACE_ADDED)?, count(sys, RACE_PASSED)?))
+}
+
+/// The `uid:gid` of `name`'s line in the account file `file`, or nothing.
+fn passwd_ids(sys: &mut Sys, file: &str, name: &str) -> Result<String> {
+    sys.probe(&format!("grep '^{name}:' {file} | cut -d: -f3,4"))
+}
+
+/// Step 2's account race: BusyBox's `passwd` and `adduser` against Recipe's
+/// write of system accounts, on the AcornOS BusyBox path. Returns what it
+/// found, for the evidence.
+fn account_race(sys: &mut Sys) -> Result<String> {
+    let other = recab::OTHER_MOUNT;
+    let recipe = format!("{RACE_DIR}/msrace.rhai");
+    sys.sh(&format!(
+        "rm -rf {RACE_DIR} {RACE_STOP} {RACE_DONE} {RACE_ADDED} {RACE_PASSED} {RACE_LOG} && mkdir -p {RACE_DIR} && command -v base64 >/dev/null"
+    ))
+    .context("preparing the account race's folder (the scenario writes its files with base64)")?;
+    write_guest(sys, &format!("{RACE_DIR}/race.sh"), &race_script())?;
+    sys.sh(&format!("chmod 0755 {RACE_DIR}/race.sh"))?;
+    sys.sh(&format!(
+        "setsid sh {RACE_DIR}/race.sh </dev/null >{RACE_LOG} 2>&1 &"
+    ))
+    .context("starting the BusyBox account writers")?;
+
+    // Each change adds one more account while the writers change the files.
+    // For the evidence to say the changes ran against live writers, the
+    // writers' output must grow across every round, not merely exist by the
+    // end: a loop that ended early would leave the last changes unraced.
+    let mut seen = race_counts(sys)?;
+    for round in 0..RACE_ROUNDS {
+        let names: Vec<String> = (0..=round).map(|k| format!("msrace{k}")).collect();
+        write_guest(sys, &recipe, &race_recipe(&format!("1.{round}"), &names))?;
+        let verb = if round == 0 { "install" } else { "update" };
+        sys.ok(&format!("recipe --system --recipes-path {RACE_DIR} {verb} msrace 2>&1"), Budget::Stage)
+            .with_context(|| {
+                format!("the account race's `recipe --system {verb} msrace` (round {round})")
+            })?;
+        let now = race_counts(sys)?;
+        ensure!(
+            now.0 > seen.0,
+            "the BusyBox adduser loop made no user while round {round}'s system change ran ({} users recorded before it, {} after), so that change ran without a live BusyBox writer (watch {RACE_LOG})",
+            seen.0,
+            now.0
+        );
+        ensure!(
+            now.1 > seen.1,
+            "no BusyBox `passwd {ACCOUNT}` run worked while round {round}'s system change ran ({} recorded before it, {} after), so that change ran without a live BusyBox writer (watch {RACE_LOG})",
+            seen.1,
+            now.1
+        );
+        seen = now;
+    }
+    ensure!(
+        sys.probe(&format!("test -e {RACE_DONE} && echo yes"))?.is_empty(),
+        "the BusyBox account writers stopped on their own before the last of the {RACE_ROUNDS} system changes ended ({RACE_DONE} exists, and only {RACE_STOP} may end the loop), so not every change ran against a live writer (watch {RACE_LOG})"
+    );
+    sys.sh(&format!("touch {RACE_STOP}"))?;
+    ensure!(
+        wait_for_file(sys, RACE_DONE, Duration::from_secs(120))?,
+        "the BusyBox account writers did not stop within 2 minutes of {RACE_STOP} (watch {RACE_LOG})"
+    );
+
+    // Every account these changes made, in the change that makes them again:
+    // one BusyBox writer may have written over an account line with the copy
+    // it read before Recipe renamed the file (write_running_accounts states
+    // that risk); this change adds it back.
+    let mut all = vec![ACCOUNT.to_owned()];
+    all.extend((0..RACE_ROUNDS).map(|k| format!("msrace{k}")));
+    write_guest(sys, &recipe, &race_recipe("2.0", &all))?;
+    sys.ok(&format!("recipe --system --recipes-path {RACE_DIR} update msrace 2>&1"), Budget::Stage)
+        .context("the account race's change that declares every account again")?;
+
+    // No stale BusyBox lock.
+    let locks = sys.probe("ls -1 /etc/passwd+ /etc/group+ /etc/shadow+ /etc/gshadow+ 2>/dev/null")?;
+    ensure!(
+        locks.is_empty(),
+        "after the account race, stale BusyBox account locks are left in /etc: {locks}. A passwd or adduser that ended badly, or a system change, left them, and nothing removes them; if no passwd or adduser is running, remove them and rerun"
+    );
+
+    // No user BusyBox made was lost.
+    let added = sys.probe(&format!("cat {RACE_ADDED}"))?;
+    let users: Vec<&str> = added.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    ensure!(
+        !users.is_empty(),
+        "the BusyBox adduser loop added no user while the system changes ran, so the race was not exercised (watch {RACE_LOG})"
+    );
+    let passed = sys.probe(&format!("wc -l < {RACE_PASSED}"))?;
+    ensure!(
+        passed.trim().parse::<u32>().unwrap_or(0) > 0,
+        "no BusyBox `passwd {ACCOUNT}` run succeeded during the race, so that half was not exercised (watch {RACE_LOG})"
+    );
+    let lost = sys.probe(&format!(
+        "while IFS= read -r u; do grep -q \"^$u:\" /etc/passwd || echo \"$u\"; done < {RACE_ADDED}"
+    ))?;
+    ensure!(
+        lost.trim().is_empty(),
+        "the account race lost these users BusyBox adduser made, which are not in the running /etc/passwd any more: {}. A user adduser reported as made stays in the account files",
+        lost.split_whitespace().collect::<Vec<_>>().join(", ")
+    );
+
+    // Every account the changes added is in both places with one id.
+    for name in &all {
+        let running = passwd_ids(sys, "/etc/passwd", name)?;
+        ensure!(
+            !running.is_empty(),
+            "after the account race and the change that declares every account again, {name} is missing from the running /etc/passwd"
+        );
+        let own = passwd_ids(sys, &format!("{other}/etc/passwd"), name)?;
+        ensure!(
+            running == own,
+            "{name} is uid:gid {running} in the running /etc/passwd and {own} in the other root's own {other}/etc/passwd; a system change gives an account the same id in both"
+        );
+        let group = sys.probe(&format!("grep '^{name}:' /etc/group | cut -d: -f3"))?;
+        let own_group = sys.probe(&format!("grep '^{name}:' {other}/etc/group | cut -d: -f3"))?;
+        ensure!(
+            !group.is_empty() && group == own_group,
+            "the group {name} has gid {group} in the running /etc/group and {own_group} in {other}/etc/group; a system change gives an account the same group id in both"
+        );
+        let shadow = sys.probe(&format!("grep -c '^{name}:' /etc/shadow"))?;
+        let own_shadow = sys.probe(&format!("grep -c '^{name}:' {other}/etc/shadow"))?;
+        ensure!(
+            shadow.trim() == "1" && own_shadow.trim() == "1",
+            "{name} has shadow lines {shadow} in the running /etc/shadow and {own_shadow} in {other}/etc/shadow; an account a change makes has one in both files"
+        );
+    }
+
+    Ok(format!(
+        "BusyBox adduser made {} users and {passed} `passwd {ACCOUNT}` runs worked while {RACE_ROUNDS} system changes each added an account; no user was lost, no /etc/<file>+ was left, and {} have the same uid, gid and a shadow line in the running and the other root's own account files",
+        users.len(),
+        all.join(", ")
+    ))
+}
+
 pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path) -> Result<String> {
     require_mode(install, InstallMode::Ab, ScenarioId::MachineStateUpdate)?;
     let mut machine = Machine::new(h, install, ScenarioId::MachineStateUpdate, run_dir)?;
@@ -525,6 +782,17 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
         "/{OWNED} is owned by uid {owner}; {ACCOUNT} has id {running} (the base asked for {})",
         next.account_id
     );
+    // The account race: BusyBox changes accounts while four changes add one
+    // each (AcornOS's account tools).
+    let race = if busybox_accounts(&mut sys)? {
+        Some(account_race(&mut sys)?)
+    } else {
+        None
+    };
+    let race_note = race.map_or_else(
+        || ". This system's passwd and adduser are not both BusyBox's, so the BusyBox account race did not run".to_owned(),
+        |race| format!("; the BusyBox account race: {race}"),
+    );
     let text = sys.probe(&format!("cat {untouched}"))?;
     ensure!(text.contains(&next.marker), "{untouched}, which the user never touched, is not the file release {} ships", next.serial);
     let text = sys.probe(&format!("cat {edited}"))?;
@@ -594,7 +862,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     sys.poweroff()?;
 
     Ok(format!(
-        "{} boots, /var clean at each: release {} (from {installed}) kept the settings ({}) and one saved after recab update; {ACCOUNT} has id {running} in the running and the root's own passwd and owns /{OWNED}; untouched {untouched} is the release's, edited {edited} the user's and listed by update and compare; no retired policy in the new root; restoring {saved} brought back the earlier settings and set the newer upper aside; reset showed the shipped file",
+        "{} boots, /var clean at each: release {} (from {installed}) kept the settings ({}) and one saved after recab update; {ACCOUNT} has id {running} in the running and the root's own passwd and owns /{OWNED}; untouched {untouched} is the release's, edited {edited} the user's and listed by update and compare; no retired policy in the new root; restoring {saved} brought back the earlier settings and set the newer upper aside; reset showed the shipped file{race_note}",
         machine.boots,
         next.serial,
         settings.describe(applied)

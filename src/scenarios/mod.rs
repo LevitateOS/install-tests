@@ -29,6 +29,7 @@ mod settings_fallback;
 mod desktop_session;
 mod settings_mutable;
 mod update;
+mod update_bridge;
 mod uefi;
 mod boot_other_no_efivars;
 mod esp_checks;
@@ -42,6 +43,7 @@ use crate::expect::{self, Evidence};
 use crate::guest;
 use crate::preflight::require_preflight;
 use crate::qemu::session::{self, Ssh, Vars, VmSpec};
+use crate::release_cache;
 use crate::qemu::{wait_installed_boot, wait_live_boot};
 use anyhow::{Context, Result, bail};
 use colored::Colorize;
@@ -327,9 +329,15 @@ pub fn run(
     scenarios: &[ScenarioId],
     options: &RunOptions,
 ) -> Result<Vec<(ScenarioId, Outcome)>> {
-    let boots = scenarios
-        .iter()
-        .any(|s| !matches!(s, ScenarioId::BuildPreflight | ScenarioId::BusyboxReproducible));
+    let boots = scenarios.iter().any(|s| {
+        !matches!(
+            s,
+            ScenarioId::BuildPreflight
+                | ScenarioId::BusyboxReproducible
+                | ScenarioId::ChannelTrust
+                | ScenarioId::ChannelCompat10
+        )
+    });
     let harness = Harness::new(repo, distro_id, options, boots)?;
     let mut outcomes = Vec::new();
     let mut install_failed = false;
@@ -379,6 +387,11 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
         let why = "login checks the login screen of a desktop install (--flavour desktop); a base install has none";
         eprintln!("{} {}: {why}", "[SKIP]".yellow(), scenario.title());
         return Err(Skipped(why.to_string()).into());
+    }
+    // Build the recupdate the channel-trust host scenario runs before the fingerprint is taken,
+    // so the binary digest is part of both the saved and the checked fingerprint.
+    if scenario == ScenarioId::ChannelTrust {
+        build_channel_recupdate(repo)?;
     }
     let fingerprint = scenario_input_fingerprint(variant, scenario, &inputs, h.install_mode)?;
 
@@ -465,6 +478,11 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
                 interrupted_change::run(h, inputs.install(scenario)?, inputs.iso(scenario)?, &run.dir)
             }
             ScenarioId::Update => update::run(h, inputs.iso(scenario)?, &run.dir),
+            ScenarioId::UpdateBridge => {
+                update_bridge::run(h, inputs.iso(scenario)?, &run.dir)
+            }
+            ScenarioId::ChannelTrust => run_channel_host(h, false, &run.dir),
+            ScenarioId::ChannelCompat10 => run_channel_host(h, true, &run.dir),
             ScenarioId::ReleaseMedia => release_media::run(h, inputs.iso(scenario)?, &run.dir),
             ScenarioId::BusyboxReproducible => {
                 busybox_reproducible::run(h, inputs.iso(scenario)?, &run.dir)
@@ -1036,6 +1054,70 @@ fn run_login(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<String
     Ok(format!("reclogin is the login screen on console 7; {evidence}"))
 }
 
+/// The recupdate binary `channel-trust` runs unless `--recupdate` names another one.
+fn channel_recupdate_bin(repo: &Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo.join("target"))
+        .join("debug/recupdate")
+}
+
+/// Build the recupdate this checkout's `channel-trust` scenario runs.
+fn build_channel_recupdate(repo: &Path) -> Result<()> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let build = std::process::Command::new(&cargo)
+        .args(["build", "-p", "recupdate"])
+        .current_dir(repo)
+        .output()
+        .context("running `cargo build -p recupdate` (the channel-trust scenario needs the recupdate this checkout builds)")?;
+    anyhow::ensure!(
+        build.status.success(),
+        "`cargo build -p recupdate` failed ({}):\n{}",
+        build.status,
+        String::from_utf8_lossy(&build.stderr)
+    );
+    Ok(())
+}
+
+/// The two channel-trust host scenarios (`src/bin/channel-trust.rs`): no VM and no root. They
+/// run in their own process. `trust` runs the recupdate this checkout builds (built before the
+/// fingerprint); `compat-1.0` runs the published `<os>-1` recupdate, which it downloads once
+/// into `.artifacts/releases-cache/`. The log is kept in the run folder.
+fn run_channel_host(h: &Harness, compat: bool, run_dir: &Path) -> Result<String> {
+    let repo = h.variant.repo_root.as_path();
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mode = if compat { "compat-1.0" } else { "trust" };
+    let mut command = std::process::Command::new(&cargo);
+    command
+        .args(["run", "--quiet", "-p", "install-tests", "--bin", "channel-trust", "--"])
+        .arg(mode)
+        .current_dir(repo);
+    if compat {
+        command.arg("--os").arg(&h.variant.contract.identity.os_id);
+    }
+    let output = command
+        .output()
+        .context("running the channel-trust host scenario; the checkout needs `cargo` on PATH")?;
+    let mut log = String::from_utf8_lossy(&output.stdout).into_owned();
+    log.push_str(&String::from_utf8_lossy(&output.stderr));
+    fs::write(run_dir.join(format!("{mode}.log")), &log)
+        .with_context(|| format!("writing the {mode} log"))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "the {mode} host checks failed ({}); the log is {}/{mode}.log:\n{log}",
+        output.status,
+        run_dir.display()
+    );
+    let summary = log
+        .lines()
+        .rev()
+        .find(|line| line.contains(" PASSED "))
+        .unwrap_or("every case passed")
+        .trim()
+        .to_owned();
+    Ok(summary)
+}
+
 /// The ISO of the latest successful release build of `product`, and its run.
 pub(crate) fn resolve_release(
     repo: &Path,
@@ -1234,6 +1316,32 @@ fn scenario_input_fingerprint(
     parts.push(format!("scenario:{scenario};flavour:{}", inputs.flavour));
     if scenario == ScenarioId::Update {
         parts.push(format!("from-release:{:?}", inputs.from_release));
+    }
+    if scenario == ScenarioId::ChannelTrust {
+        let recupdate = variant.repo_root.join("tools/recupdate");
+        parts.push(format!(
+            "recupdate-source:{:016x}",
+            content_hash(&[recupdate.join("src"), recupdate.join("Cargo.toml")])?
+        ));
+        let binary = channel_recupdate_bin(&variant.repo_root);
+        if binary.is_file() {
+            parts.push(format!("recupdate-binary:{}", artifact_digest(&binary)?));
+        }
+    }
+    if scenario == ScenarioId::ChannelCompat10 {
+        let published = release_cache::fetch(
+            &variant.repo_root,
+            &variant.contract.identity.os_id,
+            1,
+            release_cache::Want {
+                install: false,
+                base: true,
+            },
+        )?;
+        parts.push(format!(
+            "published-base:{}",
+            artifact_digest(&published.file("base")?)?
+        ));
     }
     if let Some(iso) = &inputs.iso {
         parts.push(format!(
@@ -1474,6 +1582,25 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "the old system's recab update or recupdate apply failed: update.log in the from-<serial> folder",
             "the base-move check could not run: recipe --system check-libraries is missing or failed (after-update.json)",
         ],
+        ScenarioId::UpdateBridge => &[
+            "the published 1.0 could not be downloaded from GitHub: run on a host with network access to LevitateOS/releases",
+            "the local 1.1 build is not newer than the published 1.0: raise release_serial and build the release",
+            "the release asset or bridge.json did not reach the old key: the 1.0 system must trust the manifest's signer, and the 1.1 base must carry the committed keys under usr/share/levitate/release-keys (distro/keys/release and the scenario's /run/bridge-keys)",
+            "the updated system did not follow a channel signed only by the new key: its key folder must hold that key after the update",
+            "the fetched release was not verified offline: recupdate must use the cached release and the remembered revocation list, not the channel (tools/recupdate/src/release.rs and apply.rs)",
+            "the old recab did not hand RECUPDATE_SKIP_REVOCATION_CHECK on, or the new recupdate did not refuse an unchecked revocation list: tools/recab/src/update.rs and tools/recupdate/src/trust.rs",
+            "a 1.1 install failed with the old key retired: the medium's release.json must be signed by the old key and the base must still trust old, new and root; after revocation the medium must be signed by the new key and install online or from a local parts folder",
+        ],
+        ScenarioId::ChannelTrust => &[
+            "the recupdate this checkout builds did not compile: cargo build -p recupdate",
+            "the published 1.0 recupdate could not be downloaded from LevitateOS/releases, or cannot run on this host: pass --old-recupdate PATH",
+            "the key folder, revocation list or channel got a rule wrong: tools/recupdate/src/trust.rs, and the case name in the log names the rule",
+        ],
+        ScenarioId::ChannelCompat10 => &[
+            "the published <os>-1 base could not be downloaded from LevitateOS/releases",
+            "the 1.0 recupdate is static musl, so a glibc host is not the problem: if it cannot execute here, the error from `--version` names the reason (wrong architecture or a damaged binary); pass --os for the other OS or run it where it executes",
+            "a channel written the new way is refused: keep every new field optional and the stable channel's .sig one line until the cut-off (distro/keys/release/README.md)",
+        ],
         ScenarioId::ReleaseMedia => &[
             "the release initramfs has test hooks: recinit rendered test_hooks.fragment for a release /init (the combiner passes test_hooks only to test products)",
             "the release overlay enables sshd or carries the serial test profile (live-overlay.rhai must not; test-hooks.rhai does)",
@@ -1529,6 +1656,7 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "Recipe did not take /run/lock/recab.lock before change.lock, or wrote no holder line",
             "recab copy did not print the holder while it waited (target.rs lock)",
             "a process still holds recab's lock after Recipe and copy ended: a passed descriptor leaked",
+            "a ginux CLI, guard or helper held the passed lock while Recipe ran: Recipe must set FD_CLOEXEC on the adopted descriptor before it starts a program (tools/recipe/src/bin/recipe/recab_lock.rs adopt)",
             "the guest has no route to the internet for the Recipe install (its default gateway, DNS)",
         ],
         ScenarioId::FirmwareEntryPrepopulated => &[

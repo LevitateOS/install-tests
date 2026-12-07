@@ -8,7 +8,8 @@
 # disk and removed again), the receipt Recipe keeps in the root, the files of
 # the recab app and the Updater every base carries (their programs and
 # policies) and the launchers only one install mode gets. On a desktop it also
-# checks that the desktop apps' licence and Qt notice are installed
+# checks that the desktop apps' licence and Qt notice are installed and that the
+# app of this install mode carries the notice that --help prints
 # (licence-notice-desktop-apps).
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -44,18 +45,31 @@ if [ "${SCENARIO_FLAVOUR:?SCENARIO_FLAVOUR is not set}" = desktop ]; then
 
     # licence-notice-desktop-apps: rec-apps installs the desktop apps' licence
     # and Qt notice, the recipe catalog copy carries its licence, and the app
-    # of this install mode says the notice in --help (it runs in the target,
-    # with Qt's offscreen platform, since the live system has no display).
+    # of this install mode carries the notice text that --help prints.
+    #
+    # The check reads the installed program with grep -a instead of running
+    # `chroot ... --help`: the target chroot has no /proc or /dev, and Qt needs
+    # both to start even when only the help text is wanted. The notice is the
+    # sentence "use Qt under the LGPL-3.0" in the program's QCommandLineParser
+    # description (tools/gui/<app>/src/main.cpp), so finding it proves it was
+    # built into the program a user runs; --help prints that same description.
+    # Mounting /proc and /dev only to run it would add state that must be
+    # cleaned up.
     section_header "licence-notice-desktop-apps"
     for file in LICENSE-MIT LICENSE-APACHE NOTICE; do
         test_file_exists "$TARGET/usr/share/licenses/desktop-apps/$file" "The desktop apps' $file"
     done
     test_file_exists "$TARGET/usr/share/recipe/sources/levitate/LICENSE-MIT" "The recipe catalog's licence"
     case "$MODE" in
-        ab) NOTICE_APP=recab-gui ;;
-        *) NOTICE_APP=updater-gui ;;
+        ab) NOTICE_APP=recab-gui; NOTICE_SRC=recab ;;
+        *) NOTICE_APP=updater-gui; NOTICE_SRC=updater ;;
     esac
-    test_command "$NOTICE_APP --help names the LGPL-3.0" "chroot '$TARGET' env QT_QPA_PLATFORM=offscreen /usr/bin/$NOTICE_APP --help | grep -q 'LGPL-3.0'"
+    test_file_exists "$TARGET/usr/bin/$NOTICE_APP" "$NOTICE_APP is installed"
+    test_command "$NOTICE_APP carries the LGPL-3.0 notice in its --help text" \
+        "grep -aq 'use Qt under the LGPL-3.0' '$TARGET/usr/bin/$NOTICE_APP' || {
+            echo 'The installed $NOTICE_APP is missing or was built without the LGPL-3.0 notice. Fix: rec-apps must install /usr/share/licenses/desktop-apps, and tools/gui/$NOTICE_SRC/src/main.cpp must add the notice to the QCommandLineParser description that --help prints.';
+            false
+        }"
 fi
 
 section_header "Boot"

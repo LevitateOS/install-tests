@@ -218,6 +218,30 @@ in the release cache. A dead upstream URL or a guest without internet fails
 that step for reasons outside the update; the error lists every program it
 tried.
 
+## The update-bridge scenario
+
+`update-bridge` (`src/scenarios/update_bridge.rs`) checks the release-key
+bridge of `docs/production-readiness-designs/02-release-key-and-channel-trust.md`
+in both install modes. It installs the published 1.0 from GitHub, serves the
+newest local 1.1 build through a local channel with throwaway old, new and root
+keys, and updates the 1.0 machine through the old-key-signed release asset; a
+fresh 1.0 install runs the bridge command against `bridge.json` instead. The
+updated system must follow a channel signed only by the new key, verify a
+fetched release with the network off, and refuse an unchecked withdrawal list
+until `RECUPDATE_SKIP_REVOCATION_CHECK=1` (with the old recab on A/B, with the
+1.0 recupdate on mutable). A 1.1 ISO must install with the old key retired: its
+medium signed by the old key, its base carrying the committed `.pub` set under
+`usr/share/levitate/release-keys`, and the live install trusting old, new and
+root together. Then the old key is revoked, the medium is re-signed by the new
+key, and a 1.1 ISO installs both online and with every part from a local folder
+(`--parts-from`). It downloads the published 1.0, so it is not part of
+`test all`; run it by name in each mode:
+
+```sh
+cargo xtask test update-bridge levitate --mode ab
+cargo xtask test update-bridge levitate --mode mutable
+```
+
 ## Host scenarios: channel trust
 
 `src/bin/channel-trust.rs` holds two scenarios that need no VM and no root
@@ -239,7 +263,9 @@ cargo run -p install-tests --bin channel-trust -- compat-1.0 [--os levitateos|ac
 - `compat-1.0` (`channel-compat-1.0`): the 1.0 recupdate of each published
   `<os>-1` base accepts channels written the new way and a `bridge.json`
   address, refuses a two-line `.sig`, and the keys of that base verify the
-  current public channel and its release. A musl 1.0 binary needs a musl host.
+  current public channel and its release. Both 1.0 recupdates are static musl
+  and run on a glibc host; the scenarios stay out of `test all` because they
+  download from GitHub and, for `trust`, build the current recupdate.
 
 A resumed `apply` needs root and is checked in the VM scenarios, not here.
 

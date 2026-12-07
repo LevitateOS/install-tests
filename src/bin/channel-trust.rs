@@ -838,8 +838,9 @@ fn compat(args: &[String]) -> Result<()> {
         let probe = Command::new(&bin).arg("--version").output();
         if let Err(error) = &probe {
             bail!(
-                "the {os} 1.0 recupdate {} cannot run on this host ({error}); a musl build needs a musl \
-                 host. Run this scenario there, or pass --os for the other OS",
+                "the {os} 1.0 recupdate {} cannot run on this host ({error}); it is a static musl \
+                 program, so a glibc host is not the problem. Check the --version error (wrong \
+                 architecture or a damaged binary), or pass --os for the other OS",
                 bin.display()
             );
         }

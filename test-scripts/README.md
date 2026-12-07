@@ -16,7 +16,7 @@ test-scripts/
 │                          # reclogin_log (what reclogind wrote this boot)
 ├── test-live-ssh.sh           # live system up, its services running, sshd, a default route
 ├── test-install-base.sh          # the live environment around the tools, the live overlay
-├── install.sh             # what "the install passed" means, on the mounted target (A/B: both roots, both entries, recab; mutable: no recab)
+├── install.sh             # what "the install passed" means, on the mounted target (A/B: both roots, both entries, recab and its service; mutable: recab in the base, no A/B marker, recab-started service or recab-app launchers)
 ├── install-pty.sh         # host-side driver of the live install screen over an SSH-allocated PTY (not run in the guest)
 ├── test-installed-boot.sh      # installed system healthy (no failed service), not live; sshd starts and stops; on a desktop, the guest is off and its polkit rule is read first
 ├── automated-login.sh     # a root login runs commands

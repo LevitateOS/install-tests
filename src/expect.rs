@@ -144,6 +144,9 @@ impl Evidence {
             | ScenarioId::BootOtherNoEfivars
             | ScenarioId::EspPrivate
             | ScenarioId::GuestSession
+            | ScenarioId::ChannelTrust
+            | ScenarioId::ChannelCompat10
+            | ScenarioId::UpdateBridge
             | ScenarioId::Update => None,
             ScenarioId::TestLiveSsh
             | ScenarioId::TestInstallBase

@@ -16,8 +16,26 @@
 //!    root equal to the booted root: the copy ran after Recipe's write (had it
 //!    run first, jq would be in the other root).
 //! 4. Afterwards no process keeps recab's lock open, and it is taken at once.
+//! 5. A Recipe build must not hand recab's lock to a Ginux descendant. The
+//!    scenario passes the lock itself, as `recab update` passes it to Recipe,
+//!    because the update's `apply-release` runs no build; the descriptor-leak
+//!    risk is on a Recipe system change (its build path). While the build
+//!    runs, no process other than the wrapper and Recipe may hold the lock in
+//!    the guest, and after Recipe ends no process holds it and `recab copy`
+//!    takes it at once.
+//!
+//! The build's own program runs inside a Ginux domain, which has its own PID
+//! namespace, so a `sleep` or a file it writes there is never a guest process:
+//! the domain is deleted when Recipe ends, and the guest cannot observe the
+//! descendant at all. The observation is therefore made while Recipe runs, on
+//! the guest's `/proc`: it catches a ginux CLI, guard or helper process that
+//! inherited descriptor 9, which is what a missing close-on-exec would leak.
+//! The final lock check catches a descendant that survived the domain: it
+//! still holds the same flock, so the guest's `flock -n` fails even though the
+//! process is in another PID namespace.
 
 use anyhow::{Context, Result, bail, ensure};
+use recqemu::shell_quote;
 use std::path::Path;
 
 use super::guest_shell::json as parse_json;
@@ -38,6 +56,29 @@ const RECIPE_RC: &str = "/run/ab-lock.recipe.rc";
 const COPY_LOG: &str = "/run/ab-lock.copy.log";
 const COPY_RC: &str = "/run/ab-lock.copy.rc";
 
+/// The recipe whose build runs a program in Ginux, and its files.
+const LINGER_RECIPE: &str = "/run/ab-lock-linger.rhai";
+const LINGER_SCRIPT: &str = "/run/ab-lock-linger.sh";
+const LINGER_WRAPPER_PID: &str = "/run/ab-lock-linger.wrapper.pid";
+const LINGER_RECIPE_PID: &str = "/run/ab-lock-linger.recipe.pid";
+const LINGER_LOG: &str = "/run/ab-lock-linger.log";
+const LINGER_RC: &str = "/run/ab-lock-linger.rc";
+const LINGER_HOLDERS: &str = "/run/ab-lock-linger.holders";
+const LINGER_COPY_LOG: &str = "/run/ab-lock.lingering-copy.log";
+const LINGER_COPY_RC: &str = "/run/ab-lock.lingering-copy.rc";
+/// The recipe text: its build writes one file and then runs a program for long enough to scan
+/// the guest while Recipe holds the lock. The program runs in Ginux's own PID namespace, so it is
+/// not a guest process; only a guest process that inherited descriptor 9 can be observed there.
+const LINGER_RECIPE_TEXT: &str = r#"const RECIPE_API = 1;
+const NEEDS = #{ outputs: #{ "package": "directory" }, network: [], timeout_secs: 120 };
+const PACKAGE = #{ name: "ab-lock-linger", version: "1.0.0-1", description: "ab-lock: a build that keeps Recipe running" };
+
+fn build(src, out) {
+    write_file(join_path(out, "ab-lock-linger"), "the build ran a program in Ginux\n");
+    shell("sleep 20");
+}
+"#;
+
 /// Wait (at most `tries` half seconds) until `condition` holds in the guest.
 fn wait_for(sys: &mut Sys, condition: &str, tries: u32, budget: Budget) -> Result<bool> {
     let (code, _) = sys.code(
@@ -45,6 +86,34 @@ fn wait_for(sys: &mut Sys, condition: &str, tries: u32, budget: Budget) -> Resul
         budget,
     )?;
     Ok(code == 0)
+}
+
+/// Every guest process that holds recab's lock, sampled until Recipe ends or `tries` quarter
+/// seconds pass, with the PID and command of each.
+fn sampled_lock_holders(sys: &mut Sys, tries: u32) -> Result<String> {
+    let command = format!(
+        "rm -f {LINGER_HOLDERS}; : > {LINGER_HOLDERS}; i=0; while [ $i -lt {tries} ] && [ ! -e {LINGER_RC} ]; do \
+         for p in /proc/[0-9]*; do \
+         ls -l $p/fd 2>/dev/null | grep -q {RECAB_LOCK} && echo \"${{p##*/}} $(cat $p/comm 2>/dev/null)\" >> {LINGER_HOLDERS}; \
+         done; i=$((i+1)); sleep 0.25; done; sort -u {LINGER_HOLDERS} 2>/dev/null"
+    );
+    sys.ok(&command, Budget::Stage)
+}
+
+/// `holders` without the processes named in `except`. A `recab` process is expected too: Recipe
+/// passes the lock to `recab other-check` and `recab other-written` on purpose. Everything else
+/// (the ginux CLI, the guard, a helper) is a leak.
+fn holders_except(holders: &str, except: &[&str]) -> String {
+    holders
+        .lines()
+        .filter(|line| {
+            let mut fields = line.splitn(2, ' ');
+            let pid = fields.next().unwrap_or_default();
+            let command = fields.next().unwrap_or_default().trim();
+            !except.contains(&pid) && command != "recab"
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<String> {
@@ -120,10 +189,112 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     ensure!(holders.is_empty(), "after Recipe and recab copy ended, processes still hold {RECAB_LOCK} open (a leaked descriptor):\n{holders}");
     sys.sh(&format!("flock -n {RECAB_LOCK} -c true"))
         .with_context(|| format!("{RECAB_LOCK} could not be taken at once after Recipe and recab copy ended"))?;
+
+    // 5. A Recipe build must not pass the lock to a Ginux descendant: the lock is passed the
+    //    way `recab update` passes it (descriptor 9 and RECAB_LOCK_FD), Recipe adopts it, and
+    //    it is closed on exec again. While its build runs a program in Ginux, no guest process
+    //    other than the wrapper and Recipe may hold descriptor 9.
+    sys.sh(&format!(
+        "rm -f {LINGER_WRAPPER_PID} {LINGER_RECIPE_PID} {LINGER_RC} {LINGER_LOG} {LINGER_HOLDERS} {LINGER_COPY_LOG} {LINGER_COPY_RC}"
+    ))?;
+    sys.sh(&format!(
+        "printf '%s' {} > {LINGER_RECIPE}",
+        shell_quote(LINGER_RECIPE_TEXT)
+    ))?;
+    let wrapper = format!(
+        "#!/bin/sh\nexec 9<>{RECAB_LOCK}\nif ! flock -n 9; then\n    echo 90 > {LINGER_RC}\n    exit 90\nfi\nexport RECAB_LOCK_FD=9\necho $$ > {LINGER_WRAPPER_PID}\nrecipe --system install {LINGER_RECIPE} > {LINGER_LOG} 2>&1 &\nchild=$!\necho $child > {LINGER_RECIPE_PID}\nwait $child\necho $? > {LINGER_RC}\n"
+    );
+    sys.sh(&format!(
+        "printf '%s' {} > {LINGER_SCRIPT}",
+        shell_quote(&wrapper)
+    ))?;
+    sys.sh(&format!(
+        "setsid sh {LINGER_SCRIPT} </dev/null >/dev/null 2>&1 &"
+    ))?;
+    if !wait_for(
+        &mut sys,
+        &format!("[ -s {LINGER_WRAPPER_PID} ] && [ -s {LINGER_RECIPE_PID} ] && [ ! -e {LINGER_RC} ]"),
+        120,
+        Budget::Started,
+    )? {
+        let log = sys.probe(&format!("cat {LINGER_LOG} {LINGER_RC}"))?;
+        bail!("the lock-passing wrapper did not start Recipe, or Recipe ended before its build could be watched:\n{log}");
+    }
+    let wrapper_pid = sys.probe(&format!("cat {LINGER_WRAPPER_PID}"))?;
+    let recipe_pid = sys.probe(&format!("cat {LINGER_RECIPE_PID}"))?;
+    for (what, pid) in [("wrapper", &wrapper_pid), ("Recipe", &recipe_pid)] {
+        ensure!(
+            !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()),
+            "the {what}'s PID is not a number: {pid:?}"
+        );
+    }
+    // Sample the guest while Recipe runs: its build starts a program in Ginux, whose PID
+    // namespace the guest cannot see. A ginux CLI, guard or helper process in the guest that
+    // inherited descriptor 9 is exactly the leak this catches.
+    let holders = sampled_lock_holders(&mut sys, 600)?;
+    let unexpected = holders_except(&holders, &[wrapper_pid.as_str(), recipe_pid.as_str()]);
+    ensure!(
+        unexpected.is_empty(),
+        "while Recipe ran its build, a guest descendant other than the wrapper and Recipe held {RECAB_LOCK} open (descriptor 9 leaked across exec):\n{unexpected}"
+    );
+    if !wait_for(&mut sys, &format!("[ -e {LINGER_RC} ]"), 1700, Budget::Stage)? {
+        let log = sys.probe(&format!("cat {LINGER_LOG} {LINGER_RC}"))?;
+        bail!(
+            "`recipe --system install {LINGER_RECIPE}` with the lock passed as descriptor 9 did not end; the lock was not adopted, so Recipe waited on a lock its own parent holds:\n{log}"
+        );
+    }
+    let linger_rc = sys.probe(&format!("cat {LINGER_RC}"))?;
+    if linger_rc != "0" {
+        let log = sys.probe(&format!("cat {LINGER_LOG}"))?;
+        bail!("the Recipe install with the passed lock exited {linger_rc}, 0 was expected:\n{log}");
+    }
+    // The wrapper writes the record and then exits; it is the process that held the lock.
+    if !wait_for(&mut sys, &format!("! kill -0 {wrapper_pid} 2>/dev/null"), 120, Budget::Command)? {
+        bail!("the wrapper (pid {wrapper_pid}) still runs after Recipe ended");
+    }
+    let holders = sys.probe(&format!(
+        "for p in /proc/[0-9]*; do ls -l $p/fd 2>/dev/null | grep -q {RECAB_LOCK} && echo \"${{p##*/}} $(cat $p/comm 2>/dev/null)\"; done"
+    ))?;
+    ensure!(
+        holders.is_empty(),
+        "a descendant of the Recipe build still holds {RECAB_LOCK} open after Recipe ended (a passed descriptor leaked):\n{holders}"
+    );
+    sys.sh(&format!("timeout 5 flock -n {RECAB_LOCK} -c true"))
+        .with_context(|| format!("{RECAB_LOCK} was not free at once after the Recipe build ended"))?;
+    // The next copy takes the lock at once: no waiting line, and it finishes.
+    sys.sh(&format!(
+        "setsid sh -c \"recab copy > {LINGER_COPY_LOG} 2>&1; echo \\$? > {LINGER_COPY_RC}\" </dev/null >/dev/null 2>&1 &"
+    ))?;
+    sys.sh("sleep 5")?;
+    if !wait_for(&mut sys, &format!("[ -e {LINGER_COPY_RC} ] || grep -q . {LINGER_COPY_LOG}"), 60, Budget::Command)? {
+        bail!("recab copy printed nothing after five seconds");
+    }
+    let early = sys.probe(&format!("grep 'recab: waiting for' {LINGER_COPY_LOG}"))?;
+    ensure!(
+        early.is_empty(),
+        "recab copy waited for a lock although the Recipe build had ended; it printed: {early}"
+    );
+    if !wait_for(&mut sys, &format!("[ -e {LINGER_COPY_RC} ]"), 1700, Budget::Stage)? {
+        let log = sys.probe(&format!("cat {LINGER_COPY_LOG}"))?;
+        bail!("recab copy did not finish after the Recipe build ended:\n{log}");
+    }
+    let copy_rc = sys.probe(&format!("cat {LINGER_COPY_RC}"))?;
+    if copy_rc != "0" {
+        let log = sys.probe(&format!("cat {LINGER_COPY_LOG}"))?;
+        bail!("recab copy exited {copy_rc}, 0 was expected:\n{log}");
+    }
+    let command = "recab --json compare";
+    let compared = parse_json(command, &sys.ok(command, Budget::Stage)?)?;
+    ensure!(
+        compared["differences"].as_array().is_some_and(Vec::is_empty) && compared["more"].as_u64() == Some(0),
+        "after the lingering-build Recipe install and recab copy, root {other} must equal the booted root (copy ran last): {compared}"
+    );
+    sys.sh(&format!("timeout 5 flock -n {RECAB_LOCK} -c true"))
+        .with_context(|| format!("{RECAB_LOCK} was still held after the lingering build's Recipe ended"))?;
     sys.poweroff()?;
 
     Ok(format!(
-        "{} boots: while `{RECIPE_COMMAND}` held recab's lock, recab copy waited naming it, and copied root {first} over root {other} after Recipe ended; no process kept the lock",
+        "{} boots: while `{RECIPE_COMMAND}` held recab's lock, recab copy waited naming it, and copied root {first} over root {other} after Recipe ended; while a Recipe build ran in Ginux no guest descendant inherited its passed descriptor, and after Recipe ended {RECAB_LOCK} was free and recab copy took it at once",
         machine.boots
     ))
 }
