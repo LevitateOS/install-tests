@@ -3,8 +3,10 @@
 //! variables (a disposable overlay, kept for all boots of the run):
 //!
 //! 1. Root A boots as the default: it is locked, root B is unlocked at
-//!    `/run/recab/other`. A file is written into B and `recab boot-other`
-//!    picks B for the next boot only.
+//!    `/run/recab/other`. `recab update` with `recipe` missing from `PATH`
+//!    refuses before it starts any program (REQ-7) and changes nothing; a
+//!    set `RECAB_RECIPE_BIN` does not stand in for it. A file is written into
+//!    B and `recab boot-other` picks B for the next boot only.
 //! 2. Root B boots: the file is there, B is locked and A unlocked, and
 //!    `recab-started` makes B the boot default. `recab copy` makes A a copy
 //!    of B, and `recab compare` finds them equal.
@@ -159,6 +161,57 @@ impl Booted {
         Ok(status)
     }
 
+    /// The roots' state and the ESP's boot entries, to compare before and
+    /// after a run that must change nothing.
+    fn unchanged_state(&mut self) -> Result<String> {
+        self.sh(&format!(
+            "recab --json status && sha256sum {esp}/loader/entries/*.conf",
+            esp = recpart::policy::ESP_MOUNT
+        ))
+    }
+
+    /// update-missing-program: `recab update` with a `PATH` that holds
+    /// `recupdate` but no `recipe` refuses (exit 21) before it starts any
+    /// program, prints no step line and changes nothing. `RECAB_RECIPE_BIN`
+    /// is set to show recab ignores it, and the channel URL points nowhere so
+    /// no recab can download anything. Before REQ-7, recab started recupdate
+    /// first ("Step 1 of 5") and failed at its fetch.
+    fn expect_update_refuses_missing_program(&mut self) -> Result<()> {
+        let before = self.unchanged_state()?;
+        let dir = "/run/other-root-no-recipe";
+        self.sh(&format!(
+            "rm -rf {dir} && mkdir {dir} && ln -s /usr/bin/recupdate {dir}/recupdate"
+        ))
+        .context("making a PATH folder that holds only recupdate")?;
+        let command = format!(
+            "env RECAB_RECIPE_BIN=/bin/true RECUPDATE_CHANNEL_URL=http://127.0.0.1:9/ PATH={dir} {} update 2>&1",
+            recab::RECAB_BIN
+        );
+        let outcome = self.vm.console()?.exec(&command, Budget::Command.get())?;
+        let Outcome::Exited { code, output, .. } = &outcome else {
+            bail!("'{command}' {}:\n{}", outcome.describe(), outcome.output());
+        };
+        ensure!(
+            *code == 21,
+            "recab update without recipe on PATH must refuse with exit 21, got {code}:\n{output}"
+        );
+        ensure!(
+            output.contains("recab update needs 'recipe' on PATH"),
+            "recab update did not name the missing recipe:\n{output}"
+        );
+        ensure!(
+            !output.contains("Step "),
+            "recab update started a step before it found every program it runs:\n{output}"
+        );
+        self.sh(&format!("rm -rf {dir}"))?;
+        let after = self.unchanged_state()?;
+        ensure!(
+            before == after,
+            "the refused recab update changed the roots or boot entries:\nbefore:\n{before}\nafter:\n{after}"
+        );
+        Ok(())
+    }
+
     /// Wait for `recab-started` to make `slot` the boot default.
     fn expect_default(&mut self, slot: Slot) -> Result<()> {
         // recab prints pretty JSON, so the colon is followed by a space.
@@ -210,6 +263,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
             && status.other_bootable,
         "after installation root A must be the default with nothing picked and B bootable: {status:?}"
     );
+    sys.expect_update_refuses_missing_program()?;
     sys.sh(&format!(
         "printf '%s' {} > {other}/{PROBE} && sync",
         shell_quote(&probe)
@@ -285,7 +339,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     sys.poweroff()?;
 
     Ok(format!(
-        "{} boots: a change written into the unlocked other root booted with boot-other, the booted root was locked and became the default once started; copy made the roots equal; a root that could not start fell back to the previous root",
+        "{} boots: recab update without recipe on PATH refused before starting anything; a change written into the unlocked other root booted with boot-other, the booted root was locked and became the default once started; copy made the roots equal; a root that could not start fell back to the previous root",
         machine.boots
     ))
 }
