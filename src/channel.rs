@@ -43,7 +43,7 @@ const GUEST_KEYS_DIR: &str = "/run/scenario-release-keys";
 const GUEST_MANIFEST_DIR: &str = "/run/scenario-release-manifest";
 
 /// What the server hands out under one name.
-enum Served {
+pub(crate) enum Served {
     Bytes(Vec<u8>),
     File(PathBuf),
 }
@@ -198,7 +198,7 @@ fn fill_manifest(dir: &Path, base: &str) -> Result<(Vec<u8>, PartFiles)> {
 }
 
 /// Answer one request: GET (and HEAD) of a served name, with `Range: bytes=N-` for resuming.
-fn answer(mut stream: TcpStream, served: &HashMap<String, Served>) -> Result<()> {
+pub(crate) fn answer(mut stream: TcpStream, served: &HashMap<String, Served>) -> Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(60)))?;
     stream.set_write_timeout(Some(Duration::from_secs(120)))?;

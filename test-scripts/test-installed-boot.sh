@@ -26,8 +26,10 @@ if [ -f /usr/lib/recab/immutable ]; then
 fi
 
 if [ ! -f /usr/lib/recab/immutable ]; then
-    section_header "Mutable: no recab"
-    test_command "recab is not installed" "! command -v recab >/dev/null && test ! -e /usr/bin/recab"
+    section_header "Mutable: recab is in the base and refuses"
+    test_command "recab is installed (every base carries it)" "command -v recab >/dev/null && test -x /usr/bin/recab"
+    test_command "recab refuses its A/B commands" "! recab status >/dev/null 2>&1"
+    test_command "No recab-started service" "test ! -e /usr/lib/systemd/system/recab-started.service && test ! -e /etc/init.d/recab-started"
     test_command "No /usr/lib/recab" "test ! -e /usr/lib/recab"
 fi
 

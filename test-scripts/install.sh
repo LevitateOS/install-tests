@@ -5,8 +5,11 @@
 # in (mutable), recab's installation record, its recab-started service link,
 # the system's flavour (desktop: the release medium installed the default
 # software set through Recipe, with the package parts fetched into the target
-# disk and removed again), the receipt Recipe keeps in the root and the
-# recab desktop app's files.
+# disk and removed again), the receipt Recipe keeps in the root, the files of
+# the recab app and the Updater every base carries (their programs and
+# policies) and the launchers only one install mode gets. On a desktop it also
+# checks that the desktop apps' licence and Qt notice are installed
+# (licence-notice-desktop-apps).
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib/common.sh"
@@ -21,6 +24,12 @@ section_header "Root filesystem"
 test_file_exists "$TARGET/bin" "Root filesystem extracted"
 test_file_exists "$TARGET/etc/os-release" "os-release present"
 test_command "fstab has a root entry" "awk '\$2==\"/\" {ok=1} END{exit(ok?0:1)}' '$TARGET/etc/fstab'"
+# Every base carries recab and the programs and policies of the recab app and
+# the Updater, on both install modes, so every update replaces them.
+test_file_exists "$TARGET/usr/bin/recab" "recab is in the base"
+for file in ${SCENARIO_BASE_DESKTOP_FILES:?SCENARIO_BASE_DESKTOP_FILES is not set}; do
+    test_file_exists "$TARGET/$file" "/$file is in the base"
+done
 
 if [ "${SCENARIO_FLAVOUR:?SCENARIO_FLAVOUR is not set}" = desktop ]; then
     section_header "Default software set (Recipe)"
@@ -32,6 +41,21 @@ if [ "${SCENARIO_FLAVOUR:?SCENARIO_FLAVOUR is not set}" = desktop ]; then
     test_command "No package cache in the installed system" "test ! -e '$TARGET${SCENARIO_RECIPE_CACHE:?SCENARIO_RECIPE_CACHE is not set}'"
     test_command "No fetched package parts left on the target disk" "test ! -e '$TARGET${SCENARIO_FETCHED_PARTS_DIR:?SCENARIO_FETCHED_PARTS_DIR is not set}'"
     test_command "No default-set medium tree in the installed system" "test ! -e '$TARGET${SCENARIO_DEFAULT_SET_DIR:?SCENARIO_DEFAULT_SET_DIR is not set}'"
+
+    # licence-notice-desktop-apps: rec-apps installs the desktop apps' licence
+    # and Qt notice, the recipe catalog copy carries its licence, and the app
+    # of this install mode says the notice in --help (it runs in the target,
+    # with Qt's offscreen platform, since the live system has no display).
+    section_header "licence-notice-desktop-apps"
+    for file in LICENSE-MIT LICENSE-APACHE NOTICE; do
+        test_file_exists "$TARGET/usr/share/licenses/desktop-apps/$file" "The desktop apps' $file"
+    done
+    test_file_exists "$TARGET/usr/share/recipe/sources/levitate/LICENSE-MIT" "The recipe catalog's licence"
+    case "$MODE" in
+        ab) NOTICE_APP=recab-gui ;;
+        *) NOTICE_APP=updater-gui ;;
+    esac
+    test_command "$NOTICE_APP --help names the LGPL-3.0" "chroot '$TARGET' env QT_QPA_PLATFORM=offscreen /usr/bin/$NOTICE_APP --help | grep -q 'LGPL-3.0'"
 fi
 
 section_header "Boot"
@@ -47,15 +71,14 @@ case "$MODE" in
         KERNEL_DIR="$TARGET/boot/${SCENARIO_KERNEL_DIR:?SCENARIO_KERNEL_DIR is not set}"
         test_file_exists "$KERNEL_DIR/vmlinuz" "Kernel on the ESP"
         test_file_exists "$KERNEL_DIR/initramfs.img" "Installed initramfs on the ESP"
-        test_command "No recab on a mutable install" "test ! -e '$TARGET/usr/bin/recab'"
         test_command "No recab-started service on a mutable install" "test ! -e '$TARGET/usr/lib/systemd/system/recab-started.service' && test ! -e '$TARGET/etc/init.d/recab-started'"
         test_command "No /usr/lib/recab on a mutable install" "test ! -e '$TARGET/usr/lib/recab'"
         for file in ${SCENARIO_AB_DESKTOP_FILES:?SCENARIO_AB_DESKTOP_FILES is not set}; do
-            test_command "No /$file (the recab app) on a mutable install" "test ! -e '$TARGET/$file'"
+            test_command "No /$file (the recab app's launcher) on a mutable install" "test ! -e '$TARGET/$file'"
         done
         if [ "$SCENARIO_FLAVOUR" = desktop ]; then
             for file in ${SCENARIO_MUTABLE_DESKTOP_FILES:?SCENARIO_MUTABLE_DESKTOP_FILES is not set}; do
-                test_file_exists "$TARGET/$file" "/$file (the Updater app) on a mutable install"
+                test_file_exists "$TARGET/$file" "/$file (the Updater app's launcher) on a mutable install"
             done
         fi
         test_command "The ESP is mounted at /boot by fstab" "awk '\$2==\"/boot\" && \$3==\"vfat\" {ok=1} END{exit(ok?0:1)}' '$TARGET/etc/fstab'"
@@ -71,15 +94,14 @@ case "$MODE" in
         done
         test_command "Root A is the boot default" "grep -qx 'default $OS_ID-a.conf' '$TARGET/boot/loader/loader.conf'"
         test_file_exists "$TARGET$INSTALLATION_FILE" "recab's installation record"
-        test_file_exists "$TARGET/usr/bin/recab" "recab is in root A"
         test_command "recab-started is enabled in root A" "test -L '$TARGET/$STARTED_LINK'"
         test_file_exists "$TARGET/usr/lib/recab/immutable" "Root A's slot marker"
         for file in ${SCENARIO_MUTABLE_DESKTOP_FILES:?SCENARIO_MUTABLE_DESKTOP_FILES is not set}; do
-            test_command "No /$file (the Updater app) on an A/B install" "test ! -e '$TARGET/$file'"
+            test_command "No /$file (the Updater app's launcher) on an A/B install" "test ! -e '$TARGET/$file'"
         done
         if [ "$SCENARIO_FLAVOUR" = desktop ]; then
             for file in ${SCENARIO_AB_DESKTOP_FILES:?SCENARIO_AB_DESKTOP_FILES is not set}; do
-                test_file_exists "$TARGET/$file" "/$file (the recab app) in root A"
+                test_file_exists "$TARGET/$file" "/$file (the recab app's launcher) in root A"
             done
         fi
         # Root B is a copy of root A: mount it read-only beside A and compare.

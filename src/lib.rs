@@ -6,6 +6,9 @@
 //!   variant (`expect`)
 //! - The signed local release channel the install scenario fetches the release's
 //!   package parts from (`channel`)
+//! - Published releases, downloaded once and checked against the production keys
+//!   (`release_cache`), and a whole release served as a signed local channel for an
+//!   installed system to update from (`release_channel`)
 //! - Preflight checks of built artifacts against the variant (`preflight`)
 
 pub mod boot_injection;
@@ -16,5 +19,7 @@ pub mod expect;
 pub mod interactive;
 pub mod preflight;
 pub mod qemu;
+pub mod release_cache;
+pub mod release_channel;
 pub mod scenarios;
 

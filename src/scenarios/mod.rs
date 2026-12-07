@@ -5,8 +5,20 @@
 //! `test-scripts/`. Every run leaves a `distro_contract::runs` record in its
 //! own run directory; the newest finished record of a scenario is its status.
 
+mod group_mirror_fallback;
+mod guest_shell;
 mod install;
+mod install_guards;
+mod late_update;
+mod machine_state;
+mod machine_state_1_0;
+mod machine_state_update;
 mod other_root;
+mod other_root_guard;
+mod release_1_0;
+mod settings_fallback;
+mod settings_mutable;
+mod update;
 use crate::boot_injection::{BootInjection, SSH_AUTHORIZED_KEY};
 use crate::budget::Budget;
 use crate::expect::{self, Evidence};
@@ -62,6 +74,8 @@ struct Inputs {
     iso: Option<ReleaseIso>,
     install: Option<InstallRun>,
     flavour: Flavour,
+    /// `--from-release`, which decides what `update` installs.
+    from_release: Option<u64>,
 }
 
 impl Inputs {
@@ -84,6 +98,7 @@ impl Inputs {
             .unwrap_or(options.flavour);
         Ok(Self {
             flavour,
+            from_release: options.from_release,
             iso,
             install: input
                 .install_run
@@ -148,6 +163,9 @@ pub struct RunOptions {
     pub flavour: Flavour,
     pub release_run: Option<PathBuf>,
     pub install_run: Option<PathBuf>,
+    /// The published release `update` updates from (its serial); default: serial 1 and the
+    /// serial the public channel names.
+    pub from_release: Option<u64>,
 }
 
 impl Default for RunOptions {
@@ -160,6 +178,7 @@ impl Default for RunOptions {
             flavour: Flavour::Base,
             release_run: None,
             install_run: None,
+            from_release: None,
         }
     }
 }
@@ -374,6 +393,9 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
             ScenarioId::TestLiveSsh => run_test_live_ssh(h, inputs.iso(scenario)?),
             ScenarioId::TestInstallBase => run_test_install_base(h, inputs.iso(scenario)?, &run.dir),
             ScenarioId::Install => run_installation(h, inputs.iso(scenario)?, &mut run),
+            ScenarioId::InstallGuards => {
+                install_guards::run(h, inputs.iso(scenario)?, inputs.flavour, &run.dir)
+            }
             ScenarioId::TestInstalledBoot => run_test_installed_boot(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::AutomatedLogin => {
                 run_automated_login(h, inputs.install(scenario)?, &run.dir)
@@ -382,6 +404,32 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
             ScenarioId::OtherRoot => other_root::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::DesktopBoot => run_desktop_boot(h, inputs.iso(scenario)?),
             ScenarioId::Login => run_login(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::GroupMirrorFallback => {
+                group_mirror_fallback::run(h, inputs.install(scenario)?, &run.dir)
+            }
+            ScenarioId::Release10CacheWorkaround => {
+                release_1_0::run(h, inputs.install(scenario)?, &run.dir)
+            }
+            ScenarioId::LateUpdateFrom10 => {
+                late_update::run(h, inputs.install(scenario)?, inputs.iso(scenario)?, &run.dir)
+            }
+            ScenarioId::MachineState => machine_state::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::MachineStateUpdate => {
+                machine_state_update::run(h, inputs.install(scenario)?, inputs.iso(scenario)?, &run.dir)
+            }
+            ScenarioId::MachineState10 => {
+                machine_state_1_0::run(h, inputs.install(scenario)?, inputs.iso(scenario)?, &run.dir)
+            }
+            ScenarioId::SettingsFallback => {
+                settings_fallback::run(h, inputs.install(scenario)?, &run.dir)
+            }
+            ScenarioId::OtherRootGuard => {
+                other_root_guard::run(h, inputs.install(scenario)?, inputs.iso(scenario)?, &run.dir)
+            }
+            ScenarioId::MachineStateMutable => {
+                settings_mutable::run(h, inputs.install(scenario)?, &run.dir)
+            }
+            ScenarioId::Update => update::run(h, inputs.iso(scenario)?, &run.dir),
         }
     })();
 
@@ -734,8 +782,11 @@ fn run_installation(h: &Harness, iso: &Path, run: &mut Run) -> Result<String> {
         (mode == InstallMode::Ab).then_some(recab::Slot::A),
     );
     let installation_file = recab::installation_file();
-    let ab_desktop_files = distro_contract::AB_DESKTOP_APP_FILES.join(" ");
-    let mutable_desktop_files = distro_contract::MUTABLE_DESKTOP_APP_FILES.join(" ");
+    // The launchers only one install mode gets, and what every base carries.
+    let ab_desktop_files = distro_contract::mode_only_app_files(distro_contract::AB_DESKTOP_APP_FILES).join(" ");
+    let mutable_desktop_files =
+        distro_contract::mode_only_app_files(distro_contract::MUTABLE_DESKTOP_APP_FILES).join(" ");
+    let base_desktop_files = distro_contract::BASE_DESKTOP_APP_FILES.join(" ");
     let default_set = variant.contract.desktop.recipes.join(" ");
     let mode_name = mode.to_string();
     let evidence = guest::run_evidence(
@@ -752,6 +803,7 @@ fn run_installation(h: &Harness, iso: &Path, run: &mut Run) -> Result<String> {
             ("SCENARIO_FLAVOUR", h.selection.flavour.as_str()),
             ("SCENARIO_AB_DESKTOP_FILES", ab_desktop_files.as_str()),
             ("SCENARIO_MUTABLE_DESKTOP_FILES", mutable_desktop_files.as_str()),
+            ("SCENARIO_BASE_DESKTOP_FILES", base_desktop_files.as_str()),
             ("SCENARIO_RECIPE_RECEIPT", levitate_recipe::system::RECEIPT),
             ("SCENARIO_DEFAULT_SET", default_set.as_str()),
             ("SCENARIO_RECIPE_CACHE", install_tools::RECIPE_CACHE_DIR),
@@ -1048,6 +1100,9 @@ fn scenario_input_fingerprint(
     ));
     parts.push(format!("mode:{mode}"));
     parts.push(format!("scenario:{scenario};flavour:{}", inputs.flavour));
+    if scenario == ScenarioId::Update {
+        parts.push(format!("from-release:{:?}", inputs.from_release));
+    }
     if let Some(iso) = &inputs.iso {
         parts.push(format!(
             "release-manifest:{}",
@@ -1222,7 +1277,7 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "PATH is misconfigured",
         ],
         ScenarioId::OtherRoot => &[
-            "the A/B boot step did not put recab or its recab-started service into the install",
+            "the base lacks recab (a rootfs tool), or the A/B boot step did not install its recab-started service",
             "the installed initramfs did not lock the booted root or mount the other root read-write",
             "recab-started did not run once startup finished, so the default did not move",
             "one-shot boot variables were not kept in the UEFI variable store",
@@ -1239,6 +1294,59 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "the account reclogin is missing, so the greeter cannot start",
             "a group still pins an SDDM package or file: regenerate the pins (cargo xtask base lock, base groups)",
             "console 1's getty is still masked (plasma's configure)",
+        ],
+        ScenarioId::InstallGuards => &[
+            "recsetup ran the boot request on a partition of the second disk: the medium's recsetup or recab has no root B check (the 1.0 medium has none)",
+            "the configuration finished before the kill: recsetup's steps after the time zone ran faster than the poll; run it again",
+            "the live system has no sfdisk, mkfs.ext4, setsid or losetup (the builder's live tools)",
+        ],
+        ScenarioId::GroupMirrorFallback => &[
+            "the mirror does not hold every file printing pins: run cargo xtask mirror sync, then mirror check",
+            "Recipe did not fall back on a 404, or prints no mirror detail line (tools/recipe, the mirror fallback)",
+            "the guest has no route to the internet (its default gateway, DNS)",
+        ],
+        ScenarioId::Release10CacheWorkaround => &[
+            "the install run is not of the published 1.0: install it with --release-run <the 1.0 release run> --flavour desktop",
+            "the published 1.0 parts are not reachable from the guest (github.com, its default gateway, DNS)",
+            "the unpacked parts are not world-readable: the note's chmod -R a+rX line is needed",
+        ],
+        ScenarioId::LateUpdateFrom10 => &[
+            "the install run is not an A/B install of the published 1.0",
+            "the newest release build has no serial above 1, or lacks base.tar.zst, recipes.tar.zst, boot.tar.zst or its parts",
+            "the 1.0 recupdate refused the parts folder (its serial check), or Recipe did not read RECIPE_CACHE_DIR",
+        ],
+        ScenarioId::MachineState | ScenarioId::MachineStateMutable => &[
+            "the installed initramfs did not mount the overlay on /etc (see /run/recab/settings and the boot log)",
+            "a tool wrote outside /etc, or the install lacks tzdata, NetworkManager or CUPS it was expected to have",
+            "recab copy read / instead of /run/recab/booted, or did not bind it again",
+        ],
+        ScenarioId::MachineStateUpdate => &[
+            "Recipe did not add the release's system account to the running /etc and the root's own files",
+            "recab update did not save before-<serial>, or printed no hidden_settings event",
+            "the initramfs did not apply the restore or reset line in /var/lib/recab/etc/requests",
+        ],
+        ScenarioId::MachineState10 => &[
+            "the install run is not an A/B desktop install of the published 1.0",
+            "the candidate's base does not carry usr/bin/recab (D8), so the 1.0 Recipe could not replace it",
+            "the new recab's copy does not apply the retired list to the other root",
+        ],
+        ScenarioId::SettingsFallback => &[
+            "the shipped-settings entry is missing, or the initramfs ignored recab.settings=temporary",
+            "the initramfs did not copy the stored account files into the temporary upper, or did not check them",
+            "the initramfs did not set aside or remove the from-root paths before mounting the overlay",
+        ],
+        ScenarioId::Update => &[
+            "a published release or the public channel could not be downloaded, or does not verify against distro/keys/release",
+            "the published ISO's installer failed on this host (see the from-<serial> folder's serial logs)",
+            "the catalog program did not install: the guest needs a route to the internet (its default gateway, DNS)",
+            "the old system's recab update or recupdate apply failed: update.log in the from-<serial> folder",
+            "the base-move check could not run: recipe --system check-libraries is missing or failed (after-update.json)",
+        ],
+        ScenarioId::OtherRootGuard => &[
+            "recab copy or update planned or recreated before the hand-change guard",
+            "Recipe did not call recab other-check and other-written around its writes",
+            "recab update did not compare the channel's serial before step 1",
+            "the guest has no route to the internet for the Recipe installs (its default gateway, DNS)",
         ],
     }
 }

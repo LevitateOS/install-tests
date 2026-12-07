@@ -1,0 +1,743 @@
+//! update (docs/production-readiness-designs/03-security-update-process.md, phase 1): a
+//! published release, installed the way a person installs it, updates to this build through a
+//! signed channel and boots it, with the person's changes kept.
+//!
+//! The input is the newest local release build (the release the systems update to; its serial
+//! must be above the published ones it updates from). The releases it updates from are
+//! published releases of this OS, downloaded once into `.artifacts/releases-cache/` and checked
+//! against the committed production keys (`crate::release_cache`): by default serial 1 (the
+//! first release) and the serial the public channel names now; `--from-release <os>-<serial>`
+//! names one. A published release whose serial is not below this build's is left out; when
+//! every one is, the scenario does not apply.
+//!
+//! ```sh
+//! cargo xtask test update acorn --mode ab
+//! cargo xtask test update levitate --mode mutable --from-release levitateos-1
+//! ```
+//!
+//! For each release it updates from, in a folder of the run:
+//!
+//! 1. Install its published ISO onto a new disk in the selected mode, with that ISO's own tools
+//!    (`super::install::install`, its parts from a local channel).
+//! 2. Boot the installed system and change it as a person does: a catalog program that is not
+//!    in the default set (installed with `recipe --system install`; on A/B it goes into the
+//!    other root, which then boots once and becomes the default), a line added to
+//!    `/etc/profile`, a file under `/home`.
+//! 3. Negative checks, on the old system: after a fetch of the undamaged release succeeds (the
+//!    control), a channel whose `base.tar.zst` has one byte changed is refused by `recupdate
+//!    fetch`, which names the SHA-256 mismatch, and leaves the booted release and the boot choice as they
+//!    were; a channel naming a serial below the installed one is refused (from serial 2 on).
+//! 4. The daily notice (the OpenRC periodic job with its random wait cut short, or the systemd
+//!    service) writes `available.json` naming this build.
+//! 5. The update itself: `recab update --json` on A/B, `recupdate apply --json` on mutable, the
+//!    old system's own programs; what they print goes to `update.log`. Then a reboot.
+//! 6. On the updated system: it records this build's serial; os-release's `VERSION_ID` (and
+//!    `SUPPORT_END`, when the base has one) and the running kernel are the new base's;
+//!    `/usr/bin/recab`, `recab-gui` and `updater-gui` have the new base's hashes and Recipe's
+//!    receipt gives them to the `base` package with those hashes; on A/B the updated root is the
+//!    boot default, on mutable `loader/entries/<os_id>-<serial>.conf` is and an older entry
+//!    stays; the catalog program runs, or the base-move check (`recupdate after-update`) lists
+//!    it; that check ran for this serial and lists no other package, and `recipe --system
+//!    installed` shows the same findings; the `/etc/profile` line and the `/home` file are
+//!    there; the init system reports nothing failed; the login screen works (`login.sh`); a
+//!    channel with a lower serial is refused; and `recupdate check` finds nothing newer.
+//!
+//! The guest trusts only the run's throwaway key (`crate::release_channel`), so nothing here
+//! signs with or needs the production key.
+
+use anyhow::{Context, Result, bail, ensure};
+use distro_contract::profile::{Flavour, InitSystem};
+use recpart::InstallMode;
+use recqemu::shell_quote;
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use super::guest_shell::{host_address, json as parse_json, ok, run as run_code};
+use super::{Harness, ScenarioId, Skipped, boot_live};
+use crate::budget::Budget;
+use crate::channel::MEDIUM_RELEASE_RECORD;
+use crate::expect::{self, Evidence};
+use crate::qemu::session::{self, Vars, VmSpec};
+use crate::qemu::{Console, wait_installed_boot};
+use crate::release_cache::{self, Published, Want};
+use crate::release_channel::{PreparedRelease, ReleaseChannel, Variation};
+
+/// The programs of the base the update must replace, and that Recipe's receipt gives to the base.
+const BASE_PROGRAMS: &[&str] = &["usr/bin/recab", "usr/bin/recab-gui", "usr/bin/updater-gui"];
+/// Catalog programs a person may add, per OS; the first one not in the default set that
+/// installs is used. Each package's program has the package's name.
+const CATALOG_CANDIDATES: &[(&str, &[&str])] = &[
+    ("levitate", &["kcalc", "kwrite"]),
+    ("acorn", &["qps", "screengrab", "qalculate-qt", "mousepad", "lximage-qt"]),
+];
+/// The line the scenario adds to `/etc/profile`.
+const PROFILE_LINE: &str = "# update scenario: a change the person made";
+/// The file the scenario writes under `/home`.
+const HOME_FILE: &str = "/home/update-scenario/kept.txt";
+/// recupdate's state folder and what the scenario reads in it.
+const STATE_DIR: &str = "/var/lib/recupdate";
+/// Where `recupdate fetch` keeps a release, one folder per serial.
+const RECUPDATE_CACHE: &str = "/var/cache/recupdate";
+/// The OpenRC daily notice job.
+const PERIODIC_NOTICE: &str = "/etc/periodic/daily/recupdate-notice";
+/// The systemd daily notice service.
+const NOTICE_SERVICE: &str = "recupdate-notice.service";
+/// What a program prints when the loader cannot find a library (glibc, musl).
+const LOADER_ERRORS: &[&str] = &["error while loading shared libraries", "Error loading shared library", "Error relocating"];
+
+/// What the new base holds, read from its `base.tar.zst` on the host.
+struct ToBase {
+    serial: u64,
+    version: String,
+    version_id: String,
+    support_end: Option<String>,
+    /// The kernel versions it has modules for (`usr/lib/modules/<version>/`).
+    kernels: BTreeSet<String>,
+    /// SHA-256 of each of [`BASE_PROGRAMS`].
+    programs: Vec<(String, String)>,
+    /// SHA-256 of `etc/profile`, when the base has one.
+    profile: Option<String>,
+}
+
+/// Run a host program; its standard output, or the facts when it fails.
+fn host(program: &str, args: &[&str]) -> Result<String> {
+    let shown = format!("{program} {}", args.join(" "));
+    let out = Command::new(program)
+        .args(args)
+        .output()
+        .with_context(|| format!("starting `{shown}` on the host; the scenario needs {program} on PATH"))?;
+    ensure!(
+        out.status.success(),
+        "ran `{shown}` on the host; it ended with {}. It printed:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The value of `key` in an os-release text, without quotes.
+fn os_release_value(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(k, _)| k.trim() == key)
+        .map(|(_, v)| v.trim().trim_matches(['"', '\'']).to_owned())
+}
+
+impl ToBase {
+    fn read(release: &PreparedRelease, release_dir: &Path, work: &Path) -> Result<Self> {
+        let base = release_dir.join("base.tar.zst");
+        let base_s = base.display().to_string();
+        eprintln!("    -> Read the new base's programs, os-release and kernels ({})", base.display());
+        let listing = host("tar", &["--zstd", "-tf", &base_s])?;
+        let entries: Vec<&str> = listing.lines().collect();
+        let entry = |rel: &str| entries.iter().find(|e| e.trim_start_matches("./") == rel).map(|e| (*e).to_owned());
+        let mut kernels = BTreeSet::new();
+        for e in &entries {
+            let version = e
+                .trim_start_matches("./")
+                .strip_prefix("usr/lib/modules/")
+                .and_then(|rest| rest.split_once('/'))
+                .map(|(version, _)| version)
+                .filter(|version| !version.is_empty());
+            if let Some(version) = version {
+                kernels.insert(version.to_owned());
+            }
+        }
+        ensure!(!kernels.is_empty(), "{} has no usr/lib/modules/<version>/: the base carries the kernel's modules", base.display());
+        let mut wanted: Vec<String> = Vec::new();
+        for program in BASE_PROGRAMS {
+            wanted.push(entry(program).with_context(|| {
+                format!("{} has no {program}; every base carries it (distro/contract BASE_TOOLS, BASE_DESKTOP_APP_FILES)", base.display())
+            })?);
+        }
+        let os_release = entry("usr/lib/os-release").with_context(|| format!("{} has no usr/lib/os-release", base.display()))?;
+        wanted.push(os_release.clone());
+        let profile = entry("etc/profile");
+        wanted.extend(profile.clone());
+        let _ = fs::remove_dir_all(work);
+        fs::create_dir_all(work)?;
+        let work_s = work.display().to_string();
+        let mut args = vec!["--zstd", "-xf", base_s.as_str(), "-C", work_s.as_str()];
+        args.extend(wanted.iter().map(String::as_str));
+        host("tar", &args)?;
+        let mut programs = Vec::new();
+        for (program, member) in BASE_PROGRAMS.iter().zip(&wanted) {
+            programs.push(((*program).to_owned(), release_cache::sha256_file(&work.join(member))?));
+        }
+        let os_text = fs::read_to_string(work.join(&os_release))?;
+        let version_id = os_release_value(&os_text, "VERSION_ID").context("the new base's usr/lib/os-release has no VERSION_ID")?;
+        let support_end = os_release_value(&os_text, "SUPPORT_END");
+        let profile = profile.map(|member| release_cache::sha256_file(&work.join(member))).transpose()?;
+        Ok(Self {
+            serial: release.serial,
+            version: release.version.clone(),
+            version_id,
+            support_end,
+            kernels,
+            programs,
+            profile,
+        })
+    }
+}
+
+/// The published releases to update from: `--from-release`, else serial 1 and the channel's.
+fn from_serials(h: &Harness, os_id: &str, to: u64) -> Result<Vec<u64>> {
+    let repo = &h.variant.repo_root;
+    let mut serials = match h.selection.from_release {
+        Some(serial) => vec![serial],
+        None => {
+            let channel = release_cache::channel_serial(repo, os_id).with_context(|| {
+                format!("reading the public channel of {os_id}; to update from one published release without it, pass --from-release {os_id}-<serial>")
+            })?;
+            vec![1, channel]
+        }
+    };
+    serials.sort_unstable();
+    serials.dedup();
+    let (below, skipped): (Vec<u64>, Vec<u64>) = serials.into_iter().partition(|s| *s < to);
+    for serial in &skipped {
+        eprintln!("    -> {os_id}-{serial} is not below this build's serial {to}; it is left out");
+    }
+    if below.is_empty() {
+        return Err(Skipped(format!(
+            "this release build is serial {to}; no published release to update from is below it ({}). Raise release_serial in distro/variants/{}/distro.toml and build the release",
+            skipped.iter().map(|s| format!("{os_id}-{s}")).collect::<Vec<_>>().join(", "),
+            h.variant.id
+        ))
+        .into());
+    }
+    Ok(below)
+}
+
+/// One installed system's disk and UEFI variables, booted more than once.
+struct Machine<'a> {
+    h: &'a Harness,
+    disk: PathBuf,
+    vars: PathBuf,
+    dir: PathBuf,
+    boots: usize,
+}
+
+impl Machine<'_> {
+    /// Boot to the login prompt and log in as root on the serial console.
+    fn boot(&mut self) -> Result<session::Vm> {
+        self.boots += 1;
+        let log = self.dir.join(format!("boot-{:02}.serial.log", self.boots));
+        let variant = &self.h.variant;
+        let mut vm = session::spawn(VmSpec {
+            disk: Some(&self.disk),
+            flavour: Flavour::Desktop,
+            vars: Vars::Existing(&self.vars),
+            serial_log: Some(&log),
+            ..VmSpec::new(variant, ScenarioId::Update)
+        })?;
+        wait_installed_boot(vm.console()?, variant)?;
+        crate::qemu::login(vm.console()?, "root", expect::root_password(variant))?;
+        Ok(vm)
+    }
+}
+
+/// Install the published release `from` onto a new disk in `dir`, the way a person does.
+fn install_published(h: &Harness, from: &Published, mode: InstallMode, dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    let disk = dir.join(super::INSTALL_DISK_FILENAME);
+    let vars = dir.join(super::INSTALL_OVMF_VARS_FILENAME);
+    recqemu::create_disk(
+        &disk,
+        match mode {
+            InstallMode::Ab => "96G",
+            InstallMode::Mutable => "40G",
+        },
+    )?;
+    let iso = from.iso()?;
+    eprintln!("    -> Install {}-{} ({}) from its published ISO, {mode}", from.os, from.serial, from.version);
+    let mut live = boot_live(h, ScenarioId::Update, &iso, Some((&disk, &vars)))?;
+    let system = super::install::TestSystem {
+        mode,
+        root_password: expect::root_password(&h.variant),
+        flavour: Flavour::Desktop,
+        release_dir: &from.dir,
+    };
+    let (target, _) = super::install::install(&mut live.remote, &h.variant, &system)?;
+    live.remote.run("flushing installed filesystem writes", "sync", Budget::Stage.get())?;
+    live.remote.run(
+        "unmounting the install target",
+        &format!("umount -R {}", shell_quote(&target)),
+        Budget::Command.get(),
+    )?;
+    live.vm.shutdown_from_guest("poweroff")?;
+    Ok((disk, vars))
+}
+
+/// `recab --json status`.
+fn recab_status(console: &mut Console) -> Result<Value> {
+    let command = "recab --json status";
+    parse_json(command, &ok(console, command, Budget::Command)?)
+}
+
+/// Wait for `recab-started` to make `slot` (as recab status names it) the boot default.
+fn wait_default(console: &mut Console, slot: &Value) -> Result<()> {
+    let slot = slot.as_str().context("recab status names no root")?;
+    let wanted = format!("\"boot_default\": *\"{slot}\"");
+    ok(
+        console,
+        &format!(
+            "(i=0; while [ $i -lt 100 ]; do recab --json status | grep -Eq {} && exit 0; i=$((i+1)); sleep 2; done; exit 1)",
+            shell_quote(&wanted)
+        ),
+        Budget::Started,
+    )
+    .with_context(|| format!("root {slot} did not become the boot default after it started (recab-started)"))?;
+    Ok(())
+}
+
+/// The serial this booted system records.
+fn booted_serial(console: &mut Console) -> Result<u64> {
+    let command = format!("cat {MEDIUM_RELEASE_RECORD}");
+    let record = parse_json(&command, &ok(console, &command, Budget::Command)?)?;
+    record["serial"].as_u64().with_context(|| format!("ran `{command}`; the record has no serial: {record}"))
+}
+
+/// What a refused update must leave as it was: the release record and the boot choice.
+fn boot_state(console: &mut Console, mode: InstallMode) -> Result<String> {
+    let record = ok(console, &format!("sha256sum {MEDIUM_RELEASE_RECORD}"), Budget::Command)?;
+    let boot = match mode {
+        InstallMode::Ab => {
+            let s = recab_status(console)?;
+            format!("booted {}, boot default {}, next boot once {}", s["booted"], s["boot_default"], s["next_boot_once"])
+        }
+        InstallMode::Mutable => ok(
+            console,
+            &format!("cat {}/loader/loader.conf; ls {}/loader/entries", recpart::policy::ESP_MOUNT, recpart::policy::ESP_MOUNT),
+            Budget::Command,
+        )?,
+    };
+    Ok(format!("{record}\n{boot}"))
+}
+
+/// The person's changes before the update; what the checks after it compare with.
+struct Changes {
+    /// The catalog package installed, if one did.
+    package: String,
+    /// SHA-256 of `/etc/profile` before the line was added.
+    profile_before: String,
+    /// The `/home` file's content.
+    home: String,
+}
+
+/// Install a catalog program, add the `/etc/profile` line and write the `/home` file. On A/B
+/// the program goes into the other root, which boots once and becomes the default; the VM is
+/// then the one booted into it.
+fn make_changes(
+    machine: &mut Machine<'_>,
+    mut vm: session::Vm,
+    mode: InstallMode,
+) -> Result<(session::Vm, Changes)> {
+    let variant = &machine.h.variant;
+    let candidates = CATALOG_CANDIDATES
+        .iter()
+        .find(|(id, _)| *id == variant.id)
+        .map(|(_, c)| *c)
+        .with_context(|| format!("the update scenario names no catalog programs for {}", variant.id))?;
+    let default_set = &variant.contract.desktop.recipes;
+    let console = vm.console()?;
+    let mut tried = Vec::new();
+    let mut package = None;
+    for candidate in candidates.iter().filter(|c| !default_set.iter().any(|d| d == *c)) {
+        eprintln!("    -> Install the catalog program {candidate} (recipe --system install)");
+        let (code, output) = run_code(console, &format!("recipe --system install {candidate} 2>&1"), Budget::Stage)?;
+        if code == 0 {
+            // Only a program that runs before the update tells whether the update broke it.
+            let (runs, printed) = program_runs(console, candidate)?;
+            if runs {
+                package = Some((*candidate).to_owned());
+                break;
+            }
+            tried.push(format!("{candidate}: installed, but does not run before the update:\n{printed}"));
+            continue;
+        }
+        tried.push(format!("{candidate}: exit {code}:\n{}", output.lines().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")));
+    }
+    let package = package.with_context(|| {
+        format!(
+            "no catalog program outside the default set installed on {}; tried:\n{}\nThe guest needs a route to the internet (its default gateway, DNS) for the program's upstream files",
+            variant.id,
+            tried.join("\n\n")
+        )
+    })?;
+    let profile_before = ok(console, "sha256sum /etc/profile | awk '{print $1}'", Budget::Command)?;
+    ok(console, &format!("printf '%s\\n' {} >> /etc/profile", shell_quote(PROFILE_LINE)), Budget::Command)?;
+    let home = format!("kept across the update, written at serial {}", booted_serial(console)?);
+    ok(
+        console,
+        &format!(
+            "mkdir -p {dir} && printf '%s\\n' {text} > {HOME_FILE} && sync",
+            dir = shell_quote(Path::new(HOME_FILE).parent().unwrap().to_str().unwrap()),
+            text = shell_quote(&home)
+        ),
+        Budget::Command,
+    )?;
+    if mode == InstallMode::Ab {
+        // The program went into the other root: boot it once and let it become the default.
+        let other = recab_status(console)?["other"].clone();
+        ok(console, "recab boot-other 2>&1", Budget::Command)?;
+        vm.shutdown_from_guest("reboot")?;
+        drop(vm);
+        vm = machine.boot()?;
+        let console = vm.console()?;
+        let now = recab_status(console)?;
+        ensure!(now["booted"] == other, "after recab boot-other and a reboot, root {other} was expected to boot: {now}");
+        wait_default(console, &other)?;
+        // The /etc line was written in the root that booted before; write it here too.
+        let has = run_code(console, &format!("grep -qxF {} /etc/profile", shell_quote(PROFILE_LINE)), Budget::Command)?.0 == 0;
+        if !has {
+            ok(console, &format!("printf '%s\\n' {} >> /etc/profile && sync", shell_quote(PROFILE_LINE)), Budget::Command)?;
+        }
+    }
+    Ok((vm, Changes { package, profile_before, home }))
+}
+
+/// Whether `/usr/bin/<program>` runs: `--version`, else `--help`, exits 0 (with Qt's offscreen
+/// platform, within 20 seconds). Any other end (a crash such as 139, a loader error, a timeout)
+/// is not running. Also what it printed.
+fn program_runs(console: &mut Console, program: &str) -> Result<(bool, String)> {
+    let mut printed = String::new();
+    for flag in ["--version", "--help"] {
+        let (code, output) = run_code(
+            console,
+            &format!("timeout 20 env QT_QPA_PLATFORM=offscreen /usr/bin/{program} {flag} 2>&1"),
+            Budget::Command,
+        )?;
+        if code == 0 && !LOADER_ERRORS.iter().any(|e| output.contains(e)) {
+            return Ok((true, output));
+        }
+        printed.push_str(&format!("{program} {flag}: exit {code}\n{output}\n"));
+    }
+    Ok((false, printed))
+}
+
+/// The daily notice job writes `available.json` naming `to`.
+fn daily_notice(console: &mut Console, init: InitSystem, env: &str, to: u64) -> Result<()> {
+    ok(console, &format!("rm -f {STATE_DIR}/available.json"), Budget::Command)?;
+    match init {
+        InitSystem::Openrc => {
+            // The job waits a random time of up to one hour first: a `sleep` that returns at once
+            // stands in for that wait only.
+            ok(
+                console,
+                &format!(
+                    "mkdir -p /run/update-scenario-shim && printf '#!/bin/sh\\nexit 0\\n' > /run/update-scenario-shim/sleep && chmod 0755 /run/update-scenario-shim/sleep \
+                     && env PATH=/run/update-scenario-shim:$PATH {env} {PERIODIC_NOTICE} 2>&1"
+                ),
+                Budget::Stage,
+            )?;
+        }
+        InitSystem::Systemd => {
+            // The service does not see this shell's environment; the manager's does.
+            let names: Vec<&str> = env.split_whitespace().filter_map(|pair| pair.split_once('=').map(|(k, _)| k)).collect();
+            ok(console, &format!("systemctl set-environment {env}"), Budget::Command)?;
+            let started = run_code(console, &format!("systemctl start {NOTICE_SERVICE} 2>&1"), Budget::Stage);
+            ok(console, &format!("systemctl unset-environment {}", names.join(" ")), Budget::Command)?;
+            let (code, output) = started?;
+            ensure!(code == 0, "ran `systemctl start {NOTICE_SERVICE}`; it exited {code}. It printed:\n{output}");
+        }
+    }
+    let command = format!("cat {STATE_DIR}/available.json");
+    let notice = parse_json(&command, &ok(console, &command, Budget::Command)?)
+        .context("the daily notice job wrote no available.json")?;
+    ensure!(
+        notice["available"]["serial"].as_u64() == Some(to),
+        "the daily notice job's available.json does not name serial {to}: {notice}"
+    );
+    Ok(())
+}
+
+/// `recupdate check` refuses `channel`, which names `serial`, below the installed `installed`.
+fn refuses_lower(console: &mut Console, channel: &ReleaseChannel, serial: u64, installed: u64) -> Result<()> {
+    ok(console, &channel.guest_setup(), Budget::Command)?;
+    let check = format!("env {} recupdate check 2>&1", channel.guest_env());
+    let (code, output) = run_code(console, &check, Budget::Stage)?;
+    ensure!(
+        code != 0 && output.contains("lower than the installed serial"),
+        "ran `{check}` against a channel of serial {serial}; it was to refuse it as lower than the installed serial {installed}. Exit {code}; it printed:\n{output}"
+    );
+    Ok(())
+}
+
+/// Install, change, update and check, from one published release.
+fn update_from(
+    h: &Harness,
+    from: &Published,
+    to: &ToBase,
+    release: &PreparedRelease,
+    mode: InstallMode,
+    dir: &Path,
+) -> Result<String> {
+    let variant = &h.variant;
+    let os_id = variant.contract.identity.os_id.clone();
+    let init = variant.contract.profile.init;
+    fs::create_dir_all(dir)?;
+    let uploads = dir.join("uploads");
+    let (disk, vars) = install_published(h, from, mode, dir)?;
+    let mut machine = Machine { h, disk, vars, dir: dir.to_path_buf(), boots: 0 };
+
+    // 2. The person's changes.
+    let mut vm = machine.boot()?;
+    let serial = booted_serial(vm.console()?)?;
+    ensure!(serial == from.serial, "the system installed from {}-{} records serial {serial}", from.os, from.serial);
+    let (mut vm_changed, changes) = make_changes(&mut machine, vm, mode)?;
+    let other;
+    vm = {
+        let console = vm_changed.console()?;
+        let gateway = host_address(console)?;
+
+        // 3. A damaged base is refused and changes nothing. First the control: the same fetch
+        // against the undamaged release succeeds, so the refusal below is the damage's alone.
+        let good = ReleaseChannel::start(release, &gateway, &uploads, Variation::default())?;
+        ok(console, &good.guest_setup(), Budget::Command)?;
+        let fetch = format!("env {} recupdate fetch 2>&1", good.guest_env());
+        ok(console, &fetch, Budget::Stage).context("the positive control: fetching the undamaged release must succeed")?;
+        ok(console, &format!("rm -rf {RECUPDATE_CACHE}/{}", to.serial), Budget::Command)?;
+        drop(good);
+        let damaged = ReleaseChannel::start(release, &gateway, &uploads, Variation { damaged_base: true, ..Default::default() })?;
+        ok(console, &damaged.guest_setup(), Budget::Command)?;
+        let before = boot_state(console, mode)?;
+        let fetch = format!("env {} recupdate fetch 2>&1", damaged.guest_env());
+        let (code, output) = run_code(console, &fetch, Budget::Stage)?;
+        // recupdate's fetch names the mismatch: "base.tar.zst has SHA-256 X, the signed manifest says Y".
+        ensure!(
+            code != 0 && output.contains("base.tar.zst has SHA-256") && output.contains("the signed manifest says"),
+            "ran `{fetch}` against a channel whose base.tar.zst has one byte changed; it was to fail naming the SHA-256 mismatch \
+             (\"base.tar.zst has SHA-256 ..., the signed manifest says ...\"). Exit {code}; it printed:\n{output}"
+        );
+        let after = boot_state(console, mode)?;
+        ensure!(before == after, "the refused fetch changed the release record or the boot choice:\nbefore:\n{before}\nafter:\n{after}");
+        ok(console, &format!("rm -rf {RECUPDATE_CACHE}/{}", to.serial), Budget::Command)?;
+        drop(damaged);
+
+        // A channel naming a serial below the installed one is refused by the old code too
+        // (serial 1 has nothing below it; the new code is checked after the update).
+        if from.serial > 1 {
+            let lower = ReleaseChannel::start(release, &gateway, &uploads, Variation { serial: Some(from.serial - 1), ..Default::default() })?;
+            refuses_lower(console, &lower, from.serial - 1, from.serial)?;
+        }
+
+        // 4. The daily notice, then 5. the update.
+        let channel = ReleaseChannel::start(release, &gateway, &uploads, Variation::default())?;
+        ok(console, &channel.guest_setup(), Budget::Command)?;
+        let env = channel.guest_env();
+        daily_notice(console, init, &env, to.serial)?;
+        let update = match mode {
+            InstallMode::Ab => format!("env {env} recab update --json 2>&1"),
+            InstallMode::Mutable => format!("env {env} recupdate apply --json 2>&1"),
+        };
+        eprintln!("    -> Update {}-{} to serial {} ({update})", from.os, from.serial, to.serial);
+        let (code, output) = run_code(console, &update, Budget::Setup)?;
+        fs::write(dir.join("update.log"), &output)?;
+        ensure!(code == 0, "ran `{update}`; it exited {code}. It printed:\n{output}");
+        other = (mode == InstallMode::Ab).then(|| recab_status(console)).transpose()?.map(|s| s["other"].clone());
+        vm_changed.shutdown_from_guest("reboot")?;
+        drop(vm_changed);
+        drop(channel);
+        machine.boot()?
+    };
+
+    // 6. The updated system.
+    let console = vm.console()?;
+    let gateway = host_address(console)?;
+    let channel = ReleaseChannel::start(release, &gateway, &uploads, Variation::default())?;
+    ok(console, &channel.guest_setup(), Budget::Command)?;
+    let serial = booted_serial(console)?;
+    ensure!(serial == to.serial, "after the update and a reboot the system records serial {serial}; the update was to serial {}", to.serial);
+    let os = ok(console, "cat /usr/lib/os-release", Budget::Command)?;
+    ensure!(
+        os_release_value(&os, "VERSION_ID").as_deref() == Some(to.version_id.as_str()),
+        "the updated system's os-release VERSION_ID is {:?}; the new base's is {}",
+        os_release_value(&os, "VERSION_ID"),
+        to.version_id
+    );
+    if let Some(end) = &to.support_end {
+        ensure!(
+            os_release_value(&os, "SUPPORT_END").as_deref() == Some(end.as_str()),
+            "the updated system's os-release SUPPORT_END is {:?}; the new base's is {end}",
+            os_release_value(&os, "SUPPORT_END")
+        );
+    }
+    let kernel = ok(console, "uname -r", Budget::Command)?;
+    ensure!(
+        to.kernels.contains(&kernel),
+        "the updated system runs kernel {kernel}; the new base has modules for {:?}, so the update did not boot the new kernel",
+        to.kernels
+    );
+    for (program, sha) in &to.programs {
+        let got = ok(console, &format!("sha256sum /{program} | awk '{{print $1}}'"), Budget::Command)?;
+        ensure!(&got == sha, "/{program} on the updated system has SHA-256 {got}; the new base's has {sha}");
+    }
+    ok(console, &channel.upload_command(&format!("/{}", levitate_recipe::system::RECEIPT), "system.json"), Budget::Command)?;
+    let receipt_text = fs::read_to_string(uploads.join("system.json")).context("reading the receipt the guest sent")?;
+    let receipt = levitate_recipe::system::Receipt::parse(Some(&receipt_text)).context("the updated system's Recipe receipt")?;
+    let base = receipt
+        .packages
+        .get(levitate_recipe::system::BASE_PACKAGE)
+        .context("the updated system's Recipe receipt has no base package")?;
+    for (program, sha) in &to.programs {
+        let entry = base.files.get(program.as_str()).with_context(|| {
+            let owner = receipt.packages.values().find(|p| p.files.contains_key(program.as_str())).map(|p| p.name.clone());
+            format!("Recipe's receipt does not give {program} to the base package (owner: {owner:?})")
+        })?;
+        ensure!(
+            entry.sha256.as_deref() == Some(sha.as_str()),
+            "Recipe's receipt records {program} in the base with SHA-256 {:?}; the new base's is {sha}",
+            entry.sha256
+        );
+    }
+    match mode {
+        InstallMode::Ab => {
+            let other = other.context("no other root was read before the reboot")?;
+            let now = recab_status(console)?;
+            ensure!(now["booted"] == other, "after recab update and a reboot, root {other} was expected to boot: {now}");
+            wait_default(console, &other)?;
+        }
+        InstallMode::Mutable => {
+            let entry = format!("{os_id}-{}.conf", to.serial);
+            let esp = recpart::policy::ESP_MOUNT;
+            let loader = ok(console, &format!("cat {esp}/loader/loader.conf"), Budget::Command)?;
+            ensure!(
+                loader.lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["default", entry.as_str()]),
+                "{esp}/loader/loader.conf does not make {entry} the default:\n{loader}"
+            );
+            let entries = ok(console, &format!("ls {esp}/loader/entries"), Budget::Command)?;
+            ensure!(
+                entries.lines().any(|l| l.trim() == entry) && entries.lines().any(|l| l.trim().ends_with(".conf") && l.trim() != entry),
+                "{esp}/loader/entries must hold {entry} and the entry that booted before it; it holds:\n{entries}"
+            );
+        }
+    }
+
+    // The base-move check ran for this serial at boot.
+    let report_path = format!("{STATE_DIR}/after-update.json");
+    ok(
+        console,
+        &format!("(i=0; while [ $i -lt 60 ]; do grep -q '\"serial\": {}' {report_path} 2>/dev/null && exit 0; i=$((i+1)); sleep 2; done; exit 1)", to.serial),
+        Budget::Started,
+    )
+    .with_context(|| format!("{report_path} does not name serial {} two minutes after boot: the recupdate-after-update job did not run", to.serial))?;
+    let report = parse_json(&report_path, &ok(console, &format!("cat {report_path}"), Budget::Command)?)?;
+    if let Some(error) = report["error"].as_str() {
+        bail!("the base-move check (recupdate after-update) could not run on serial {}: {error}", to.serial);
+    }
+    let checked = ok(console, &format!("cat {STATE_DIR}/checked-serial"), Budget::Command)?;
+    ensure!(checked == to.serial.to_string(), "{STATE_DIR}/checked-serial is {checked:?}, the installed serial is {}", to.serial);
+    let listed = report["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|e| e["package"].as_str() == Some(changes.package.as_str()));
+    // On a fresh update nothing but the person's catalog program may be listed: a release
+    // group or a program that loads its libraries from its own folder (Firefox) listed here
+    // is a false finding of the check.
+    let others: Vec<String> = report["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["package"].as_str() != Some(changes.package.as_str()))
+        .map(|e| format!("{} ({})", e["package"].as_str().unwrap_or("?"), e["libraries"]))
+        .collect();
+    ensure!(
+        others.is_empty(),
+        "on a fresh update the base-move check lists packages other than the catalog program {}: {}\nafter-update.json: {report}",
+        changes.package,
+        others.join(", ")
+    );
+    // `recipe --system installed` shows the recorded findings without running the check.
+    let installed_cmd = "recipe --system installed --json";
+    let installed = parse_json(installed_cmd, &ok(console, installed_cmd, Budget::Stage)?)?;
+    let shown = if installed["booted"].is_object() { &installed["booted"]["broken_libraries"] } else { &installed["broken_libraries"] };
+    ensure!(
+        shown.as_array().map(Vec::len) == report["entries"].as_array().map(Vec::len),
+        "`{installed_cmd}` shows broken_libraries {shown}; after-update.json for serial {} lists {}",
+        to.serial,
+        report["entries"]
+    );
+    let (runs, output) = program_runs(console, &changes.package)?;
+    let program = if runs {
+        format!("{} runs", changes.package)
+    } else if listed {
+        format!("{} needs a library the new base lacks, and the base-move check lists it", changes.package)
+    } else {
+        bail!(
+            "the catalog program {} does not run on the updated system (it ran before the update) and the base-move check does not list it:\n{output}\nafter-update.json: {report}",
+            changes.package
+        );
+    };
+
+    // The person's changes are kept.
+    ok(console, &format!("grep -qxF {} /etc/profile", shell_quote(PROFILE_LINE)), Budget::Command)
+        .context("the line added to /etc/profile is gone after the update")?;
+    if let Some(new) = to.profile.as_ref().filter(|new| mode == InstallMode::Mutable && **new != changes.profile_before) {
+        let got = ok(console, "sha256sum /etc/profile.recipe-new | awk '{print $1}'", Budget::Command).context(
+            "the new base changed /etc/profile and the person had changed it too, so Recipe keeps theirs and puts the base's beside it as /etc/profile.recipe-new; that file is missing",
+        )?;
+        ensure!(&got == new, "/etc/profile.recipe-new has SHA-256 {got}; the new base's etc/profile has {new}");
+    }
+    let home = ok(console, &format!("cat {HOME_FILE}"), Budget::Command)?;
+    ensure!(home == changes.home, "{HOME_FILE} reads {home:?} after the update; it was {:?}", changes.home);
+
+    // The init system reports nothing failed.
+    match init {
+        InitSystem::Openrc => {
+            let crashed = ok(console, "rc-status --crashed 2>&1", Budget::Command)?;
+            ensure!(crashed.is_empty(), "OpenRC reports crashed services on the updated system:\n{crashed}");
+        }
+        InitSystem::Systemd => {
+            let (_, state) = run_code(console, "systemctl is-system-running --wait 2>&1", Budget::Started)?;
+            if state.trim() != "running" {
+                let failed = run_code(console, "systemctl --failed --no-legend 2>&1", Budget::Command)?.1;
+                bail!("systemd reports the updated system {}; failed units:\n{failed}", state.trim());
+            }
+        }
+    }
+    let login = crate::guest::run_evidence(
+        console,
+        variant,
+        &Evidence::named("login"),
+        &[("SCENARIO_LOGIN_CONSOLE", "7"), ("SCENARIO_TEXT_CONSOLE", "1")],
+    )?;
+
+    // A lower serial is refused; nothing newer is found.
+    let lower = ReleaseChannel::start(release, &gateway, &uploads, Variation { serial: Some(to.serial - 1), ..Default::default() })?;
+    refuses_lower(console, &lower, to.serial - 1, to.serial)?;
+    drop(lower);
+    ok(console, &channel.guest_setup(), Budget::Command)?;
+    let check = format!("env {} recupdate check --json", channel.guest_env());
+    let report = parse_json(&check, &ok(console, &check, Budget::Stage)?)?;
+    ensure!(report["available"].is_null(), "ran `{check}` on the updated system; it reports a newer release: {report}");
+    vm.shutdown_from_guest("poweroff")?;
+    drop(channel);
+    Ok(format!(
+        "{}-{} ({}) {mode}: {program}; serial {} ({}) booted kernel {kernel} with the new base's recab, recab-gui and updater-gui owned by the base; damaged base and lower serial refused; changes kept; {login}",
+        from.os, from.serial, from.version, to.serial, to.version
+    ))
+}
+
+pub(super) fn run(h: &Harness, to_iso: &Path, run_dir: &Path) -> Result<String> {
+    let variant = &h.variant;
+    let mode = h.install_mode;
+    let os_id = variant.contract.identity.os_id.clone();
+    let release_dir = to_iso.parent().context("the release ISO has no folder")?;
+    let release = PreparedRelease::read(release_dir).with_context(|| {
+        format!("reading the release build {}; `cargo xtask build release {}` writes it", release_dir.display(), variant.id)
+    })?;
+    let froms = from_serials(h, &os_id, release.serial)?;
+    let to = ToBase::read(&release, release_dir, &run_dir.join("to-base"))?;
+    let mut done = Vec::new();
+    for serial in froms {
+        let from = release_cache::fetch(&variant.repo_root, &os_id, serial, Want { install: true, base: false })?;
+        let evidence = update_from(h, &from, &to, &release, mode, &run_dir.join(format!("from-{serial}")))
+            .with_context(|| format!("updating {os_id}-{serial} to serial {} ({mode})", to.serial))?;
+        done.push(evidence);
+    }
+    Ok(done.join(" | "))
+}

@@ -17,8 +17,8 @@ use distro_contract::Variant;
 
 /// Kernel console arguments for the installed system: the screen and the
 /// serial port the tests read.
-const VGA_CONSOLE: &str = "console=tty0";
-const SERIAL_CONSOLE: &str = "console=ttyS0,115200n8";
+pub(super) const VGA_CONSOLE: &str = "console=tty0";
+pub(super) const SERIAL_CONSOLE: &str = "console=ttyS0,115200n8";
 
 /// What the test system needs beyond the shipped tools.
 pub struct TestSystem<'a> {
@@ -50,7 +50,7 @@ pub fn install(
     let disk = disks
         .disks
         .iter()
-        .find(|d| !d.read_only && !d.target.path.starts_with("/dev/loop"))
+        .find(|d| !d.read_only && !d.install_medium)
         .context("recpart lists no writable disk to install to")?
         .target
         .path
@@ -98,7 +98,7 @@ pub fn install(
     // Exercise the shipped setup frontend. It installs the medium's default
     // software set through Recipe (when the medium carries one), delegates
     // filesystem policy to the setup program installed by the system recipe
-    // and, for A/B, the boot layout to the live medium's recab.
+    // and, for A/B, the boot layout to recab (in the extracted base).
     let mut setup = format!(
         "recsetup apply --root {t} --hostname {} --root-password --passwords-stdin --machine-id --boot {} --kernel {} --options {}",
         shell_quote(&variant.contract.identity.default_hostname),

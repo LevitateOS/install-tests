@@ -1,0 +1,750 @@
+//! machine-state (docs/production-readiness-designs/01-per-machine-state.md,
+//! "Verification"): on an installed A/B system, `/etc` is the computer's
+//! settings, writable and shared by both roots.
+//!
+//! On the install run's disk (a disposable overlay, kept for every boot of the
+//! run), booted from root A:
+//!
+//! 1. `/run/recab/settings` says `shared`. The settings are changed the way a
+//!    person changes them: a user is added and its password changed
+//!    (`useradd`/busybox `adduser`, then `chpasswd` twice), the time zone and
+//!    the host name are set (`timedatectl`/`hostnamectl` on systemd, the files
+//!    on OpenRC), a NetworkManager connection is saved (`nmcli connection
+//!    add`, where NetworkManager is installed), a CUPS queue is added
+//!    (`lpadmin`, LevitateOS only, where CUPS is installed) and the login
+//!    screen's guest entry is switched off in `/etc/reclogin.conf` (where the
+//!    login screen is installed). What an install does not have is named in
+//!    the evidence, never passed silently.
+//! 2. Restart: everything is still there, and the user logs in on the serial
+//!    console with the changed password.
+//! 3. `recab copy`, `recab boot-other`, restart into the other root: all still
+//!    there. `recab boot-other` again, restart into the first root: all still
+//!    there.
+//! 4. The other root's own `/etc` (`/run/recab/other/etc`) holds none of it.
+//! 5. The upper (`/var/lib/recab/etc/upper`) has no `trusted.overlay.redirect`
+//!    or `trusted.overlay.metacopy` attribute, and the overlay on `/etc` runs
+//!    with `index`, `metacopy`, `redirect_dir` and `xino` off. The kernel
+//!    prints an option in `/proc/mounts` only when it differs from the
+//!    kernel's default, so an option that `/proc/mounts` leaves out passes only
+//!    when the overlay module's default for it (`/sys/module/overlay/
+//!    parameters`) is off as well.
+//! 6. `/run/recab/booted` is unmounted by hand and `recab copy` runs: recab
+//!    makes the bind again, and the other root's `/etc` equals the booted
+//!    root's shipped `/etc` (`/run/recab/booted/etc`), `fstab` aside (copy
+//!    writes the other root's root line into it).
+//!
+//! The shutdown check runs at every boot of this and the other topic-01
+//! scenarios: the installed initramfs's `e2fsck -p` of `/var` printed
+//! `<device>: clean,` and replayed no journal, so the previous shutdown left
+//! `/var` clean.
+//!
+//! This module also holds what the other topic-01 scenarios share: the
+//! machine booted again and again, the serial-shell session, the settings
+//! and their checks.
+
+use anyhow::{Context, Result, bail, ensure};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use distro_contract::Variant;
+use distro_contract::profile::{Flavour, InitSystem};
+use recab::Slot;
+use recqemu::shell_quote;
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use super::guest_shell::{json, ok, run as run_code};
+use super::{Harness, InstallMode, InstallRun, ScenarioId, Skipped, overlay_install};
+use crate::budget::Budget;
+use crate::qemu::session::{self, Vars, VmSpec};
+use crate::qemu::{Console, wait_installed_boot};
+
+/// What the boot wrote about the settings: `shared`, `temporary` or `locked`,
+/// and a second line with the reason or notes.
+pub(super) const SETTINGS_FILE: &str = "/run/recab/settings";
+/// The settings' store on `/var`.
+pub(super) const SETTINGS_DIR: &str = "/var/lib/recab/etc";
+/// The overlay upper: what this computer changed in `/etc`.
+pub(super) const UPPER: &str = "/var/lib/recab/etc/upper";
+/// The booted root bound without anything mounted in it.
+pub(super) const BOOTED: &str = "/run/recab/booted";
+/// What the other root holds.
+pub(super) const OTHER_JSON: &str = "/var/lib/recab/other.json";
+/// systemd-boot's vendor GUID, which names its EFI variables.
+const LOADER_VENDOR_GUID: &str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+/// The overlay options the initramfs pins, and the overlay module parameter
+/// that holds each one's kernel default.
+const PINNED_OPTIONS: [(&str, &str); 4] = [
+    ("index", "index"),
+    ("metacopy", "metacopy"),
+    ("redirect_dir", "redirect_dir"),
+    ("xino", "xino_auto"),
+];
+
+/// Skip (no record) when the install run is not of `mode`.
+pub(super) fn require_mode(install: &InstallRun, mode: InstallMode, scenario: ScenarioId) -> Result<()> {
+    if install.mode != mode {
+        return Err(Skipped(format!(
+            "{scenario} checks a {mode} install; the selected install run is a {} install (pass --mode {mode})",
+            install.mode
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// The install run's disk and UEFI variables, booted again and again.
+pub(super) struct Machine<'a> {
+    pub h: &'a Harness,
+    scenario: ScenarioId,
+    flavour: Flavour,
+    disk: PathBuf,
+    vars: PathBuf,
+    pub run_dir: &'a Path,
+    pub boots: usize,
+    /// root's password as the next boot's settings hold it.
+    pub root_password: String,
+}
+
+impl<'a> Machine<'a> {
+    pub fn new(h: &'a Harness, install: &InstallRun, scenario: ScenarioId, run_dir: &'a Path) -> Result<Self> {
+        let (disk, vars) = overlay_install(install, run_dir)?;
+        Ok(Self {
+            h,
+            scenario,
+            flavour: install.flavour,
+            disk,
+            vars,
+            run_dir,
+            boots: 0,
+            root_password: crate::expect::root_password(&h.variant).to_owned(),
+        })
+    }
+
+    pub fn init(&self) -> InitSystem {
+        self.h.variant.contract.profile.init
+    }
+
+    pub fn os_id(&self) -> &str {
+        &self.h.variant.contract.identity.os_id
+    }
+
+    /// Boot to the login prompt; nobody is logged in.
+    pub fn boot_to_prompt(&mut self) -> Result<Sys> {
+        self.boots += 1;
+        let log = self.run_dir.join(format!("boot-{:02}.serial.log", self.boots));
+        let mut vm = session::spawn(VmSpec {
+            disk: Some(&self.disk),
+            flavour: self.flavour,
+            vars: Vars::Existing(&self.vars),
+            serial_log: Some(&log),
+            ..VmSpec::new(&self.h.variant, self.scenario)
+        })?;
+        wait_installed_boot(vm.console()?, &self.h.variant)
+            .with_context(|| format!("boot {} did not reach the login prompt", self.boots))?;
+        Ok(Sys { vm, log, user: None })
+    }
+
+    /// Boot, log in as root with the password the settings hold, and run the
+    /// shutdown check.
+    pub fn boot(&mut self) -> Result<Sys> {
+        let password = self.root_password.clone();
+        self.boot_with(&password)
+    }
+
+    /// Boot and log in as root with `password` (a boot that does not use the
+    /// stored settings knows the root's own password).
+    pub fn boot_with(&mut self, password: &str) -> Result<Sys> {
+        let boot = self.boots + 1;
+        let mut sys = self.boot_to_prompt()?;
+        sys.login_root(password)
+            .with_context(|| format!("root could not log in at boot {boot}"))?;
+        sys.check_var_clean()?;
+        Ok(sys)
+    }
+}
+
+/// A booted system and its serial console.
+pub(super) struct Sys {
+    vm: session::Vm,
+    /// This boot's serial transcript.
+    pub log: PathBuf,
+    /// Who is logged in on the console.
+    user: Option<String>,
+}
+
+impl Sys {
+    pub fn console(&mut self) -> Result<&mut Console> {
+        self.vm.console()
+    }
+
+    /// A short command that must exit 0; what it printed, trimmed.
+    pub fn sh(&mut self, command: &str) -> Result<String> {
+        ok(self.vm.console()?, command, Budget::Command)
+    }
+
+    /// A command that must exit 0 within `budget`.
+    pub fn ok(&mut self, command: &str, budget: Budget) -> Result<String> {
+        ok(self.vm.console()?, command, budget)
+    }
+
+    /// A command's exit code and output.
+    pub fn code(&mut self, command: &str, budget: Budget) -> Result<(i32, String)> {
+        run_code(self.vm.console()?, command, budget)
+    }
+
+    /// What a probe printed, whatever its exit code.
+    pub fn probe(&mut self, command: &str) -> Result<String> {
+        Ok(self.code(command, Budget::Command)?.1.trim().to_owned())
+    }
+
+    pub fn json(&mut self, command: &str) -> Result<Value> {
+        let out = self.sh(command)?;
+        json(command, &out)
+    }
+
+    /// `recab --json status`.
+    pub fn status(&mut self) -> Result<Value> {
+        self.json("recab --json status")
+    }
+
+    /// The booted root, as recab names it.
+    pub fn booted(&mut self) -> Result<Slot> {
+        let status = self.status()?;
+        match status["booted"].as_str() {
+            Some("A") | Some("a") => Ok(Slot::A),
+            Some("B") | Some("b") => Ok(Slot::B),
+            _ => bail!("recab --json status names no booted root A or B: {status}"),
+        }
+    }
+
+    pub fn expect_booted(&mut self, slot: Slot, when: &str) -> Result<()> {
+        let booted = self.booted()?;
+        ensure!(booted == slot, "{when}: root {slot} was expected to boot, root {booted} booted");
+        Ok(())
+    }
+
+    /// The two lines of `/run/recab/settings`.
+    pub fn settings(&mut self) -> Result<(String, String)> {
+        let text = self
+            .sh(&format!("cat {SETTINGS_FILE}"))
+            .with_context(|| format!("this boot wrote no {SETTINGS_FILE}: the installed initramfs does not set up the settings"))?;
+        let mut lines = text.lines();
+        Ok((
+            lines.next().unwrap_or_default().trim().to_owned(),
+            lines.next().unwrap_or_default().trim().to_owned(),
+        ))
+    }
+
+    /// `/run/recab/settings` and `recab status` both say `word`.
+    pub fn expect_settings(&mut self, word: &str, when: &str) -> Result<(String, String)> {
+        let (first, second) = self.settings()?;
+        ensure!(
+            first == word,
+            "{when}: {SETTINGS_FILE} says '{first}' (second line: '{second}'), '{word}' was expected"
+        );
+        let status = self.status()?;
+        ensure!(
+            status["settings"].as_str() == Some(word),
+            "{when}: {SETTINGS_FILE} says '{word}' but recab --json status has \"settings\": {}",
+            status["settings"]
+        );
+        Ok((first, second))
+    }
+
+    /// `cat /proc/sys/kernel/random/boot_id`.
+    pub fn boot_id(&mut self) -> Result<String> {
+        self.sh("cat /proc/sys/kernel/random/boot_id")
+    }
+
+    fn logout(&mut self) -> Result<()> {
+        if self.user.take().is_some() {
+            self.vm.console()?.send("exit\n").context("logging out on the serial console")?;
+        }
+        Ok(())
+    }
+
+    pub fn login_root(&mut self, password: &str) -> Result<()> {
+        self.logout()?;
+        crate::qemu::login(self.vm.console()?, "root", password)?;
+        self.user = Some("root".to_owned());
+        Ok(())
+    }
+
+    /// Log in as `user` on the serial console and check the shell runs as it.
+    pub fn login_user(&mut self, user: &str, password: &str) -> Result<()> {
+        self.logout()?;
+        self.vm
+            .console()?
+            .login(user, password, Budget::Login.get())
+            .with_context(|| format!("{user} could not log in on the serial console with its changed password"))?;
+        self.user = Some(user.to_owned());
+        let who = self.sh("id -un")?;
+        ensure!(who == user, "logged in as {user}, but the shell runs as '{who}'");
+        Ok(())
+    }
+
+    /// Try to log in as `user`; the login must not reach a shell. What the
+    /// failed login said.
+    pub fn login_fails(&mut self, user: &str, password: &str, what: &str) -> Result<String> {
+        self.logout()?;
+        match self.vm.console()?.login(user, password, Budget::Login.get()) {
+            Ok(()) => {
+                self.user = Some(user.to_owned());
+                bail!("{what}: the login as {user} reached a shell; it was expected to fail")
+            }
+            Err(err) => Ok(format!("{err:#}")),
+        }
+    }
+
+    /// Like [`login_fails`](Self::login_fails), and the password must have
+    /// been refused (not a login that timed out).
+    pub fn login_refused(&mut self, user: &str, password: &str, what: &str) -> Result<()> {
+        let why = self.login_fails(user, password, what)?;
+        ensure!(
+            why.contains("rejected"),
+            "{what}: the login as {user} failed, but not because the password was refused:\n{why}"
+        );
+        Ok(())
+    }
+
+    pub fn reboot(mut self) -> Result<()> {
+        self.vm.shutdown_from_guest("reboot")
+    }
+
+    pub fn poweroff(mut self) -> Result<()> {
+        self.vm.shutdown_from_guest("poweroff")
+    }
+
+    /// The shutdown check: this boot's initramfs ran `e2fsck -p` on `/var`,
+    /// which found it clean and replayed no journal. A system without a
+    /// separate `/var` (a mutable install) has nothing to check.
+    pub fn check_var_clean(&mut self) -> Result<()> {
+        let var = self.probe("findmnt -n -o SOURCE /var")?;
+        let root = self.probe("findmnt -n -o SOURCE /")?;
+        if var.is_empty() || var == root || !var.starts_with('/') {
+            return Ok(());
+        }
+        let device = format!("{var}:");
+        let mut text = String::new();
+        for _ in 0..20 {
+            text = fs::read_to_string(&self.log).unwrap_or_default();
+            if text.lines().any(|l| l.contains(&device)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let fsck: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("clean,") || l.contains("recovering journal") || l.contains("e2fsck"))
+            .collect();
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains(&device)).collect();
+        ensure!(
+            !lines.iter().any(|l| l.contains("recovering journal")),
+            "the initramfs's e2fsck replayed the journal of /var ({var}) at this boot: the previous shutdown did not leave /var unmounted or read-only and clean. Its lines in {}:\n{}",
+            self.log.display(),
+            lines.join("\n")
+        );
+        ensure!(
+            lines.iter().any(|l| l.contains(": clean,")),
+            "the boot log {} has no '{var}: clean,' line from the initramfs's e2fsck -p of /var. The e2fsck lines it has:\n{}",
+            self.log.display(),
+            fsck.join("\n")
+        );
+        Ok(())
+    }
+}
+
+/// Write systemd-boot's `LoaderEntryOneShot` so the next boot starts entry
+/// `id` (an entry file name on the ESP). recab never picks the
+/// shipped-settings entries, so the scenario writes the variable as bootctl
+/// does: 4 bytes of attributes and the NUL-terminated UTF-16LE id.
+pub(super) fn pick_entry_once(sys: &mut Sys, id: &str) -> Result<()> {
+    let entry = format!("{}/{}/{id}", recpart::policy::ESP_MOUNT, recab::ENTRIES_DIR);
+    sys.sh(&format!("test -f {entry}"))
+        .with_context(|| format!("the boot entry {entry} does not exist"))?;
+    let mut bytes = 7u32.to_le_bytes().to_vec();
+    for unit in id.encode_utf16().chain([0]) {
+        bytes.extend(unit.to_le_bytes());
+    }
+    let var = format!("/sys/firmware/efi/efivars/LoaderEntryOneShot-{LOADER_VENDOR_GUID}");
+    sys.sh(&format!(
+        "f={var}; if [ -e \"$f\" ]; then chattr -i \"$f\" 2>/dev/null; rm -f \"$f\"; fi; printf '%s' {} | base64 -d > \"$f\"",
+        STANDARD.encode(&bytes)
+    ))
+    .with_context(|| format!("writing LoaderEntryOneShot = {id}"))?;
+    let back = sys.sh(&format!("od -An -tx1 {var} | tr -d ' \\n'"))?;
+    let want: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    ensure!(
+        back == want,
+        "LoaderEntryOneShot reads back as {back}, {want} (entry {id}) was written"
+    );
+    Ok(())
+}
+
+/// A root's shipped-settings entry file (`<os>-a-shipped.conf`).
+pub(super) fn shipped_entry(os_id: &str, slot: Slot) -> String {
+    format!("{}-shipped.conf", recab::layout_name(os_id, Some(slot)))
+}
+
+/// The settings every topic-01 scenario changes.
+pub(super) struct Settings {
+    pub user: String,
+    first_password: String,
+    /// The user's password after it was changed.
+    pub password: String,
+    hostname: String,
+    timezone: &'static str,
+    connection: &'static str,
+    queue: &'static str,
+}
+
+/// Which of the settings the install could take (what it has installed).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Applied {
+    nm: bool,
+    cups: bool,
+    reclogin: bool,
+}
+
+impl Settings {
+    pub fn new(variant: &Variant) -> Self {
+        Self {
+            user: "msuser".into(),
+            first_password: "ms-first-1".into(),
+            password: "ms-changed-2".into(),
+            // The login prompt the boot wait looks for is `<os_id> login:`;
+            // a host name that ends in the os id keeps it.
+            hostname: format!("ms-{}", variant.contract.identity.os_id),
+            timezone: "Europe/Amsterdam",
+            connection: "ms-probe",
+            queue: "msprobe",
+        }
+    }
+
+    /// Add the user (when it is not there yet) and set its password twice.
+    pub fn add_user(&self, sys: &mut Sys) -> Result<()> {
+        let user = &self.user;
+        if sys.probe(&format!("grep '^{user}:' /etc/passwd"))?.is_empty() {
+            sys.sh(&format!(
+                "if command -v useradd >/dev/null 2>&1; then useradd -m -s /bin/sh {user}; else adduser -D -s /bin/sh {user}; fi 2>&1"
+            ))
+            .with_context(|| format!("adding the user {user}"))?;
+        }
+        for password in [&self.first_password, &self.password] {
+            sys.sh(&format!(
+                "printf '%s\\n' {} | chpasswd 2>&1",
+                shell_quote(&format!("{user}:{password}"))
+            ))
+            .with_context(|| format!("setting {user}'s password"))?;
+        }
+        Ok(())
+    }
+
+    /// Change every setting the install has the program for.
+    pub fn apply(&self, sys: &mut Sys, init: InitSystem) -> Result<Applied> {
+        self.add_user(sys)?;
+        let tz = self.timezone;
+        sys.sh(&format!("test -e /usr/share/zoneinfo/{tz}"))
+            .with_context(|| format!("the system has no /usr/share/zoneinfo/{tz} (tzdata)"))?;
+        let host = &self.hostname;
+        match init {
+            InitSystem::Systemd => {
+                sys.sh(&format!("timedatectl set-timezone {tz} 2>&1"))?;
+                sys.sh(&format!("hostnamectl set-hostname {host} 2>&1"))?;
+            }
+            InitSystem::Openrc => {
+                sys.sh(&format!("ln -sf /usr/share/zoneinfo/{tz} /etc/localtime 2>&1"))?;
+                sys.sh(&format!("printf '%s\\n' {host} > /etc/hostname && hostname {host} 2>&1"))?;
+            }
+        }
+        let nm = !sys.probe("command -v nmcli")?.is_empty();
+        if nm {
+            sys.sh(&format!(
+                "nmcli connection add type ethernet ifname ms-none con-name {} autoconnect no 2>&1",
+                self.connection
+            ))
+            .context("saving a NetworkManager connection")?;
+        }
+        let cups = init == InitSystem::Systemd && !sys.probe("command -v lpadmin")?.is_empty();
+        if cups {
+            sys.sh(&format!(
+                "lpadmin -p {} -v socket://127.0.0.1:9100 -E 2>&1",
+                self.queue
+            ))
+            .context("adding a CUPS queue")?;
+        }
+        let reclogin = sys.code("test -f /etc/reclogin.conf", Budget::Command)?.0 == 0;
+        if reclogin {
+            sys.sh("printf 'guest = off\\n' >> /etc/reclogin.conf")
+                .context("switching the login screen's guest entry off")?;
+        }
+        Ok(Applied { nm, cups, reclogin })
+    }
+
+    /// What the evidence says about what was changed.
+    pub fn describe(&self, applied: Applied) -> String {
+        let mut done = vec!["a user and its password", "the time zone", "the host name"];
+        let mut left = Vec::new();
+        for (on, what) in [
+            (applied.nm, "a NetworkManager connection"),
+            (applied.cups, "a CUPS queue"),
+            (applied.reclogin, "the login screen's guest switch"),
+        ] {
+            if on { done.push(what) } else { left.push(what) }
+        }
+        let mut text = done.join(", ");
+        if !left.is_empty() {
+            text.push_str(&format!(" (not on this install: {})", left.join(", ")));
+        }
+        text
+    }
+
+    /// Every setting is in the running `/etc`, and the user logs in with its
+    /// changed password. root is logged in again afterwards.
+    pub fn check(&self, sys: &mut Sys, applied: Applied, root_password: &str, when: &str) -> Result<()> {
+        let user = &self.user;
+        let line = sys.probe(&format!("grep '^{user}:' /etc/passwd"))?;
+        ensure!(!line.is_empty(), "{when}: /etc/passwd has no {user}");
+        let host = sys.probe("cat /etc/hostname")?;
+        ensure!(host == self.hostname, "{when}: /etc/hostname is '{host}', '{}' was set", self.hostname);
+        let tz = sys.probe("readlink /etc/localtime")?;
+        ensure!(
+            tz.ends_with(self.timezone),
+            "{when}: /etc/localtime points at '{tz}', {} was set",
+            self.timezone
+        );
+        if applied.nm {
+            let names = sys.probe("nmcli -t -f NAME connection show 2>&1")?;
+            ensure!(
+                names.lines().any(|l| l.trim() == self.connection),
+                "{when}: NetworkManager does not know the saved connection {}; it lists:\n{names}",
+                self.connection
+            );
+            let files = sys.probe("ls /etc/NetworkManager/system-connections 2>&1")?;
+            ensure!(
+                files.contains(self.connection),
+                "{when}: /etc/NetworkManager/system-connections holds no file of {}:\n{files}",
+                self.connection
+            );
+        }
+        if applied.cups {
+            let (code, out) = sys.code(&format!("lpstat -v {} 2>&1", self.queue), Budget::Command)?;
+            ensure!(code == 0, "{when}: CUPS does not know the queue {} (lpstat exit {code}):\n{out}", self.queue);
+            let conf = sys.probe(&format!("grep -s '{}' /etc/cups/printers.conf", self.queue))?;
+            ensure!(!conf.is_empty(), "{when}: /etc/cups/printers.conf does not name the queue {}", self.queue);
+        }
+        if applied.reclogin {
+            let line = sys.probe("grep -x 'guest = off' /etc/reclogin.conf")?;
+            ensure!(!line.is_empty(), "{when}: /etc/reclogin.conf lost the line 'guest = off'");
+        }
+        sys.login_user(user, &self.password).with_context(|| when.to_owned())?;
+        sys.login_root(root_password)
+            .with_context(|| format!("{when}: root could not log in again after {user}"))?;
+        Ok(())
+    }
+
+    /// The root's own `/etc` at `etc` holds none of the settings.
+    pub fn absent_in(&self, sys: &mut Sys, etc: &str, applied: Applied) -> Result<()> {
+        let user = &self.user;
+        let line = sys.probe(&format!("grep -s '^{user}:' {etc}/passwd"))?;
+        ensure!(line.is_empty(), "{etc}/passwd holds the user {user}: {line}");
+        let host = sys.probe(&format!("cat {etc}/hostname 2>/dev/null"))?;
+        ensure!(host != self.hostname, "{etc}/hostname holds the host name set on the running system");
+        let tz = sys.probe(&format!("readlink {etc}/localtime"))?;
+        ensure!(!tz.ends_with(self.timezone), "{etc}/localtime points at the time zone set on the running system ({tz})");
+        if applied.nm {
+            let files = sys.probe(&format!("ls {etc}/NetworkManager/system-connections 2>/dev/null"))?;
+            ensure!(!files.contains(self.connection), "{etc}/NetworkManager/system-connections holds {}", self.connection);
+        }
+        if applied.cups {
+            let conf = sys.probe(&format!("grep -s '{}' {etc}/cups/printers.conf", self.queue))?;
+            ensure!(conf.is_empty(), "{etc}/cups/printers.conf names the queue {}", self.queue);
+        }
+        if applied.reclogin {
+            let line = sys.probe(&format!("grep -sx 'guest = off' {etc}/reclogin.conf"))?;
+            ensure!(line.is_empty(), "{etc}/reclogin.conf holds the line 'guest = off'");
+        }
+        Ok(())
+    }
+}
+
+/// The upper has no redirect or metacopy attribute, and the overlay on
+/// `/etc` runs with the four pinned options off (see the module comment).
+pub(super) fn check_overlay(sys: &mut Sys) -> Result<()> {
+    sys.sh("command -v getfattr")
+        .context("reading the upper's overlay attributes needs getfattr (attr, or busybox's applet) in the installed system")?;
+    let found = sys.probe(&format!(
+        "find {UPPER} | while IFS= read -r f; do for a in trusted.overlay.redirect trusted.overlay.metacopy; do if getfattr -h -n $a \"$f\" >/dev/null 2>&1; then echo \"$a $f\"; fi; done; done"
+    ))?;
+    ensure!(
+        found.is_empty(),
+        "the upper {UPPER} carries overlay attributes the pinned options never write:\n{found}"
+    );
+    let mounts = sys.probe("awk '$2 == \"/etc\" && $3 == \"overlay\"' /proc/mounts")?;
+    let line = mounts
+        .lines()
+        .last()
+        .with_context(|| format!("/proc/mounts shows no overlay on /etc:\n{}", mounts))?;
+    let options: Vec<&str> = line.split_whitespace().nth(3).unwrap_or_default().split(',').collect();
+    for (option, parameter) in PINNED_OPTIONS {
+        let given = options.iter().find_map(|o| o.strip_prefix(&format!("{option}=")[..]));
+        match given {
+            Some("off") => {}
+            Some(other) => bail!("the overlay on /etc runs with {option}={other}; the initramfs pins {option}=off. /proc/mounts: {line}"),
+            None => {
+                let default = sys.probe(&format!("cat /sys/module/overlay/parameters/{parameter}"))?;
+                ensure!(
+                    default == "N",
+                    "/proc/mounts shows no {option}= for the overlay on /etc, so it runs with the kernel's default, and that default is on ({parameter} = '{default}'): the initramfs did not pass {option}=off. /proc/mounts: {line}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The retired runtime-policy files (design section 10), relative to `/etc`.
+pub(super) fn retired_paths(init: InitSystem) -> &'static [&'static str] {
+    match init {
+        InitSystem::Systemd => &[
+            "systemd/system/systemd-sysusers.service.d/90-recab-immutable.conf",
+            "systemd/system/sshd-keygen@.service.d/90-recab-immutable.conf",
+        ],
+        InitSystem::Openrc => &["conf.d/hwclock"],
+    }
+}
+
+/// Which retired policy pieces the `/etc` at `etc` still holds: the two
+/// systemd drop-ins, or OpenRC's `# recab immutable clock` block.
+pub(super) fn retired_present(sys: &mut Sys, etc: &str, init: InitSystem) -> Result<Vec<String>> {
+    let mut present = Vec::new();
+    match init {
+        InitSystem::Systemd => {
+            for path in retired_paths(init) {
+                if sys.code(&format!("test -e {}", shell_quote(&format!("{etc}/{path}"))), Budget::Command)?.0 == 0 {
+                    present.push(format!("{etc}/{path}"));
+                }
+            }
+        }
+        InitSystem::Openrc => {
+            if !sys.probe(&format!("grep -s '^# recab immutable clock' {etc}/conf.d/hwclock"))?.is_empty() {
+                present.push(format!("{etc}/conf.d/hwclock (the '# recab immutable clock' block)"));
+            }
+        }
+    }
+    Ok(present)
+}
+
+/// The trees at `a` and `b` hold the same paths with the same kind, mode,
+/// owner, content and link target; `exclude` (relative paths, with what is
+/// below them) is left out.
+pub(super) fn trees_equal(sys: &mut Sys, a: &str, b: &str, exclude: &[&str]) -> Result<()> {
+    let filter: String = exclude
+        .iter()
+        .map(|p| format!(" ! -path {} ! -path {}", shell_quote(&format!("./{p}")), shell_quote(&format!("./{p}/*"))))
+        .collect();
+    let list = |dir: &str, out: &str| {
+        format!(
+            "(cd {dir} && find .{filter} | LC_ALL=C sort | while IFS= read -r p; do m=$(stat -c '%a %u %g' \"$p\"); if [ -L \"$p\" ]; then echo \"L $p $m -> $(readlink \"$p\")\"; elif [ -f \"$p\" ]; then echo \"F $p $m $(sha256sum < \"$p\" | cut -d' ' -f1)\"; else echo \"D $p $m\"; fi; done) > {out}"
+        )
+    };
+    sys.ok(&list(a, "/run/ms-tree-a.lst"), Budget::Stage)?;
+    sys.ok(&list(b, "/run/ms-tree-b.lst"), Budget::Stage)?;
+    let (code, diff) = sys.code("diff /run/ms-tree-a.lst /run/ms-tree-b.lst | head -n 40", Budget::Command)?;
+    ensure!(
+        code == 0 && diff.trim().is_empty(),
+        "{a} and {b} differ (excluding {}); the first lines of the difference (< {a}, > {b}):\n{diff}",
+        if exclude.is_empty() { "nothing".to_owned() } else { exclude.join(", ") }
+    );
+    Ok(())
+}
+
+/// The machine-state steps 1 to 6 from `sys` (booted, root logged in).
+/// `on_other` runs in the boot of the other root (step 3); `exclude` is left
+/// out of the `/etc` comparison of step 6 besides `fstab`. Returns the first
+/// root's session, root logged in, and what was checked.
+pub(super) fn body(
+    machine: &mut Machine,
+    mut sys: Sys,
+    settings: &Settings,
+    on_other: &mut dyn FnMut(&mut Sys) -> Result<()>,
+    exclude: &[&str],
+) -> Result<(Sys, String)> {
+    let init = machine.init();
+    let other = recab::OTHER_MOUNT;
+    let first = sys.booted()?;
+    sys.expect_settings("shared", "before any change")?;
+
+    // 1. The changes.
+    let applied = settings.apply(&mut sys, init)?;
+    let root_password = machine.root_password.clone();
+    settings.check(&mut sys, applied, &root_password, "right after the changes")?;
+
+    // 2. Restart.
+    sys.reboot()?;
+    let mut sys = machine.boot()?;
+    sys.expect_booted(first, "after the restart")?;
+    settings.check(&mut sys, applied, &root_password, "after a restart")?;
+
+    // 3. Copy, the other root, the first root again.
+    sys.ok("recab copy 2>&1", Budget::Stage)?;
+    sys.sh("recab boot-other 2>&1")?;
+    sys.reboot()?;
+    let mut sys = machine.boot()?;
+    sys.expect_booted(first.other(), "after recab copy and recab boot-other")?;
+    sys.expect_settings("shared", "in the other root")?;
+    settings.check(&mut sys, applied, &root_password, &format!("in root {} after recab copy", first.other()))?;
+    on_other(&mut sys)?;
+    sys.sh("recab boot-other 2>&1")?;
+    sys.reboot()?;
+    let mut sys = machine.boot()?;
+    sys.expect_booted(first, "after recab boot-other from the other root")?;
+    settings.check(&mut sys, applied, &root_password, &format!("back in root {first}"))?;
+
+    // 4. The other root's own /etc holds none of it.
+    settings
+        .absent_in(&mut sys, &format!("{other}/etc"), applied)
+        .context("the other root's own /etc holds a setting made on the running system")?;
+
+    // 5. The overlay.
+    check_overlay(&mut sys)?;
+
+    // 6. The bare-root bind, removed by hand.
+    sys.sh(&format!("umount {BOOTED}"))
+        .with_context(|| format!("unmounting {BOOTED} by hand"))?;
+    let gone = sys.probe(&format!("findmnt -n {BOOTED}"))?;
+    ensure!(gone.is_empty(), "{BOOTED} is still mounted after umount: {gone}");
+    sys.ok("recab copy 2>&1", Budget::Stage)
+        .with_context(|| format!("recab copy with {BOOTED} unmounted"))?;
+    let back = sys.probe(&format!("findmnt -n -o SOURCE,OPTIONS {BOOTED}"))?;
+    ensure!(!back.is_empty(), "recab copy ran without {BOOTED} and did not bind the booted root there again");
+    let mut left_out = vec!["fstab"];
+    left_out.extend_from_slice(exclude);
+    trees_equal(&mut sys, &format!("{BOOTED}/etc"), &format!("{other}/etc"), &left_out)
+        .context("after recab copy, the other root's /etc is not the booted root's shipped /etc")?;
+
+    Ok((
+        sys,
+        format!(
+            "{} kept across a restart, recab copy into root {}, a boot of it and a boot back; none of it in root {}'s own /etc; the upper has no redirect or metacopy attribute and the overlay runs with index, metacopy, redirect_dir and xino off; with {BOOTED} unmounted by hand recab copy bound it again and wrote the shipped /etc",
+            settings.describe(applied),
+            first.other(),
+            first.other()
+        ),
+    ))
+}
+
+pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<String> {
+    require_mode(install, InstallMode::Ab, ScenarioId::MachineState)?;
+    let mut machine = Machine::new(h, install, ScenarioId::MachineState, run_dir)?;
+    let settings = Settings::new(&h.variant);
+    let sys = machine.boot()?;
+    let (sys, evidence) = body(&mut machine, sys, &settings, &mut |_| Ok(()), &[])?;
+    sys.poweroff()?;
+    Ok(format!(
+        "{} boots, /var clean at each: {evidence}",
+        machine.boots
+    ))
+}

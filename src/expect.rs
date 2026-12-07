@@ -107,7 +107,19 @@ impl Evidence {
     /// The scenario's own script, `<key>.sh`, for the scenarios that run one.
     pub fn of(scenario: ScenarioId) -> Option<Self> {
         match scenario {
-            ScenarioId::BuildPreflight | ScenarioId::OtherRoot => None,
+            ScenarioId::BuildPreflight
+            | ScenarioId::OtherRoot
+            | ScenarioId::InstallGuards
+            | ScenarioId::GroupMirrorFallback
+            | ScenarioId::Release10CacheWorkaround
+            | ScenarioId::LateUpdateFrom10
+            | ScenarioId::MachineState
+            | ScenarioId::MachineStateUpdate
+            | ScenarioId::MachineState10
+            | ScenarioId::SettingsFallback
+            | ScenarioId::OtherRootGuard
+            | ScenarioId::MachineStateMutable
+            | ScenarioId::Update => None,
             ScenarioId::TestLiveSsh
             | ScenarioId::TestInstallBase
             | ScenarioId::Install

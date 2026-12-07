@@ -60,6 +60,8 @@ pub struct VmSpec<'a> {
     pub iso: Option<&'a Path>,
     /// Disk to install to or boot from.
     pub disk: Option<&'a Path>,
+    /// More disks, never booted (`vdb`, `vdc`, ...).
+    pub extra_disks: &'a [&'a Path],
     pub vars: Vars<'a>,
     pub ssh: Ssh,
     /// Settings for the live init; only live boots read them.
@@ -81,6 +83,7 @@ impl<'a> VmSpec<'a> {
                 .unwrap_or(Flavour::Base),
             iso: None,
             disk: None,
+            extra_disks: &[],
             vars: Vars::Temporary,
             ssh: Ssh::None,
             injection: None,
@@ -209,6 +212,11 @@ pub fn spawn(spec: VmSpec<'_>) -> Result<Vm> {
         uefi_code: recqemu::find_ovmf()?,
         uefi_vars,
         disk: spec.disk.map(absolute).transpose()?,
+        extra_disks: spec
+            .extra_disks
+            .iter()
+            .map(|disk| absolute(disk))
+            .collect::<Result<_>>()?,
         boot_iso: spec.iso.map(absolute).transpose()?,
         extra_cdroms,
         ssh_forward: ssh_port,
