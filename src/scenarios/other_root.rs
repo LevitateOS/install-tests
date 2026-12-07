@@ -10,13 +10,19 @@
 //! 2. Root B boots: the file is there, B is locked and A unlocked, and
 //!    `recab-started` makes B the boot default. `recab copy` makes A a copy
 //!    of B, and `recab compare` finds them equal.
-//! 3. A is then made unable to start (its init removed) and picked once with
-//!    `recab boot-other`. That boot stops in the installed initramfs, before
-//!    any init (so before `recab-started`, which restarts a root that ends in
-//!    the emergency state by itself); the scenario cuts the power, as a
-//!    person at the machine would.
+//!    B lists cleanly (topic 14's clean-listing check), and the trial option
+//!    `rd.emergency=reboot` is on A's entries only.
+//! 3. A is then made unable to start (its init removed). Plain `recab
+//!    boot-other` refuses (exit 21): its init does not resolve. `recab
+//!    boot-other --unchecked` picks it once. That boot stops in the installed
+//!    initramfs, before any init, and restarts by itself because A's entry
+//!    carries the trial option: no one cuts the power.
 //! 4. The next boot starts B again, the root that last finished starting,
 //!    with no one-time pick left.
+//! 5. RAB-11: B's own entries (the default's) are removed, so nothing can
+//!    boot by default, and B's startup counts as not finished (`recab
+//!    started --timeout 0`). recab does not restart: it prints the repair
+//!    message on the console and leaves A's entries plain.
 //!
 //! Removing the init is the one way to keep a root from starting that is the
 //! same on systemd and OpenRC.
@@ -86,28 +92,26 @@ impl Machine<'_> {
         Ok(Booted { vm })
     }
 
-    /// Boot a root that cannot start: the installed initramfs stops at the
-    /// missing init and the login prompt never comes. Then cut the power.
+    /// Boot a trial of a root that cannot start: the installed initramfs
+    /// stops at the missing init, the login prompt never comes, and the
+    /// machine restarts by itself (the trial option on the entry).
+    ///
+    /// Fail-before: recab before topic 14 wrote no `rd.emergency=reboot`, so
+    /// the initramfs waited at its shell and the domain never ended.
     fn boot_without_init(&mut self) -> Result<()> {
-        let variant = &self.h.variant;
         let mut vm = self.spawn()?;
-        let stopped = vec![format!(
+        let log = self.log();
+        let stopped = format!(
             "{} in the root filesystem does not resolve to an executable",
             recinit::live::SWITCH_ROOT_INIT
-        )];
-        let login = crate::expect::installed_boot(variant).success;
-        vm.console()?
-            .wait_for_boot(
-                Budget::BootSilence.get(),
-                &recqemu::serial::BootPatterns {
-                    success: &stopped,
-                    fatal: &login,
-                },
-            )
-            .context("the root without an init was expected to stop in the initramfs")?;
-        // Dropping the VM destroys the domain: the power is cut.
-        drop(vm);
-        Ok(())
+        );
+        super::ab_trial::expect_self_reboot(&mut vm, &log, &self.h.variant, &stopped)
+            .context("the root without an init was expected to stop in the initramfs and restart by itself")
+    }
+
+    /// The serial transcript of the latest boot.
+    fn log(&self) -> PathBuf {
+        self.run_dir.join(format!("boot-{:02}.serial.log", self.boots))
     }
 }
 
@@ -123,6 +127,14 @@ impl Booted {
 
     fn sh(&mut self, command: &str) -> Result<String> {
         self.run(command, Budget::Command)
+    }
+
+    /// A command's exit code and output, whatever the code.
+    fn code(&mut self, command: &str) -> Result<(i32, String)> {
+        match self.vm.console()?.exec(command, Budget::Command.get())? {
+            Outcome::Exited { code, output, .. } => Ok((code, output)),
+            outcome => bail!("'{command}' {}:\n{}", outcome.describe(), outcome.output()),
+        }
     }
 
     fn status(&mut self) -> Result<Status> {
@@ -248,6 +260,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
         run_dir,
         boots: 0,
     };
+    let os_id = h.variant.contract.identity.os_id.clone();
     let other = recab::OTHER_MOUNT;
     let probe = format!(
         "written into the other root by other-root ({})",
@@ -288,6 +301,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     sys.sh(&format!("test ! -e {other}/{PROBE}"))
         .context("root A, now the other root, already has the file")?;
     sys.expect_default(Slot::B)?;
+    super::ab_trial::clean_listing(sys.vm.console()?, "the trial of root B")?;
     sys.run("recab copy", Budget::Stage)?;
     let compared = sys.run("recab --json compare", Budget::Stage)?;
     // recab prints pretty JSON, so parse it rather than match its spacing.
@@ -313,6 +327,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
         sys.status()?.other_bootable,
         "after recab copy root A has no boot entry"
     );
+    super::ab_trial::expect_entries_follow(sys.vm.console()?, &os_id, Some(Slot::B), "after root B became the default and recab copy")?;
 
     // 3. Root A made unable to start, picked once.
     sys.sh(&format!(
@@ -320,11 +335,21 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
         init = recinit::live::SWITCH_ROOT_INIT
     ))
     .context("removing the other root's init")?;
-    sys.sh("recab boot-other")?;
+    // Fail-before: recab before topic 14 picked a root whose init is gone.
+    let (code, output) = sys.code("recab boot-other 2>&1")?;
+    ensure!(
+        code == 21 && output.contains("its init does not resolve"),
+        "recab boot-other must refuse (exit 21) a root whose init does not resolve; it exited {code}:\n{output}"
+    );
+    ensure!(
+        sys.status()?.next_boot_once.is_none(),
+        "the refused recab boot-other picked a root"
+    );
+    sys.sh("recab boot-other --unchecked")?;
     let status = sys.status()?;
     ensure!(
         status.next_boot_once == Some(Slot::A) && status.boot_default == Some(Slot::B),
-        "boot-other must pick A once and leave B the default: {status:?}"
+        "boot-other --unchecked must pick A once and leave B the default: {status:?}"
     );
     sys.reboot()?;
     machine.boot_without_init()?;
@@ -336,10 +361,26 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
         status.boot_default == Some(Slot::B) && status.next_boot_once.is_none(),
         "after the failed boot of A, B must be the default with nothing picked: {status:?}"
     );
+
+    // 5. RAB-11: no reboot without a working default.
+    sys.sh(&format!(
+        "rm -f {} {} && sync",
+        super::ab_trial::entry_path(&recab::entry_name(&os_id, Slot::B)),
+        super::ab_trial::entry_path(&recab::shipped_entry_name(&os_id, Slot::B)),
+    ))
+    .context("removing the default root's entries")?;
+    ensure!(
+        sys.status()?.boot_default.is_none(),
+        "with root B's entries gone, recab still names a boot default"
+    );
+    // Fail-before: recab before RAB-11 restarted here (the booted root was
+    // not the default), and printed no repair message.
+    super::ab_trial::started_stays_for_repair(sys.vm.console()?, "with the default root's entries removed")?;
+    super::ab_trial::expect_trial(sys.vm.console()?, &os_id, Slot::A, false, "with no bootable default")?;
     sys.poweroff()?;
 
     Ok(format!(
-        "{} boots: recab update without recipe on PATH refused before starting anything; a change written into the unlocked other root booted with boot-other, the booted root was locked and became the default once started; copy made the roots equal; a root that could not start fell back to the previous root",
+        "{} boots: recab update without recipe on PATH refused before starting anything; a change written into the unlocked other root booted with boot-other, the booted root was locked and became the default once started, listing cleanly; copy made the roots equal and only the other root's entries carried the trial option; boot-other refused a root whose init does not resolve, --unchecked picked it, and it restarted by itself into the previous root; with the default's entries removed, a startup that did not finish stayed for repair",
         machine.boots
     ))
 }

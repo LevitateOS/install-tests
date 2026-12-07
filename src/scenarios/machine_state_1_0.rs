@@ -149,6 +149,8 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     // 3. The new root.
     let mut sys = machine.boot()?;
     sys.expect_booted(first.other(), "after the update")?;
+    // Fail-before: recab before topic 14 has no startup or new_failures in its status.
+    super::ab_trial::clean_listing(sys.console()?, "the updated root's first start")?;
     let booted = booted_serial(sys.console()?)?;
     ensure!(booted == serial, "the updated root records serial {booted}; the candidate is serial {serial}");
     let have = sys.sh("sha256sum /usr/bin/recab | cut -d' ' -f1")?;

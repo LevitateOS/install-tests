@@ -82,7 +82,7 @@ fn facts(variant: &Variant) -> Vec<(&'static str, String)> {
     let contract = &variant.contract;
     vec![
         ("SCENARIO_INIT", contract.profile.init.as_str().to_string()),
-        ("SCENARIO_SERVICES", contract.live_service_units().join(" ")),
+        ("SCENARIO_SERVICES", distro_builder::release_media::TEST_SERVICES.join(" ")),
         ("SCENARIO_PRIVILEGE", contract.profile.privilege.as_str().to_string()),
         ("SCENARIO_PRIVILEGE_CONFIG", contract.profile.privilege.config_file().to_string()),
         ("SCENARIO_OS_ID", contract.identity.os_id.clone()),

@@ -17,6 +17,10 @@ serde_json = { workspace = true }
 colored = "2.0"
 tempfile = "3"
 sha2 = { workspace = true }
+# The story replayer: a program on a pseudo-terminal, read through a vt100 screen.
+portable-pty = { workspace = true }
+vt100 = { workspace = true }
+libc = { workspace = true }
 recinit = { path = "../../tools/recinit" }
 distro-contract = { path = "../../distro/contract" }
 distro-builder = { path = "../../distro/builder" }
@@ -31,3 +35,5 @@ levitate-recipe = { path = "../../tools/recipe" }
 ed25519-dalek = "2"
 base64 = "0.22"
 
+# The UEFI boot chain scenarios build and read firmware load options the way recboot does.
+recboot = { path = "../../tools/recboot" }

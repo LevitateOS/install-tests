@@ -6,6 +6,12 @@
 //! the contract's runtime checks must pass
 //! (`distro_contract::validate_build_runtime`, `validate_test_live_ssh_runtime`).
 //!
+//! A test-release ISO must have been built from the same parts as a release
+//! ISO: the newest successful release run whose rootfs image, live overlay
+//! image and release set have the same SHA-256 ([`paired_release`]). That
+//! run also serves the update release (`release.json`, the parts), which only
+//! the release product writes.
+//!
 //! It reads files only: the builder verifies the kernel recipe's output and
 //! each producer its own artifacts when it builds them.
 
@@ -145,9 +151,17 @@ pub fn require_preflight(iso: &Path, product: ProductId, variant: &Variant) -> R
         ));
     }
 
+    let mut parts_dir = run_dir.to_path_buf();
+    if product == ProductId::TestRelease {
+        checked.push("same rootfs, overlay and release set as a release build");
+        match paired_release(run_dir, variant) {
+            Ok(release) => parts_dir = release,
+            Err(err) => violations.push(Violation::new(run_dir.display().to_string(), format!("{err:#}"))),
+        }
+    }
     if product.flavour() == distro_contract::profile::Flavour::Desktop {
         checked.push("release.json and the category parts");
-        check_parts(run_dir, variant, &mut violations);
+        check_parts(&parts_dir, variant, &mut violations);
     }
 
     if !violations.is_empty() {
@@ -210,5 +224,88 @@ fn check_parts(run_dir: &Path, variant: &Variant, violations: &mut Vec<Violation
                 format!("the category '{}' has no part file; {rebuild}", category.name),
             ));
         }
+    }
+}
+
+/// The payloads a test-release must share with its release, by their run
+/// directory names: the rootfs image, the live overlay image, the release set.
+fn shared_payloads(variant: &Variant) -> [String; 3] {
+    let artifacts = &variant.contract.artifacts;
+    [
+        artifacts.rootfs.clone(),
+        artifacts.overlay.clone(),
+        distro_contract::release::MANIFEST.to_string(),
+    ]
+}
+
+/// Whether `a` and `b` hold the same bytes: the same file (the parts are
+/// hard-linked into each run), else the same SHA-256.
+fn same_file(a: &Path, b: &Path) -> Result<bool> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+    let (ma, mb) = (std::fs::metadata(a)?, std::fs::metadata(b)?);
+    if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+        return Ok(true);
+    }
+    if ma.len() != mb.len() {
+        return Ok(false);
+    }
+    let digest = |path: &Path| -> Result<Vec<u8>> {
+        let mut hash = Sha256::new();
+        std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+        Ok(hash.finalize().to_vec())
+    };
+    Ok(digest(a)? == digest(b)?)
+}
+
+/// The release run a test-release run in `run_dir` was built with: the newest
+/// successful release run whose rootfs image, overlay image and release set
+/// equal the test-release's. So the tested medium differs from the shipped
+/// one only in the live initramfs and the UKIs that embed it.
+pub fn paired_release(run_dir: &Path, variant: &Variant) -> Result<std::path::PathBuf> {
+    let payloads = shared_payloads(variant);
+    for name in &payloads {
+        if !run_dir.join(name).is_file() {
+            bail!("the test-release run has no {name}");
+        }
+    }
+    let releases = runs::release_dir(&variant.repo_root, &variant.id, ProductId::Release);
+    for run in runs::list(&releases)? {
+        if !matches!(&run.manifest, Ok(m) if m.status == runs::RunStatus::Success) {
+            continue;
+        }
+        let mut same = true;
+        for name in &payloads {
+            let theirs = run.dir.join(name);
+            if !theirs.is_file() || !same_file(&run_dir.join(name), &theirs)? {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return Ok(run.dir);
+        }
+    }
+    bail!(
+        "no successful release run of {} has the same {} as this test-release, so it does not test what ships; \
+         build both from the same parts with `cargo xtask build release {}` (it builds release, then test-release)",
+        variant.id,
+        payloads.join(", "),
+        variant.id
+    )
+}
+
+/// The folder whose update release (`release.json`, `parts-*.tar.zst`) the
+/// install scenarios serve for the ISO at `iso`: its own run directory, or
+/// for a test-release the paired release run's ([`paired_release`]).
+pub fn update_release_dir(iso: &Path, variant: &Variant) -> Result<std::path::PathBuf> {
+    let run_dir = iso
+        .parent()
+        .with_context(|| format!("'{}' has no parent directory", iso.display()))?;
+    let manifest = runs::read(run_dir).map_err(anyhow::Error::msg)?;
+    if manifest.product() == Some(ProductId::TestRelease) {
+        paired_release(run_dir, variant)
+    } else {
+        Ok(run_dir.to_path_buf())
     }
 }

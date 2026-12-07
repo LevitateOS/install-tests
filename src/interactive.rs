@@ -80,7 +80,7 @@ pub fn open(
             ..VmSpec::new(variant, scenario)
         })?
     } else {
-        let install = scenarios::resolve_install_selected(repo, distro_id, options)?;
+        let install = scenarios::resolve_install_selected(repo, distro_id, options, false)?;
         let dir = runs::distro_output_dir(repo, distro_id)
             .join("interactive")
             .join(format!("{distro_id}-{scenario}"));

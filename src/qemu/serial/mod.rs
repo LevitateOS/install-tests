@@ -52,6 +52,15 @@ pub fn wait_live_boot(console: &mut Console, variant: &Variant) -> Result<()> {
     silence_kernel(console)
 }
 
+/// Wait for the release ISO's serial shell: the live issue hint, then the
+/// autologin shell answering a probe (echo stays on; there is no serial
+/// test profile on release media).
+pub fn wait_release_live_boot(console: &mut Console, variant: &Variant) -> Result<()> {
+    wait(console, &expect::release_live_boot(variant))?;
+    console.wait_shell(Budget::Login.get())?;
+    silence_kernel(console)
+}
+
 /// Wait for the installed system's login prompt.
 pub fn wait_installed_boot(console: &mut Console, variant: &Variant) -> Result<()> {
     wait(console, &expect::installed_boot(variant))

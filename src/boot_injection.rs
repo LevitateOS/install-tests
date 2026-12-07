@@ -1,16 +1,15 @@
-//! Boot injection: KEY=VALUE settings handed to a live boot. The live init
-//! reads them from a QEMU fw_cfg entry or from a small ISO
-//! (`recinit::live`); the harness uses the ISO, because neither variant's
-//! kernel has `qemu_fw_cfg` (`CONFIG_FW_CFG_SYSFS`), so the fw_cfg entry
-//! would never be read.
+//! Boot injection: KEY=VALUE settings handed to a test live boot, on a small
+//! ISO labelled `BOOT_INJECT` (`recinit::live`). Only a test initramfs reads
+//! it (recinit's `test_hooks`: every live product but `release`); release
+//! media ignore the medium, which the release-media scenario checks.
 
 use anyhow::{bail, Context, Result};
 use recinit::live::{BOOT_INJECTION_FILE, BOOT_INJECTION_ISO_LABEL};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The key whose value the live init appends to root's `authorized_keys`
-/// (`tools/recinit/templates/init_tiny.template`).
+/// The key whose value a test init writes to root's `authorized_keys`
+/// (`tools/recinit/templates/test_hooks.fragment`).
 pub const SSH_AUTHORIZED_KEY: &str = "SSH_AUTHORIZED_KEY";
 
 /// `KEY=VALUE` pairs separated by commas, as `--inject` takes them.

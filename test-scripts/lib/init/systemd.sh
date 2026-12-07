@@ -3,6 +3,8 @@
 
 svc_enabled() { systemctl is-enabled --quiet "$1.service"; }
 svc_running() { systemctl is-active --quiet "$1.service"; }
+svc_start() { systemctl start "$1.service"; }
+svc_stop() { systemctl stop "$1.service"; }
 # The failed units, one per line (none when the boot is healthy).
 svc_failed() { systemctl list-units --failed --plain --no-legend --no-pager | awk '{print $1}'; }
 # Whether start-up has finished (running or degraded).
@@ -16,6 +18,8 @@ svc_boot_done() {
 svc_pid1() { echo systemd; }
 # Whether a getty logs anyone in without a password.
 svc_autologin() { grep -rqsE -- '--autologin|-a root' /etc/systemd/system/getty@.service.d /etc/systemd/system/serial-getty@.service.d; }
+# What the login screen's reclogind wrote this boot, one line per message.
+reclogin_log() { journalctl -b -u reclogin.service -o cat --no-pager 2>/dev/null; }
 svc_diagnose() {
     systemctl status "$1.service" --no-pager -l
     journalctl -b -u "$1.service" --no-pager -n 80

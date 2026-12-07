@@ -18,15 +18,18 @@ returns; `cargo xtask --help` is the command reference.
 - The one VM launcher, for scenarios and `cargo xtask run`: `src/qemu/session.rs`;
   `cargo xtask run` itself: `src/interactive.rs`.
 - Checks of the ISO before a VM starts: `src/preflight.rs` (a desktop release
-  also needs its `release.json` and one `parts-<category>.tar.zst` per category).
+  also needs its `release.json` and one `parts-<category>.tar.zst` per category;
+  a test-release must have the same rootfs image, overlay image and release set
+  as a release run, whose `release.json` and parts it uses).
 - The local release channel the desktop install fetches its package parts from:
   `src/channel.rs` (below).
 - Published releases, downloaded once into `.artifacts/releases-cache/` and
   checked against `distro/keys/release/`: `src/release_cache.rs`; a whole
   release served as a signed local channel for an installed system to update
   from: `src/release_channel.rs`. Both serve the `update` scenario.
-- Settings handed to a live boot: `src/boot_injection.rs` (with the guest side in
-  `recinit::live`).
+- Settings handed to a test live boot: `src/boot_injection.rs` (with the guest
+  side in `recinit::live` and its test-hooks fragment). Only test media read
+  them; the release ISO has no test hooks.
 - The serial console: `src/qemu/serial/`.
 - The scripts a scenario runs in the guest: `test-scripts/`.
 
@@ -37,7 +40,8 @@ Scenarios consume existing artifacts; products are built explicitly with
 
 `cargo xtask test` and `cargo xtask run` accept `--flavour base|desktop`,
 `--release-run /absolute/existing/run` and `--install-run /absolute/existing/run`.
-Installation and build preflight select release for desktop, and the
+Installation and build preflight select test-release for desktop (the
+release's parts with the test initramfs the harness logs in through), and the
 existing base products for base. Installed boot/login/runtime checks select an
 install of that exact flavour; the VM gets the corresponding memory size and
 the guest's actual flavour is checked (every image is the base system; a
@@ -66,6 +70,24 @@ only the throwaway key (`RECUPDATE_KEYS_DIR`) and reads the channel through
 Before the real run, one run with `--parts-from` a folder that holds the signed
 manifest and no part must fail with recsetup's list of missing parts and the way
 forward. Nothing goes to the internet.
+
+## Release media
+
+`release-media` boots the real `release` ISO, the one that is published. It
+attaches a `BOOT_INJECT` medium with a fresh key and an SSH forward, as every
+test boot gets, waits for the live issue hint on the serial console (there is
+no serial test profile) and drives the autologin shell, echo on, with recqemu's
+marker exec. SSH with the injected key must fail for 60 s once the network is
+up; the live root must have no `/root/.ssh/authorized_keys`, no
+`/run/boot-injection`, no running sshd, no `99-serial-test.sh` and no `video=`
+on the kernel command line. Then it follows `live-help`: writes a key to
+`/root/.ssh/authorized_keys`, starts sshd, and logs in over SSH. Every other
+scenario that boots a desktop medium boots `test-release` instead, except
+`update`, which installs from published ISOs: it boots them the same way
+(`boot_published_live`: plain live shell, then the harness key and sshd over
+the serial console), so both 1.0 (test hooks) and later release media work. `test-installed-boot`
+starts and stops sshd on the installed system (its `/run/sshd` entry is in the
+base).
 
 ## The A/B scenarios
 
@@ -96,7 +118,7 @@ cargo xtask test other-root levitate
 cargo xtask test other-root acorn
 ```
 
-`install-guards` installs A/B from the test-install-base ISO (the release ISO with
+`install-guards` installs A/B from the test-install-base ISO (the test-release ISO with
 `--flavour desktop`) with a second disk attached
 (`src/scenarios/install_guards.rs`): a boot request naming a partition of the
 second disk as root B is refused and leaves it byte-identical, `recpart
@@ -151,6 +173,27 @@ cargo xtask test release-1.0-cache-workaround acorn --flavour desktop --mode ab 
 cargo xtask test late-update-from-1.0 acorn --flavour desktop --mode ab --install-run <that install run>
 ```
 
+## The busybox scenario
+
+`busybox-reproducible` (`src/scenarios/busybox_reproducible.rs`) boots no VM.
+It builds `busybox-static` from this checkout twice, each in a new Recipe work
+folder, and requires the same SHA-256. Then it reads the release run's
+`sources.json` (from the newest `release` build, or `--release-run`),
+downloads its `busybox` entries (the busybox and musl tarballs) and its
+`build--levitate-build-<commit12>.tar` from their mirror URLs in
+`LevitateOS/sources`, unpacks the build tar into an empty folder and builds
+again from its recipe and config, with an offline cache that holds only the
+two tarballs in place of the builder's store. Recipe's log must show every
+source of that recipe taken from the offline cache, and the binary must equal
+the first two. An entry the release only planned (not yet published) whose
+mirror URL answers 404 is taken from the builder's store, and the evidence
+says so. The build tools (`linux-deps`, Rocky RPMs) are not source and come by
+their own pins. It downloads from GitHub, so `test all` leaves it out:
+
+```sh
+cargo xtask test busybox-reproducible levitate
+```
+
 ## The update scenario
 
 `update` (`src/scenarios/update.rs`) installs published releases of the OS
@@ -199,3 +242,36 @@ cargo run -p install-tests --bin channel-trust -- compat-1.0 [--os levitateos|ac
   current public channel and its release. A musl 1.0 binary needs a musl host.
 
 A resumed `apply` needs root and is checked in the VM scenarios, not here.
+
+## The install screen driver and the session scenario
+
+`cargo xtask test install <distro> --flavour desktop --driver ui --mode ab`
+installs through the install screen instead of the tools: disk-plan,
+base-system, system-setup and boot-setup each start over `ssh -tt` in a
+120x40 vt100 terminal (`src/pty.rs`) and are driven by their real story, the
+story marked `"real": true` in the app's `package.json`
+(`src/story.rs`). The story's `{disk}`, `{mode}`, `{user}`, `{password}`,
+`{root_password}` and `{hostname}` are filled in; each step's keys are typed and
+the screen must show the step's text before the step's time runs out. Before an
+app starts its step must be absent from `/run/install/state.json`, after it
+present. The install creates the user `scenario` with the throwaway password
+`scenario-test-only`, shown as `***` in every log (`ui-<app>.log` in the run
+folder, the serial log). Root keeps the variant id as its password, as with the
+tools. `cargo xtask check tui` parses the real stories and never replays them
+against stand-ins. The run manifest records `driver: "ui"`; runs written before
+it count as `tools`.
+
+`session` needs such an install (any other install run is "missing", with the
+command that makes one). It boots the installed desktop and, over the serial
+console as root, runs `test-scripts/session.sh` per phase: with the login screen
+up and no key typed, the session checks must fail; then it types the user's
+Enter, password and Enter through the VM's keyboard (`virsh send-key`), and a
+logind session of `scenario` must run with its desktop (kwin and plasmashell, or
+X and lxqt-session and lxqt-panel), PipeWire and WirePlumber with their socket,
+and no login screen left, and the privilege tool must ask for the password and
+take it. sudo is asked live, with the password piped to `sudo -S`. doas reads a
+password only from a terminal, so on AcornOS this is shown by its rule, not by a
+live prompt: read as root, `/etc/doas.conf` has `permit persist :wheel` and no
+`nopass`, and the user is in `wheel`. After `loginctl terminate-user` and a wrong password no session starts and
+the login screen is still up. Screenshots `1-greeter.png` to `4-refused.png` go
+into the run folder.

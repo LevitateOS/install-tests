@@ -12,16 +12,18 @@ test-scripts/
 │   ├── common.sh          # checks that record and carry on, one report
 │   └── init/
 │       ├── systemd.sh     # svc_enabled, svc_running, svc_failed, svc_boot_done,
-│       └── openrc.sh      # svc_pid1, svc_autologin, svc_diagnose, svc_add_failing, svc_remove
+│       └── openrc.sh      # svc_pid1, svc_autologin, svc_diagnose, svc_add_failing, svc_remove,
+│                          # reclogin_log (what reclogind wrote this boot)
 ├── test-live-ssh.sh           # live system up, its services running, sshd, a default route
 ├── test-install-base.sh          # the live environment around the tools, the live overlay
 ├── install.sh             # what "the install passed" means, on the mounted target (A/B: both roots, both entries, recab; mutable: no recab)
 ├── install-pty.sh         # host-side driver of the live install screen over an SSH-allocated PTY (not run in the guest)
-├── test-installed-boot.sh      # installed system healthy (no failed service), not live
+├── test-installed-boot.sh      # installed system healthy (no failed service), not live; sshd starts and stops; on a desktop, the guest is off and its polkit rule is read first
 ├── automated-login.sh     # a root login runs commands
 ├── runtime.sh             # privilege policy and real Recipe/Ginux native worker execution
-├── desktop-boot.sh        # release medium: installer up, live network, default software set and its package cache
-└── login.sh               # desktop install: reclogin on console 7 (greeter as reclogin), no SDDM, text login on console 1
+├── desktop-boot.sh        # test-release medium (the release's parts): installer up, live network, default software set and its package cache
+├── login.sh               # desktop install: reclogin on console 7 (greeter as reclogin), no SDDM, text login on console 1
+└── session.sh             # desktop install made with --driver ui: per phase (greeter: the session checks must fail first; session: logind session, desktop, PipeWire, privilege tool asks for and takes the password; refused: a wrong password starts nothing)
 ```
 
 ## Rules
@@ -36,7 +38,9 @@ test-scripts/
   script reports every failed check.
 - A check tests a property; it never changes the guest to make itself pass.
 - `other-root` has no script: `src/scenarios/other_root.rs` drives it over the
-  serial console and SSH.
+  serial console and SSH. Nor has `release-media`
+  (`src/scenarios/release_media.rs`): the release medium has no test hooks,
+  so it is driven over the plain serial shell.
 - The tools themselves are run by the harness from the contract's lists, not
   by these scripts.
 

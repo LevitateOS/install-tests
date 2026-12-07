@@ -33,6 +33,41 @@ if [ ! -f /usr/lib/recab/immutable ]; then
     test_command "No /usr/lib/recab" "test ! -e /usr/lib/recab"
 fi
 
+section_header "SSH server"
+# sshd ships off; its runtime directory (/run/sshd on systemd) is in the base,
+# so a user who enables or starts it gets a running server.
+test_command "sshd is off by default" "! svc_running sshd"
+test_command "sshd starts" "svc_start sshd && svc_running sshd"
+test_command "sshd stops again" "svc_stop sshd && ! svc_running sshd"
+
+if [ -x /usr/bin/reclogind ]; then
+    section_header "Login screen: the guest"
+    # reclogind logs the setting once at its start, which can come after the
+    # serial login: wait up to 60 seconds for the line.
+    guest_off_logged() {
+        i=0
+        while [ "$i" -lt 60 ]; do
+            reclogin_log | grep -q 'the Guest entry is switched off' && return 0
+            sleep 1
+            i=$((i + 1))
+        done
+        echo "reclogind's log has no 'the Guest entry is switched off':"
+        reclogin_log | tail -n 20
+        return 1
+    }
+    # The first rule file polkit reads: base names across its four folders,
+    # in byte order.
+    first_polkit_rule() {
+        for d in /etc/polkit-1/rules.d /run/polkit-1/rules.d /usr/local/share/polkit-1/rules.d /usr/share/polkit-1/rules.d; do
+            ls -1A "$d" 2>/dev/null
+        done | grep '\.rules$' | LC_ALL=C sort | head -n 1
+    }
+    test_command "The guest is off by default" \
+        "! grep -Eq '^[[:space:]]*guest[[:space:]]*=[[:space:]]*(on|yes|true)' /etc/reclogin.conf 2>/dev/null && guest_off_logged"
+    test_command "The guest's polkit rule is read first" \
+        "[ \"\$(first_polkit_rule)\" = 00-reclogin-guest.rules ] || { echo \"first: \$(first_polkit_rule)\"; false; }"
+fi
+
 section_header "Installed System Separation"
 test_command "Recipe setup program is installed" "test -x /usr/libexec/recipe-system-setup"
 test_command "Live helper is absent" "test ! -e /usr/local/bin/live-help"

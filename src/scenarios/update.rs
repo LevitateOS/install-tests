@@ -38,7 +38,9 @@
 //!    boot default, on mutable `loader/entries/<os_id>-<serial>.conf` is and an older entry
 //!    stays; the catalog program runs, or the base-move check (`recupdate after-update`) lists
 //!    it; that check ran for this serial and lists no other package, and `recipe --system
-//!    installed` shows the same findings; the `/etc/profile` line and the `/home` file are
+//!    installed` shows the same findings (so the old release's receipt reads); removing and
+//!    installing the catalog program again succeeds and, on mutable, leaves the receipt in the
+//!    current schema; the `/etc/profile` line and the `/home` file are
 //!    there; the init system reports nothing failed; the login screen works (`login.sh`); a
 //!    channel with a lower serial is refused; and `recupdate check` finds nothing newer.
 //!
@@ -56,7 +58,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::guest_shell::{host_address, json as parse_json, ok, run as run_code};
-use super::{Harness, ScenarioId, Skipped, boot_live};
+use super::{Harness, ScenarioId, Skipped, boot_published_live};
 use crate::budget::Budget;
 use crate::channel::MEDIUM_RELEASE_RECORD;
 use crate::expect::{self, Evidence};
@@ -73,6 +75,9 @@ const CATALOG_CANDIDATES: &[(&str, &[&str])] = &[
     ("levitate", &["kcalc", "kwrite"]),
     ("acorn", &["qps", "screengrab", "qalculate-qt", "mousepad", "lximage-qt"]),
 ];
+/// The system receipt schema the release under test writes (`SCHEMA_VERSION` in
+/// tools/recipe/src/system.rs).
+const RECEIPT_SCHEMA: &str = "2";
 /// The line the scenario adds to `/etc/profile`.
 const PROFILE_LINE: &str = "# update scenario: a change the person made";
 /// The file the scenario writes under `/home`.
@@ -253,7 +258,9 @@ fn install_published(h: &Harness, from: &Published, mode: InstallMode, dir: &Pat
     )?;
     let iso = from.iso()?;
     eprintln!("    -> Install {}-{} ({}) from its published ISO, {mode}", from.os, from.serial, from.version);
-    let mut live = boot_live(h, ScenarioId::Update, &iso, Some((&disk, &vars)))?;
+    // A published ISO from 1.1 on is release media: no test hooks, so no SSH
+    // until the harness opens it over the serial console.
+    let mut live = boot_published_live(h, ScenarioId::Update, &iso, Some((&disk, &vars)))?;
     let system = super::install::TestSystem {
         mode,
         root_password: expect::root_password(&h.variant),
@@ -599,6 +606,8 @@ fn update_from(
             let now = recab_status(console)?;
             ensure!(now["booted"] == other, "after recab update and a reboot, root {other} was expected to boot: {now}");
             wait_default(console, &other)?;
+            // Fail-before: recab before topic 14 has no startup or new_failures in its status.
+            super::ab_trial::clean_listing(console, "the updated root's first start")?;
         }
         InstallMode::Mutable => {
             let entry = format!("{os_id}-{}.conf", to.serial);
@@ -684,6 +693,28 @@ fn update_from(
     }
     let home = ok(console, &format!("cat {HOME_FILE}"), Budget::Command)?;
     ensure!(home == changes.home, "{HOME_FILE} reads {home:?} after the update; it was {:?}", changes.home);
+
+    // The receipt the old release wrote is read (`installed` above), and a system change on
+    // the updated system writes it again in the current schema: remove the catalog program and
+    // install it again (on A/B both go into the other root).
+    for verb in ["remove", "install"] {
+        let command = format!("recipe --system {verb} {} 2>&1", changes.package);
+        let (code, output) = run_code(console, &command, Budget::Stage)?;
+        ensure!(code == 0, "`{command}` failed on the updated system (exit {code}):\n{output}");
+    }
+    let after = parse_json(installed_cmd, &ok(console, installed_cmd, Budget::Stage)?)?;
+    ensure!(
+        after.to_string().contains(&format!("\"{}\"", changes.package)),
+        "`{installed_cmd}` does not list {} after it was installed again: {after}",
+        changes.package
+    );
+    if mode == InstallMode::Mutable {
+        let schema = ok(console, "sed -n 's/^{\"schema_version\":\\([0-9]*\\).*/\\1/p' /usr/lib/recipe/system.json", Budget::Command)?;
+        ensure!(
+            schema == RECEIPT_SCHEMA,
+            "after a system change on the updated system /usr/lib/recipe/system.json is schema {schema:?}; this release writes schema {RECEIPT_SCHEMA}"
+        );
+    }
 
     // The init system reports nothing failed.
     match init {

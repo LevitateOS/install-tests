@@ -78,6 +78,15 @@ pub fn live_boot(variant: &Variant) -> BootExpect {
     }
 }
 
+/// The release ISO's boot: release media have no serial test profile, so it
+/// is done when the live `/etc/issue` hint appears on the serial console
+/// (getty prints it before the autologin).
+pub fn release_live_boot(variant: &Variant) -> BootExpect {
+    let mut expect = live_boot(variant);
+    expect.success = vec![distro_builder::install_ux::LIVE_LOGIN_HINT.to_string()];
+    expect
+}
+
 /// The installed system's boot: done at its getty's login prompt, which
 /// names the hostname the install sets (`identity.default_hostname`).
 pub fn installed_boot(variant: &Variant) -> BootExpect {
@@ -119,6 +128,22 @@ impl Evidence {
             | ScenarioId::SettingsFallback
             | ScenarioId::OtherRootGuard
             | ScenarioId::MachineStateMutable
+            | ScenarioId::InterruptedChange
+            | ScenarioId::ReleaseMedia
+            | ScenarioId::BusyboxReproducible
+            | ScenarioId::AbBadBootFiles
+            | ScenarioId::AbHeldBack
+            | ScenarioId::AbUnhealthyOther
+            | ScenarioId::AbLock
+            | ScenarioId::FirmwareEntryPrepopulated
+            | ScenarioId::SharedEspForeignFallback
+            | ScenarioId::LoaderRefresh
+            | ScenarioId::LoaderRefreshSameVersion
+            | ScenarioId::LoaderRefreshUserEntry
+            | ScenarioId::EspChecks
+            | ScenarioId::BootOtherNoEfivars
+            | ScenarioId::EspPrivate
+            | ScenarioId::GuestSession
             | ScenarioId::Update => None,
             ScenarioId::TestLiveSsh
             | ScenarioId::TestInstallBase
@@ -127,6 +152,7 @@ impl Evidence {
             | ScenarioId::AutomatedLogin
             | ScenarioId::Runtime
             | ScenarioId::DesktopBoot
+            | ScenarioId::Session
             | ScenarioId::Login => Some(Self::named(scenario.key())),
         }
     }

@@ -521,6 +521,8 @@ pub(super) fn run(h: &Harness, install: &InstallRun, to_iso: &Path, run_dir: &Pa
     let console = vm.console()?;
     let now = status(console)?;
     ensure!(now["booted"] == other, "after the reboot root {other} was expected to boot: {now}");
+    // Fail-before: recab before topic 14 has no startup or new_failures in its status.
+    super::ab_trial::clean_listing(console, "the updated root's first start")?;
     let serial = booted_serial(console)?;
     ensure!(
         serial == release.serial,

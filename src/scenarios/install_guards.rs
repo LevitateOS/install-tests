@@ -244,8 +244,8 @@ pub(super) fn run(h: &Harness, iso: &Path, flavour: Flavour, run_dir: &Path) -> 
             "ip -4 route show default | awk '{print $3; exit}'",
             Budget::Command,
         )?;
-        let release_dir = iso.parent().context("the release ISO has no directory")?;
-        let started = Channel::start(release_dir, &gateway)?;
+        let release_dir = crate::preflight::update_release_dir(iso, &h.variant)?;
+        let started = Channel::start(&release_dir, &gateway)?;
         step(
             r,
             "Trust the run's throwaway release key",

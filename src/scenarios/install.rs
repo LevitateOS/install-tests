@@ -1,6 +1,13 @@
-//! The install scenario's installation: the shipped tools, run over SSH in
-//! the live system in the order the live install docs give them (recpart,
-//! recstrap, recfstab, recsetup), with test-specific choices supplied as inputs.
+//! The install scenario's installation, by one of two drivers. `tools` (the
+//! default, [`install`]): the shipped tools, run over SSH in the live system in
+//! the order the live install docs give them (recpart, recstrap, recfstab,
+//! recsetup), with test-specific choices supplied as inputs. `ui`
+//! ([`install_ui`], `--driver ui`): the install screen's four apps, each started
+//! over `ssh -tt` in a 120x40 vt100 terminal and driven by its real story (the
+//! `"real": true` story in its package.json) with the disk, mode, user,
+//! passwords and hostname filled in; it makes the user `scenario` with the
+//! throwaway password [`UI_PASSWORD`], masked in every log. Design:
+//! docs/production-readiness-designs/21-testing-and-ci.md, part 3a.
 
 use anyhow::{Context, Result};
 use recinit::live::{INITRAMFS_INSTALLED_ISO_PATH, KERNEL_ISO_PATH, LIVE_MEDIA_DIR};
@@ -44,18 +51,7 @@ pub fn install(
         remote.run(what, &cmd, budget.get())
     };
 
-    let disks: DiskListResult =
-        serde_json::from_str(&run("List disks", "recpart list-disks --json".to_string(), Budget::Stage)?)
-            .context("parsing recpart list-disks JSON")?;
-    let disk = disks
-        .disks
-        .iter()
-        .find(|d| !d.read_only && !d.install_medium)
-        .context("recpart lists no writable disk to install to")?
-        .target
-        .path
-        .display()
-        .to_string();
+    let disk = install_disk(&run("List disks", "recpart list-disks --json".to_string(), Budget::Stage)?)?;
 
     let applied: ApplyResult = serde_json::from_str(&run(
         "Partition, format and mount (recpart)",
@@ -186,4 +182,174 @@ pub fn install(
     )?;
     drop(channel);
     Ok((target, steps))
+}
+
+/// The disk to install to, from `recpart list-disks --json`: the first writable disk that
+/// is not the install medium.
+fn install_disk(list_json: &str) -> Result<String> {
+    let disks: DiskListResult = serde_json::from_str(list_json).context("parsing recpart list-disks JSON")?;
+    Ok(disks
+        .disks
+        .iter()
+        .find(|d| !d.read_only && !d.install_medium)
+        .context("recpart lists no writable disk to install to")?
+        .target
+        .path
+        .display()
+        .to_string())
+}
+
+/// The user `install --driver ui` creates, an administrator, which `session` logs in as.
+pub const UI_USER: &str = "scenario";
+/// The user's password: a fixed throwaway that exists only on scenario disks
+/// (testing/install-tests/README.md). Every log the ui driver writes shows `***` instead.
+pub const UI_PASSWORD: &str = "scenario-test-only";
+/// The install state file the install screen's apps share (`@levitate/install-state`).
+const INSTALL_STATE: &str = "/run/install/state.json";
+
+/// Install the way a person does: the install screen's apps, in order, each driven over its
+/// own `ssh -tt` terminal by its real story (`"real": true` in the app's package.json), with
+/// the disk, mode, user, passwords and hostname filled in. Before an app, its step must be
+/// missing from the install state file (so a check that cannot fail is caught); after it,
+/// the step must be there, and the setup step must name the user [`UI_USER`]. Typed text
+/// that only echoes cannot pass: the file is read over a separate SSH connection. Leaves
+/// the target mounted, as [`install`] does. Returns the target and the steps run.
+pub fn install_ui(
+    remote: &mut Remote,
+    variant: &Variant,
+    system: &TestSystem<'_>,
+    run_dir: &Path,
+) -> Result<(String, usize)> {
+    use crate::pty::PtySession;
+    use crate::story::{self, Waits};
+    use distro_builder::tui_apps::Workspace;
+    use std::collections::BTreeMap;
+
+    let workspace = Workspace::load(&variant.repo_root)?;
+    let disk = install_disk(&remote.run("listing the disks", "recpart list-disks --json", Budget::Stage.get())?)?;
+    let values: BTreeMap<&str, String> = BTreeMap::from([
+        ("disk", disk.clone()),
+        ("mode", system.mode.to_string()),
+        ("user", UI_USER.to_string()),
+        ("password", UI_PASSWORD.to_string()),
+        ("root_password", system.root_password.to_string()),
+        ("hostname", variant.contract.identity.default_hostname.clone()),
+    ]);
+    remote.run(
+        "starting with no install state",
+        &format!("rm -f {}", shell_quote(INSTALL_STATE)),
+        Budget::Command.get(),
+    )?;
+
+    // The desktop medium fetches its package parts from a channel on the host, as in [`install`].
+    let desktop = system.flavour == distro_contract::profile::Flavour::Desktop;
+    let mut channel = None;
+    let mut env = String::new();
+    if desktop {
+        let gateway = remote.run(
+            "finding the host address the live session reaches",
+            "ip -4 route show default | awk '{print $3; exit}'",
+            Budget::Command.get(),
+        )?;
+        let started = Channel::start(system.release_dir, &gateway)?;
+        remote.run("trusting the run's throwaway release key", &started.guest_setup(), Budget::Command.get())?;
+        env = format!("{} ", started.guest_env());
+        channel = Some(started);
+    }
+
+    let mut steps = 0usize;
+    for app_name in distro_contract::install_ux::APPS {
+        let step_name = match *app_name {
+            "disk-plan" => "disk",
+            "base-system" => "base",
+            "system-setup" => "setup",
+            "boot-setup" => "boot",
+            other => anyhow::bail!("the install screen lists the app {other}, which the ui driver has no state step for"),
+        };
+        let app = workspace
+            .apps
+            .iter()
+            .find(|app| app.name == *app_name)
+            .with_context(|| format!("no app {app_name} under tools/tui"))?;
+        let real: Vec<_> = app.inspect.stories.iter().filter(|s| s.real).collect();
+        let [story_spec] = real.as_slice() else {
+            anyhow::bail!(
+                "{app_name} has {} real stories (\"real\": true in its package.json); the ui driver needs exactly one",
+                real.len()
+            );
+        };
+        eprintln!("    -> {app_name}: '{}'", story_spec.name);
+        steps += 1;
+
+        let before = read_state(remote)?;
+        anyhow::ensure!(
+            before["steps"].get(step_name).is_none(),
+            "the install state file already holds the {step_name} step before {app_name} ran: the check would pass without the app"
+        );
+
+        let mut command = String::from("stty cols 120 rows 40 2>/dev/null; ");
+        command.push_str(&format!("export TERM={}; exec env ", distro_contract::install_ux::PANE_TERM));
+        command.push_str(&env);
+        for (key, value) in &story_spec.env {
+            command.push_str(&format!("{key}={} ", shell_quote(&story::fill(value, &values)?)));
+        }
+        command.push_str(app_name);
+        for arg in &story_spec.args {
+            command.push(' ');
+            command.push_str(&shell_quote(&story::fill(arg, &values)?));
+        }
+        let ssh = remote.terminal_command(&command);
+        let mut argv = vec![ssh.get_program().to_string_lossy().into_owned()];
+        argv.extend(ssh.get_args().map(|a| a.to_string_lossy().into_owned()));
+        let mut session = PtySession::spawn(app_name, run_dir, &argv, &[], 120, 40)?;
+        let waits = Waits::with_long(Budget::Setup.get());
+        let replayed = story::replay(&mut session, story_spec, &values, waits, |_| Ok(()));
+        let transcript = match &replayed {
+            Ok(steps) => story::transcript(app_name, steps),
+            Err(err) => format!("# {app_name}\n\nFAILED: {}\n", story::mask(&format!("{err:#}"), &[UI_PASSWORD])),
+        };
+        std::fs::write(run_dir.join(format!("ui-{app_name}.log")), transcript)
+            .with_context(|| format!("writing the {app_name} transcript"))?;
+        session.finish()?;
+        replayed.map_err(|err| anyhow::anyhow!(story::mask(&format!("{err:#}"), &[UI_PASSWORD])))?;
+
+        let after = read_state(remote)?;
+        let result = &after["steps"][step_name]["result"];
+        anyhow::ensure!(
+            result.is_object(),
+            "{app_name} ended its story but the install state file has no {step_name} step"
+        );
+        if step_name == "setup" {
+            anyhow::ensure!(
+                result["user"].as_str() == Some(UI_USER),
+                "the setup step names the user {:?}, not {UI_USER}",
+                result["user"]
+            );
+        }
+        if step_name == "disk" {
+            anyhow::ensure!(
+                result["mode"].as_str() == Some(system.mode.to_string().as_str()),
+                "the disk step installed {:?}, not {}",
+                result["mode"],
+                system.mode
+            );
+        }
+    }
+    drop(channel);
+    let state = read_state(remote)?;
+    let target = state["steps"]["disk"]["result"]["target"]
+        .as_str()
+        .context("the install state file's disk step names no target")?
+        .to_owned();
+    Ok((target, steps))
+}
+
+/// The install state file, read over its own SSH connection; no file is no steps.
+fn read_state(remote: &mut Remote) -> Result<serde_json::Value> {
+    let text = remote.run(
+        "reading the install state file",
+        &format!("cat {} 2>/dev/null || echo '{{\"steps\":{{}}}}'", shell_quote(INSTALL_STATE)),
+        Budget::Command.get(),
+    )?;
+    serde_json::from_str(text.trim()).context("the install state file is not JSON")
 }

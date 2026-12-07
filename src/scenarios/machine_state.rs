@@ -72,7 +72,7 @@ pub(super) const BOOTED: &str = "/run/recab/booted";
 /// What the other root holds.
 pub(super) const OTHER_JSON: &str = "/var/lib/recab/other.json";
 /// systemd-boot's vendor GUID, which names its EFI variables.
-const LOADER_VENDOR_GUID: &str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+pub(super) const LOADER_VENDOR_GUID: &str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 /// The overlay options the initramfs pins, and the overlay module parameter
 /// that holds each one's kernel default.
 const PINNED_OPTIONS: [(&str, &str); 4] = [
@@ -130,17 +130,24 @@ impl<'a> Machine<'a> {
         &self.h.variant.contract.identity.os_id
     }
 
-    /// Boot to the login prompt; nobody is logged in.
-    pub fn boot_to_prompt(&mut self) -> Result<Sys> {
+    /// Start the next boot without waiting for anything: the VM and this
+    /// boot's serial transcript.
+    pub fn spawn(&mut self) -> Result<(session::Vm, PathBuf)> {
         self.boots += 1;
         let log = self.run_dir.join(format!("boot-{:02}.serial.log", self.boots));
-        let mut vm = session::spawn(VmSpec {
+        let vm = session::spawn(VmSpec {
             disk: Some(&self.disk),
             flavour: self.flavour,
             vars: Vars::Existing(&self.vars),
             serial_log: Some(&log),
             ..VmSpec::new(&self.h.variant, self.scenario)
         })?;
+        Ok((vm, log))
+    }
+
+    /// Boot to the login prompt; nobody is logged in.
+    pub fn boot_to_prompt(&mut self) -> Result<Sys> {
+        let (mut vm, log) = self.spawn()?;
         wait_installed_boot(vm.console()?, &self.h.variant)
             .with_context(|| format!("boot {} did not reach the login prompt", self.boots))?;
         Ok(Sys { vm, log, user: None })
@@ -694,6 +701,8 @@ pub(super) fn body(
     sys.reboot()?;
     let mut sys = machine.boot()?;
     sys.expect_booted(first.other(), "after recab copy and recab boot-other")?;
+    // Fail-before: recab before topic 14 has no startup or new_failures in its status.
+    super::ab_trial::clean_listing(sys.console()?, "the trial of the copied other root")?;
     sys.expect_settings("shared", "in the other root")?;
     settings.check(&mut sys, applied, &root_password, &format!("in root {} after recab copy", first.other()))?;
     on_other(&mut sys)?;
@@ -701,6 +710,7 @@ pub(super) fn body(
     sys.reboot()?;
     let mut sys = machine.boot()?;
     sys.expect_booted(first, "after recab boot-other from the other root")?;
+    super::ab_trial::clean_listing(sys.console()?, &format!("the trial of root {first} again"))?;
     settings.check(&mut sys, applied, &root_password, &format!("back in root {first}"))?;
 
     // 4. The other root's own /etc holds none of it.

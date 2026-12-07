@@ -5,10 +5,18 @@
 //! `test-scripts/`. Every run leaves a `distro_contract::runs` record in its
 //! own run directory; the newest finished record of a scenario is its status.
 
+mod ab_bad_boot_files;
+mod ab_held_back;
+mod ab_lock;
+mod ab_trial;
+mod ab_unhealthy_other;
+mod busybox_reproducible;
 mod group_mirror_fallback;
+mod guest_session;
 mod guest_shell;
 mod install;
 mod install_guards;
+mod interrupted_change;
 mod late_update;
 mod machine_state;
 mod machine_state_1_0;
@@ -16,9 +24,18 @@ mod machine_state_update;
 mod other_root;
 mod other_root_guard;
 mod release_1_0;
+mod release_media;
 mod settings_fallback;
+mod desktop_session;
 mod settings_mutable;
 mod update;
+mod uefi;
+mod boot_other_no_efivars;
+mod esp_checks;
+mod esp_private;
+mod firmware_entry_prepopulated;
+mod loader_refresh;
+mod shared_esp_foreign_fallback;
 use crate::boot_injection::{BootInjection, SSH_AUTHORIZED_KEY};
 use crate::budget::Budget;
 use crate::expect::{self, Evidence};
@@ -29,7 +46,7 @@ use crate::qemu::{wait_installed_boot, wait_live_boot};
 use anyhow::{Context, Result, bail};
 use colored::Colorize;
 use distro_builder::install_ux::{LAUNCHER, PROBE_PREFIX, SMOKE_ENV, SPLIT, SPLIT_SMOKE_OK};
-use distro_contract::runs::{self, Run, RunManifest, RunRef, RunStatus};
+use distro_contract::runs::{self, InstallDriver, Run, RunManifest, RunRef, RunStatus};
 use distro_contract::{Missing, ProductId, Variant, profile::Flavour};
 use recqemu::Guest;
 use recshuttle::{Login, Remote};
@@ -48,6 +65,11 @@ const HARNESS_SOURCES: &[&str] = &[
     "testing/install-tests/test-scripts",
     "tools/recqemu/src",
     "tools/recshuttle/src",
+    // The real stories `install --driver ui` replays.
+    "tools/tui/apps/install/disk-plan/package.json",
+    "tools/tui/apps/install/base-system/package.json",
+    "tools/tui/apps/install/system-setup/package.json",
+    "tools/tui/apps/install/boot-setup/package.json",
 ];
 
 /// The latest successful install run of one mode: its disk and UEFI
@@ -58,6 +80,8 @@ pub struct InstallRun {
     pub run: RunRef,
     pub mode: InstallMode,
     pub flavour: Flavour,
+    /// How it was installed: the tools, or the install screen (which made the user `scenario`).
+    pub driver: InstallDriver,
     pub disk_path: PathBuf,
     pub ovmf_vars_path: PathBuf,
 }
@@ -76,6 +100,8 @@ struct Inputs {
     flavour: Flavour,
     /// `--from-release`, which decides what `update` installs.
     from_release: Option<u64>,
+    /// `--driver`, which decides how `install` installs.
+    driver: InstallDriver,
 }
 
 impl Inputs {
@@ -99,10 +125,11 @@ impl Inputs {
         Ok(Self {
             flavour,
             from_release: options.from_release,
+            driver: options.driver,
             iso,
             install: input
                 .install_run
-                .then(|| resolve_install_selected(repo, distro_id, options))
+                .then(|| resolve_install_selected(repo, distro_id, options, scenario.needs_ui_driver()))
                 .transpose()?,
         })
     }
@@ -166,6 +193,8 @@ pub struct RunOptions {
     /// The published release `update` updates from (its serial); default: serial 1 and the
     /// serial the public channel names.
     pub from_release: Option<u64>,
+    /// How `install` installs: the tools over SSH, or the install screen's apps (`ui`).
+    pub driver: InstallDriver,
 }
 
 impl Default for RunOptions {
@@ -179,6 +208,7 @@ impl Default for RunOptions {
             release_run: None,
             install_run: None,
             from_release: None,
+            driver: InstallDriver::Tools,
         }
     }
 }
@@ -297,7 +327,9 @@ pub fn run(
     scenarios: &[ScenarioId],
     options: &RunOptions,
 ) -> Result<Vec<(ScenarioId, Outcome)>> {
-    let boots = scenarios.iter().any(|s| *s != ScenarioId::BuildPreflight);
+    let boots = scenarios
+        .iter()
+        .any(|s| !matches!(s, ScenarioId::BuildPreflight | ScenarioId::BusyboxReproducible));
     let harness = Harness::new(repo, distro_id, options, boots)?;
     let mut outcomes = Vec::new();
     let mut install_failed = false;
@@ -429,7 +461,40 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
             ScenarioId::MachineStateMutable => {
                 settings_mutable::run(h, inputs.install(scenario)?, &run.dir)
             }
+            ScenarioId::InterruptedChange => {
+                interrupted_change::run(h, inputs.install(scenario)?, inputs.iso(scenario)?, &run.dir)
+            }
             ScenarioId::Update => update::run(h, inputs.iso(scenario)?, &run.dir),
+            ScenarioId::ReleaseMedia => release_media::run(h, inputs.iso(scenario)?, &run.dir),
+            ScenarioId::BusyboxReproducible => {
+                busybox_reproducible::run(h, inputs.iso(scenario)?, &run.dir)
+            }
+            ScenarioId::AbBadBootFiles => ab_bad_boot_files::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::AbHeldBack => ab_held_back::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::AbUnhealthyOther => {
+                ab_unhealthy_other::run(h, inputs.install(scenario)?, &run.dir)
+            }
+            ScenarioId::AbLock => ab_lock::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::FirmwareEntryPrepopulated => {
+                firmware_entry_prepopulated::run(h, inputs.iso(scenario)?, &run.dir)
+            }
+            ScenarioId::SharedEspForeignFallback => {
+                shared_esp_foreign_fallback::run(h, inputs.iso(scenario)?, &run.dir)
+            }
+            ScenarioId::LoaderRefresh => loader_refresh::run(h, inputs.iso(scenario)?, &run.dir),
+            ScenarioId::LoaderRefreshSameVersion => {
+                loader_refresh::run_same_version(h, inputs.iso(scenario)?, &run.dir)
+            }
+            ScenarioId::LoaderRefreshUserEntry => {
+                loader_refresh::run_user_entry(h, inputs.iso(scenario)?, &run.dir)
+            }
+            ScenarioId::EspChecks => esp_checks::run(h, inputs.iso(scenario)?, &run.dir),
+            ScenarioId::BootOtherNoEfivars => {
+                boot_other_no_efivars::run(h, inputs.install(scenario)?, inputs.iso(scenario)?, &run.dir)
+            }
+            ScenarioId::EspPrivate => esp_private::run(h, inputs.install(scenario)?, inputs.iso(scenario)?, &run.dir),
+            ScenarioId::GuestSession => guest_session::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::Session => desktop_session::run(h, inputs.install(scenario)?, &run.dir),
         }
     })();
 
@@ -554,6 +619,7 @@ fn statuses(variant: &Variant) -> Result<Vec<(ScenarioId, ScenarioStatus)>> {
                 flavour: last.flavour.unwrap_or(Flavour::Base),
                 release_run: last.release_input.clone(),
                 install_run: last.install_input.clone(),
+                driver: last.driver.unwrap_or_default(),
                 ..Default::default()
             };
             for input in &last.inputs {
@@ -617,8 +683,23 @@ fn boot_live(
     disk: Option<(&Path, &Path)>,
 ) -> Result<Live> {
     let variant = &h.variant;
+    let (mut vm, mut remote) = spawn_live(h, scenario, iso, disk)?;
+    wait_live_boot(vm.console()?, variant)?;
+    verify_live_boot_ssh_login(h, &mut vm, &mut remote)?;
+    Ok(Live { vm, remote })
+}
+
+/// Start `iso` for `scenario` with the harness's boot injection medium and an
+/// SSH forward, on `disk` (with its UEFI variables) when given.
+fn spawn_live(
+    h: &Harness,
+    scenario: ScenarioId,
+    iso: &Path,
+    disk: Option<(&Path, &Path)>,
+) -> Result<(session::Vm, Remote)> {
+    let variant = &h.variant;
     let injection = h.live_injection(&[])?;
-    let mut vm = session::spawn(VmSpec {
+    let vm = session::spawn(VmSpec {
         iso: Some(iso),
         flavour: scenario
             .input_for(h.selection.flavour)
@@ -634,8 +715,27 @@ fn boot_live(
         injection: Some(&injection),
         ..VmSpec::new(variant, scenario)
     })?;
-    let mut remote = h.remote(vm.ssh_port()?)?;
-    wait_live_boot(vm.console()?, variant)?;
+    let remote = h.remote(vm.ssh_port()?)?;
+    Ok((vm, remote))
+}
+
+/// [`boot_live`] for a published ISO, which may be release media without
+/// test hooks (every release from 1.1 on): it waits for the plain live shell
+/// on the serial console, then opens SSH the way `live-help` says
+/// ([`release_media::open_ssh`]: the harness key into
+/// `/root/.ssh/authorized_keys`, sshd started unless it runs). On a medium
+/// with test hooks sshd already runs with that key, and the steps change
+/// nothing.
+fn boot_published_live(
+    h: &Harness,
+    scenario: ScenarioId,
+    iso: &Path,
+    disk: Option<(&Path, &Path)>,
+) -> Result<Live> {
+    let variant = &h.variant;
+    let (mut vm, mut remote) = spawn_live(h, scenario, iso, disk)?;
+    crate::qemu::wait_release_live_boot(vm.console()?, variant)?;
+    release_media::open_ssh(h, vm.console()?)?;
     verify_live_boot_ssh_login(h, &mut vm, &mut remote)?;
     Ok(Live { vm, remote })
 }
@@ -768,13 +868,20 @@ fn run_installation(h: &Harness, iso: &Path, run: &mut Run) -> Result<String> {
     recqemu::create_disk(&disk_path, disk_size)?;
 
     let mut live = boot_live(h, ScenarioId::Install, iso, Some((&disk_path, &vars_path)))?;
+    let release_dir = crate::preflight::update_release_dir(iso, variant)?;
     let system = install::TestSystem {
         mode,
         root_password: expect::root_password(variant),
         flavour: h.selection.flavour,
-        release_dir: iso.parent().context("the release ISO has no directory")?,
+        release_dir: &release_dir,
     };
-    let (target, steps) = install::install(&mut live.remote, variant, &system)?;
+    let driver = h.selection.driver;
+    run.manifest.driver = Some(driver);
+    run.save()?;
+    let (target, steps) = match driver {
+        InstallDriver::Tools => install::install(&mut live.remote, variant, &system)?,
+        InstallDriver::Ui => install::install_ui(&mut live.remote, variant, &system, &run.dir)?,
+    };
     let started_link = recab::started_service_link(variant.contract.profile.init);
     // The directory recab puts the installed kernel in: root A's, or the one root's.
     let kernel_dir = recab::layout_name(
@@ -809,6 +916,7 @@ fn run_installation(h: &Harness, iso: &Path, run: &mut Run) -> Result<String> {
             ("SCENARIO_RECIPE_CACHE", install_tools::RECIPE_CACHE_DIR),
             ("SCENARIO_FETCHED_PARTS_DIR", install_tools::FETCHED_PARTS_DIR),
             ("SCENARIO_DEFAULT_SET_DIR", install_tools::DEFAULT_SET_DIR),
+            ("SCENARIO_TRIAL_OPTION", recinit::live::FAIL_REBOOT_OPTION),
         ],
     )?;
     let target_q = recqemu::shell_quote(&target);
@@ -829,9 +937,13 @@ fn run_installation(h: &Harness, iso: &Path, run: &mut Run) -> Result<String> {
     )?;
     // A clean power-off, so the install disk is left as a shut-down system.
     live.vm.shutdown_from_guest("poweroff")?;
-    Ok(format!(
-        "{mode} install: {steps} install steps over SSH; {evidence}"
-    ))
+    Ok(match driver {
+        InstallDriver::Tools => format!("{mode} install: {steps} install steps over SSH; {evidence}"),
+        InstallDriver::Ui => format!(
+            "{mode} install through the install screen: {steps} apps driven by their real stories (ui-*.log), user {} made; {evidence}",
+            install::UI_USER
+        ),
+    })
 }
 
 /// Boot the install run's overlay and log in as root on the serial getty.
@@ -980,6 +1092,7 @@ pub fn resolve_latest_install_run(
         run: manifest.reference(),
         mode,
         flavour: manifest.flavour.unwrap_or(Flavour::Base),
+        driver: manifest.driver.unwrap_or_default(),
         disk_path,
         ovmf_vars_path,
     })
@@ -1018,10 +1131,15 @@ pub(crate) fn resolve_release_selected(
         run: manifest.reference(),
     })
 }
+/// The install run an installed-system scenario boots: `--install-run`, else the newest
+/// successful install of the requested mode and flavour. With `needs_ui`, only an install
+/// made through the install screen (`driver: ui`) counts; when there is none, the scenario is
+/// missing its input and the message names the install that makes it.
 pub(crate) fn resolve_install_selected(
     repo: &Path,
     distro: &str,
     options: &RunOptions,
+    needs_ui: bool,
 ) -> Result<InstallRun> {
     let candidates = if let Some(path) = &options.install_run {
         vec![
@@ -1045,11 +1163,13 @@ pub(crate) fn resolve_install_selected(
             && m.target_name == "install"
             && m.distro_id == distro
             && m.install_mode.as_deref() == Some(options.install_mode.to_string().as_str())
-            && m.flavour.unwrap_or(Flavour::Base) == options.flavour;
+            && m.flavour.unwrap_or(Flavour::Base) == options.flavour
+            && (!needs_ui || m.driver == Some(InstallDriver::Ui));
         if !matches {
             anyhow::ensure!(
                 options.install_run.is_none(),
-                "explicit install run differs from the requested mode/flavour"
+                "explicit install run differs from the requested mode/flavour{}",
+                if needs_ui { ", or was not made through the install screen (--driver ui)" } else { "" }
             );
             continue;
         }
@@ -1063,9 +1183,18 @@ pub(crate) fn resolve_install_selected(
             run: m.reference(),
             mode: options.install_mode,
             flavour: options.flavour,
+            driver: m.driver.unwrap_or_default(),
             disk_path,
             ovmf_vars_path,
         });
+    }
+    if needs_ui {
+        return Err(Missing::UiInstallRun {
+            distro: distro.to_string(),
+            mode: options.install_mode.to_string(),
+            flavour: options.flavour.to_string(),
+        }
+        .into());
     }
     bail!(
         "no existing successful {} {} install matches the requested inputs; supply --install-run DIR",
@@ -1099,6 +1228,9 @@ fn scenario_input_fingerprint(
         content_hash(std::slice::from_ref(&variant.manifest))?
     ));
     parts.push(format!("mode:{mode}"));
+    if scenario == ScenarioId::Install && inputs.driver == InstallDriver::Ui {
+        parts.push("driver:ui".to_string());
+    }
     parts.push(format!("scenario:{scenario};flavour:{}", inputs.flavour));
     if scenario == ScenarioId::Update {
         parts.push(format!("from-release:{:?}", inputs.from_release));
@@ -1341,6 +1473,96 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "the catalog program did not install: the guest needs a route to the internet (its default gateway, DNS)",
             "the old system's recab update or recupdate apply failed: update.log in the from-<serial> folder",
             "the base-move check could not run: recipe --system check-libraries is missing or failed (after-update.json)",
+        ],
+        ScenarioId::ReleaseMedia => &[
+            "the release initramfs has test hooks: recinit rendered test_hooks.fragment for a release /init (the combiner passes test_hooks only to test products)",
+            "the release overlay enables sshd or carries the serial test profile (live-overlay.rhai must not; test-hooks.rhai does)",
+            "the release UKIs force video= (release.rs shared_tokens)",
+            "sshd did not start after the live-help steps: /run/sshd is missing (installed-system.rhai sshd_runtime_dir)",
+        ],
+        ScenarioId::BusyboxReproducible => &[
+            "busybox-static.rhai leaves something to the build's time, path or environment (compare work-1.busybox and work-2.busybox)",
+            "the release's sources.json has no busybox or build entries, or their mirror URLs are not published (cargo xtask release sources <distro>)",
+            "busybox-static.rhai or busybox/ changed since the release's commit: rebuild the release from this checkout",
+        ],
+        ScenarioId::InterruptedChange => &[
+            "the install run is not a mutable install: install with --mode mutable",
+            "the watch loop missed a point three times: the change ran faster than the loop; run it again",
+            "Recipe did not write the journal before the change, or recover did not undo or finish it (tools/recipe src/system/journal.rs)",
+            "the install medium has no recipe, or it predates recover",
+            "the guest has no route to the internet for the catalog install (its default gateway, DNS)",
+        ],
+        ScenarioId::AbBadBootFiles => &[
+            "recab wrote the other root's entry without rd.emergency=reboot (entry.rs TRIAL_OPTION, boot.rs copy_slot), or the default root's with it",
+            "the installed initramfs's fail() did not reboot on rd.emergency=reboot (recinit init_installed.template)",
+            "the installed initramfs has no /init checking the kernel release, or the archive is not gzip newc",
+            "recab started reconciled the trial option although no A/B root is the bootable default (boot.rs reconcile_trial)",
+        ],
+        ScenarioId::AbHeldBack => &[
+            "recab started made the root the default although a service failed that did not fail on the default root (ab.rs started, proven.rs new_failures)",
+            "no /var/lib/recab/last-good.json from the default root's start: the baseline was never written",
+            "copy, update or Recipe's other-check did not call require_proven (proven.rs)",
+            "recab keep wrote the baseline while startup still ran, or started dropped kept",
+            "the guest has no route to the internet for the Recipe install (its default gateway, DNS)",
+        ],
+        ScenarioId::AbUnhealthyOther => &[
+            "recab started did not run the other root's checks or did not cache them in /run/recab/other-health.json",
+            "recab status ran e2fsck instead of reading the cached checks",
+            "boot-other picked the other root without the checks, or --unchecked still refused",
+            "recab other-check did not record writing.by in /var/lib/recab/other.json",
+        ],
+        ScenarioId::Session => &[
+            "the install run was made by the tools, not through the install screen: install with --driver ui (only that makes the user scenario)",
+            "the login screen's focus order changed: the harness presses Enter on the user list, types the password, presses Enter (tools/reclogin/README.md)",
+            "the session started but its desktop, PipeWire or WirePlumber did not: see 2-session.png and the user's journal",
+            "AcornOS: XLibre does not drive the VM's display (virtio-gpu): see 2-session.png and /var/log/Xorg.0.log",
+            "the privilege tool lets the user in without a password (sudo NOPASSWD, doas nopass) or not at all (not in wheel)",
+        ],
+        ScenarioId::GuestSession => &[
+            "the install run is a base install: install with --flavour desktop (only a desktop has the login screen)",
+            "no guest session started: reclogind's guest code (stage 7) or automatic login (stage 6) failed; read reclogind's log in the error and record the bug in docs/v1.0.0-issues.md",
+            "pkcheck allowed a system action for the guest: a polkit rule file sorts before 00-reclogin-guest.rules, or the guest's rule lacks the action",
+            "the guard did not log 'Guest is off': guest::rules_first in tools/reclogin src/bin/reclogind/guest.rs",
+            "AcornOS: reclogind's lines are not in syslog (logread or /var/log/messages)",
+        ],
+        ScenarioId::AbLock => &[
+            "Recipe did not take /run/lock/recab.lock before change.lock, or wrote no holder line",
+            "recab copy did not print the holder while it waited (target.rs lock)",
+            "a process still holds recab's lock after Recipe and copy ended: a passed descriptor leaked",
+            "the guest has no route to the internet for the Recipe install (its default gateway, DNS)",
+        ],
+        ScenarioId::FirmwareEntryPrepopulated => &[
+            "virt-fw-vars (python3-virt-firmware) is missing on the host, or its JSON form changed",
+            "recboot appended its entry after the foreign Boot0000 instead of putting it first",
+            "recboot encoded the device path (partition number, start, size, PARTUUID) or the description differently",
+        ],
+        ScenarioId::SharedEspForeignFallback => &[
+            "recab init wrote its loader over another system's EFI/BOOT/BOOTX64.EFI",
+            "recab init did not refuse when the entry cannot be written and the fallback is foreign (section 3)",
+            "--take-fallback did not move the foreign file to BOOTX64.EFI.<ID>-saved",
+            "OVMF started the disk's fallback, not the entry (BootCurrent): QEMU's fw_cfg boot order",
+        ],
+        ScenarioId::LoaderRefresh | ScenarioId::LoaderRefreshSameVersion | ScenarioId::LoaderRefreshUserEntry => &[
+            "the published 1.0 could not be downloaded from GitHub, or the release build is missing",
+            "recboot-refresh did not run after the proven boot (unit or OpenRC service not enabled in the base)",
+            "the 1.0 loader is not in recboot's shipped-loaders list, so EFI/systemd/ counts as foreign",
+            "the refresh used the strictly-newer rule on the first run, or did not repoint entries for EFI/systemd/",
+        ],
+        ScenarioId::EspChecks => &[
+            "recsetup plan does not run recboot's install-level ESP check",
+            "--esp-type-any is not passed through to recab init",
+            "recboot refresh on a running system refuses the type instead of warning",
+        ],
+        ScenarioId::BootOtherNoEfivars => &[
+            "recab boot-other took a failed EFI variable write for success (exit 0)",
+            "recab update did not report next_boot choose-in-menu with read-only variables",
+            "systemd-boot's menu is not on the serial console, or its timeout is 0",
+            "recab started did not write the default into loader.conf when the variables are read-only",
+        ],
+        ScenarioId::EspPrivate => &[
+            "recfstab copied the live mount's fmask=0022,dmask=0022 into the new install",
+            "recboot refresh did not rewrite a mutable 1.0 fstab line, or rewrote it twice",
+            "the new recab's fstab::for_slot did not rewrite the /boot line on the second A/B update",
         ],
         ScenarioId::OtherRootGuard => &[
             "recab copy or update planned or recreated before the hand-change guard",

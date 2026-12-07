@@ -93,6 +93,18 @@ case "$MODE" in
             test_file_exists "$TARGET/boot/$OS_ID-$slot/initramfs.img" "Installed initramfs of root $slot on the ESP"
         done
         test_command "Root A is the boot default" "grep -qx 'default $OS_ID-a.conf' '$TARGET/boot/loader/loader.conf'"
+        # The trial option: the default root's entries never carry it, the other
+        # root's always do, so a failed trial of B reboots into A. Fail-before:
+        # recab before topic 14 wrote no rd.emergency=reboot, so the root B check fails.
+        TRIAL="${SCENARIO_TRIAL_OPTION:?SCENARIO_TRIAL_OPTION is not set}"
+        for entry in "$OS_ID-a.conf" "$OS_ID-a-shipped.conf"; do
+            test_command "Entry $entry (root A, the default) does not carry $TRIAL" \
+                "test -f '$TARGET/boot/loader/entries/$entry' && ! grep '^options' '$TARGET/boot/loader/entries/$entry' | tr ' ' '\n' | grep -qx '$TRIAL'"
+        done
+        for entry in "$OS_ID-b.conf" "$OS_ID-b-shipped.conf"; do
+            test_command "Entry $entry (root B) carries $TRIAL" \
+                "grep '^options' '$TARGET/boot/loader/entries/$entry' | tr ' ' '\n' | grep -qx '$TRIAL'"
+        done
         test_file_exists "$TARGET$INSTALLATION_FILE" "recab's installation record"
         test_command "recab-started is enabled in root A" "test -L '$TARGET/$STARTED_LINK'"
         test_file_exists "$TARGET/usr/lib/recab/immutable" "Root A's slot marker"

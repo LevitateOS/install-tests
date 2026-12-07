@@ -283,11 +283,17 @@ impl Channel {
     pub fn start_for(release: &ServedRelease, sys: &mut Sys) -> Result<Self> {
         let gateway = host_address(sys.console()?)?;
         let channel = Self::start(release, &gateway)?;
-        sys.sh(&format!(
-            "mkdir -p {GUEST_KEYS_DIR} && printf '%s\\n' {} > {GUEST_KEYS_DIR}/scenario.pub",
-            shell_quote(&channel.public_key)
-        ))?;
+        sys.sh(&channel.guest_setup())?;
         Ok(channel)
+    }
+
+    /// The guest command that puts this channel's key where [`Self::env`]
+    /// points recupdate.
+    pub fn guest_setup(&self) -> String {
+        format!(
+            "mkdir -p {GUEST_KEYS_DIR} && printf '%s\\n' {} > {GUEST_KEYS_DIR}/scenario.pub",
+            shell_quote(&self.public_key)
+        )
     }
 
     /// The environment that points recupdate (and recab, which hands it on)
@@ -499,6 +505,8 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     // 2. The new root.
     let mut sys = machine.boot()?;
     sys.expect_booted(first.other(), "after the update")?;
+    // Fail-before: recab before topic 14 has no startup or new_failures in its status.
+    super::ab_trial::clean_listing(sys.console()?, "the updated root's first start")?;
     let serial = booted_serial(sys.console()?)?;
     ensure!(serial == next.serial, "the updated root records serial {serial}, release {} was served", next.serial);
     sys.expect_settings("shared", "after the update")?;
