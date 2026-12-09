@@ -65,3 +65,15 @@ pub fn wait_release_live_boot(console: &mut Console, variant: &Variant) -> Resul
 pub fn wait_installed_boot(console: &mut Console, variant: &Variant) -> Result<()> {
     wait(console, &expect::installed_boot(variant))
 }
+
+/// Wait for an installed system's login prompt when its hostname is not the
+/// variant's default (the install-guards re-run sets its own).
+pub fn wait_installed_boot_as(
+    console: &mut Console,
+    variant: &Variant,
+    hostname: &str,
+) -> Result<()> {
+    let mut expect = expect::installed_boot(variant);
+    expect.success = vec![format!("{hostname} login:")];
+    wait(console, &expect)
+}

@@ -36,7 +36,8 @@ use crate::budget::Budget;
 use crate::channel::Channel;
 use crate::expect;
 use crate::qemu::session::{self, Ssh, Vars, VmSpec};
-use crate::qemu::{login, wait_installed_boot, wait_live_boot};
+use crate::qemu::serial::wait_installed_boot_as;
+use crate::qemu::{login, wait_live_boot};
 
 /// The run's disks and UEFI variables, in its run directory.
 const DISK_FILENAME: &str = "disk.qcow2";
@@ -362,7 +363,7 @@ pub(super) fn run(h: &Harness, iso: &Path, flavour: Flavour, run_dir: &Path) -> 
         ..VmSpec::new(variant, ScenarioId::InstallGuards)
     })?;
     let console = vm.console()?;
-    wait_installed_boot(console, variant)?;
+    wait_installed_boot_as(console, variant, SECOND_HOSTNAME)?;
     login(console, "root", password)?;
     let hostname = match console.exec("cat /etc/hostname", Budget::Command.get())? {
         Outcome::Exited {
