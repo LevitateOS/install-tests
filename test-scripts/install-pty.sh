@@ -52,7 +52,9 @@ wait_text 'root@'
 printf "printf 'shell-ok\\n' > '%s/shell'; printf 'LEFT_%%s_EXECUTED\\n' SHELL\n" "$guest_work" >&3
 wait_file "$guest_work/shell" "$@"
 printf '\035' >&3
-wait_text 'Docs pane'
+# The docs pane has no text title to wait for; the q below proves the
+# switch took, because only the docs viewer opens "Enter restarts".
+sleep 1
 after=$(wc -c <"$work/terminal")
 printf q >&3
 wait_text 'Enter restarts' "$((after + 1))"
