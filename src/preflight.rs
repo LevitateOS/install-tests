@@ -4,7 +4,7 @@
 //! (the ISO the run manifest names, the rootfs and overlay images, the live
 //! initramfs, the installed system's initramfs, and for a live-session product its overlay and rootfs trees), and
 //! the contract's runtime checks must pass
-//! (`distro_contract::validate_build_runtime`, `validate_test_live_ssh_runtime`).
+//! (`distro_contract::validate_build_runtime`, `validate_live_runtime`).
 //!
 //! A test-release ISO must have been built from the same parts as a release
 //! ISO: the newest successful release run whose rootfs image, live overlay
@@ -19,8 +19,8 @@ use anyhow::{Context, Result, bail};
 use distro_builder::kernel::{KERNEL_IMAGE_PATH, KERNEL_MODULES_DIR, KERNEL_RELEASE_PATH};
 use distro_contract::runs;
 use distro_contract::{
-    BuildRuntimeArtifacts, TestLiveSshRuntimeArtifacts, ProductId, Variant, Violation,
-    validate_build_runtime, validate_test_live_ssh_runtime,
+    BuildRuntimeArtifacts, LiveRuntimeArtifacts, ProductId, Variant, Violation,
+    validate_build_runtime, validate_live_runtime,
 };
 use std::path::Path;
 
@@ -137,16 +137,18 @@ pub fn require_preflight(iso: &Path, product: ProductId, variant: &Variant) -> R
         ));
     }
     if build.live_session {
-        checked.push("test-live-ssh runtime");
-        violations.extend(validate_test_live_ssh_runtime(
+        checked.push("live runtime");
+        violations.extend(validate_live_runtime(
             &variant.contract,
-            &TestLiveSshRuntimeArtifacts {
+            &LiveRuntimeArtifacts {
                 rootfs_image: run_dir.join(&artifacts.rootfs),
                 initramfs_live: run_dir.join(&artifacts.initramfs_live),
                 overlay_image: run_dir.join(&artifacts.overlay),
                 live_overlay_dir: run_dir.join(build.overlay_dir),
                 rootfs_source_dir: distro_builder::PreparedProduct::read(run_dir)?
                     .rootfs_source(run_dir),
+                test_hooks_dir: (product != ProductId::Release)
+                    .then(|| run_dir.join("test-hooks")),
             },
         ));
     }
