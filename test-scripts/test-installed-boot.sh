@@ -21,8 +21,8 @@ if [ -f /usr/lib/recab/immutable ]; then
     test_command "The other root is mounted read-write" "findmnt -n -o OPTIONS /run/recab/other | tr ',' '\\n' | grep -qx rw"
     test_command "Root mount is read-only" "findmnt -n -o OPTIONS / | tr ',' '\\n' | grep -qx ro"
     test_command "Root device is protected" '[ "$(blockdev --getro "$(findmnt -n -o SOURCE /)")" = 1 ]'
-    test_command "Configuration uses the immutable root" '[ "$(findmnt -n -T /etc -o TARGET)" = / ]'
-    test_command "System writes are refused" 'if (printf forbidden > /etc/.scenario-refused) 2>/dev/null; then false; else true; fi'
+    test_command "/etc is the machine-state overlay" "awk '\$2 == \"/etc\" && \$3 == \"overlay\"' /proc/mounts | tr ',' '\\n' | grep -qx 'upperdir=/var/lib/recab/etc/upper'"
+    test_command "Settings writes land in the machine state, not the root" 'trap "rm -f /etc/.scenario-machine-state" EXIT; printf machine-state > /etc/.scenario-machine-state && test -f /var/lib/recab/etc/upper/.scenario-machine-state'
 fi
 
 if [ ! -f /usr/lib/recab/immutable ]; then
