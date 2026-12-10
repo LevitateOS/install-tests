@@ -823,8 +823,10 @@ fn run_test_install_base(h: &Harness, iso: &Path, run_dir: &Path) -> Result<Stri
 /// screen holds tty1, and the medium carries what recsetup's software step
 /// installs: the default set's list and recipes and the tools that fetch its
 /// package parts (`recupdate`, the release record, the production release
-/// key); the medium itself holds no package cache. It also carries the recab app
-/// for A/B installs (`desktop-boot.sh`, over SSH).
+/// key); the medium itself holds no package cache. It also carries the recab
+/// app's and the Updater's programs and policies in every base (on the live
+/// system's PATH), and each app's launcher and icon in the tree its install
+/// mode copies into the target (`desktop-boot.sh`, over SSH).
 /// The desktop itself is installed into the target, never run on the medium.
 fn run_desktop_boot(h: &Harness, iso: &Path) -> Result<String> {
     let variant = &h.variant;
@@ -852,12 +854,20 @@ fn run_desktop_boot(h: &Harness, iso: &Path) -> Result<String> {
             ("SCENARIO_AB_ONLY_TREE", install_tools::AB_ONLY_TREE),
             (
                 "SCENARIO_AB_DESKTOP_FILES",
-                distro_contract::AB_DESKTOP_APP_FILES.join(" ").as_str(),
+                distro_contract::mode_only_app_files(distro_contract::AB_DESKTOP_APP_FILES)
+                    .join(" ")
+                    .as_str(),
             ),
             ("SCENARIO_MUTABLE_ONLY_TREE", install_tools::MUTABLE_ONLY_TREE),
             (
                 "SCENARIO_MUTABLE_DESKTOP_FILES",
-                distro_contract::MUTABLE_DESKTOP_APP_FILES.join(" ").as_str(),
+                distro_contract::mode_only_app_files(distro_contract::MUTABLE_DESKTOP_APP_FILES)
+                    .join(" ")
+                    .as_str(),
+            ),
+            (
+                "SCENARIO_BASE_DESKTOP_FILES",
+                distro_contract::BASE_DESKTOP_APP_FILES.join(" ").as_str(),
             ),
         ],
     )?;
