@@ -388,6 +388,21 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
         eprintln!("{} {}: {why}", "[SKIP]".yellow(), scenario.title());
         return Err(Skipped(why.to_string()).into());
     }
+    // A headless variant (EmberOS, `desktop = "none"`) has no login screen,
+    // no graphical session and no guest session on any flavour: its
+    // release medium's default set is server groups, installed through
+    // Recipe exactly like a desktop flavour's, but nothing graphical runs.
+    if !variant.contract.profile.has_desktop()
+        && matches!(scenario, ScenarioId::Login | ScenarioId::Session | ScenarioId::GuestSession)
+    {
+        let why = format!(
+            "{} checks a desktop login session; {} is headless (no desktop, no login screen)",
+            scenario.key(),
+            variant.contract.identity.os_name
+        );
+        eprintln!("{} {}: {why}", "[SKIP]".yellow(), scenario.title());
+        return Err(Skipped(why).into());
+    }
     // Build the recupdate the channel-trust host scenario runs before the fingerprint is taken,
     // so the binary digest is part of both the saved and the checked fingerprint.
     if scenario == ScenarioId::ChannelTrust {
@@ -854,20 +869,36 @@ fn run_desktop_boot(h: &Harness, iso: &Path) -> Result<String> {
             ("SCENARIO_AB_ONLY_TREE", install_tools::AB_ONLY_TREE),
             (
                 "SCENARIO_AB_DESKTOP_FILES",
-                distro_contract::mode_only_app_files(distro_contract::AB_DESKTOP_APP_FILES)
-                    .join(" ")
-                    .as_str(),
+                // The launchers only an A/B system gets. A headless medium
+                // carries no desktop apps at all: empty, and the script's
+                // loops do nothing.
+                if variant.contract.profile.has_desktop() {
+                    distro_contract::mode_only_app_files(distro_contract::AB_DESKTOP_APP_FILES).join(" ")
+                } else {
+                    String::new()
+                }
+                .as_str(),
             ),
             ("SCENARIO_MUTABLE_ONLY_TREE", install_tools::MUTABLE_ONLY_TREE),
             (
                 "SCENARIO_MUTABLE_DESKTOP_FILES",
-                distro_contract::mode_only_app_files(distro_contract::MUTABLE_DESKTOP_APP_FILES)
-                    .join(" ")
-                    .as_str(),
+                if variant.contract.profile.has_desktop() {
+                    distro_contract::mode_only_app_files(distro_contract::MUTABLE_DESKTOP_APP_FILES).join(" ")
+                } else {
+                    String::new()
+                }
+                .as_str(),
             ),
             (
                 "SCENARIO_BASE_DESKTOP_FILES",
-                distro_contract::BASE_DESKTOP_APP_FILES.join(" ").as_str(),
+                // Every desktop base carries both apps' programs and
+                // policies; a headless base carries neither (empty list).
+                if variant.contract.profile.has_desktop() {
+                    distro_contract::BASE_DESKTOP_APP_FILES.join(" ")
+                } else {
+                    String::new()
+                }
+                .as_str(),
             ),
         ],
     )?;
@@ -918,10 +949,25 @@ fn run_installation(h: &Harness, iso: &Path, run: &mut Run) -> Result<String> {
     );
     let installation_file = recab::installation_file();
     // The launchers only one install mode gets, and what every base carries.
-    let ab_desktop_files = distro_contract::mode_only_app_files(distro_contract::AB_DESKTOP_APP_FILES).join(" ");
-    let mutable_desktop_files =
-        distro_contract::mode_only_app_files(distro_contract::MUTABLE_DESKTOP_APP_FILES).join(" ");
-    let base_desktop_files = distro_contract::BASE_DESKTOP_APP_FILES.join(" ");
+    // A headless variant's base carries no desktop apps (no recab-gui, no
+    // updater-gui), so all three lists are empty there.
+    let has_desktop = variant.contract.profile.has_desktop();
+    let ab_desktop_files = if has_desktop {
+        distro_contract::mode_only_app_files(distro_contract::AB_DESKTOP_APP_FILES).join(" ")
+    } else {
+        String::new()
+    };
+    let mutable_desktop_files = if has_desktop {
+        distro_contract::mode_only_app_files(distro_contract::MUTABLE_DESKTOP_APP_FILES).join(" ")
+    } else {
+        String::new()
+    };
+    let base_desktop_files = if has_desktop {
+        distro_contract::BASE_DESKTOP_APP_FILES.join(" ")
+    } else {
+        String::new()
+    };
+    let has_desktop_text = if has_desktop { "1" } else { "0" };
     let default_set = variant.contract.desktop.recipes.join(" ");
     let mode_name = mode.to_string();
     let evidence = guest::run_evidence(
@@ -939,6 +985,7 @@ fn run_installation(h: &Harness, iso: &Path, run: &mut Run) -> Result<String> {
             ("SCENARIO_AB_DESKTOP_FILES", ab_desktop_files.as_str()),
             ("SCENARIO_MUTABLE_DESKTOP_FILES", mutable_desktop_files.as_str()),
             ("SCENARIO_BASE_DESKTOP_FILES", base_desktop_files.as_str()),
+            ("SCENARIO_HAS_DESKTOP", has_desktop_text),
             ("SCENARIO_RECIPE_RECEIPT", levitate_recipe::system::RECEIPT),
             ("SCENARIO_DEFAULT_SET", default_set.as_str()),
             ("SCENARIO_RECIPE_CACHE", install_tools::RECIPE_CACHE_DIR),

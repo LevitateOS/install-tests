@@ -8,6 +8,7 @@
 # disk and removed again), the receipt Recipe keeps in the root, the files of
 # the recab app and the Updater every base carries (their programs and
 # policies) and the launchers only one install mode gets. On a desktop it also
+# (empty on a headless variant, whose base carries no desktop apps).
 # checks that the desktop apps' licence and Qt notice are installed and that the
 # app of this install mode carries the notice that --help prints
 # (licence-notice-desktop-apps).
@@ -28,11 +29,11 @@ test_command "fstab has a root entry" "awk '\$2==\"/\" {ok=1} END{exit(ok?0:1)}'
 # Every base carries recab and the programs and policies of the recab app and
 # the Updater, on both install modes, so every update replaces them.
 test_file_exists "$TARGET/usr/bin/recab" "recab is in the base"
-for file in ${SCENARIO_BASE_DESKTOP_FILES:?SCENARIO_BASE_DESKTOP_FILES is not set}; do
+for file in ${SCENARIO_BASE_DESKTOP_FILES-}; do
     test_file_exists "$TARGET/$file" "/$file is in the base"
 done
 
-if [ "${SCENARIO_FLAVOUR:?SCENARIO_FLAVOUR is not set}" = desktop ]; then
+if [ "${SCENARIO_FLAVOUR:?SCENARIO_FLAVOUR is not set}" = desktop ] && [ "${SCENARIO_HAS_DESKTOP:-1}" = 1 ]; then
     section_header "Default software set (Recipe)"
     RECEIPT="$TARGET/${SCENARIO_RECIPE_RECEIPT:?SCENARIO_RECIPE_RECEIPT is not set}"
     test_file_exists "$RECEIPT" "Recipe's system receipt"
@@ -87,11 +88,11 @@ case "$MODE" in
         test_file_exists "$KERNEL_DIR/initramfs.img" "Installed initramfs on the ESP"
         test_command "No recab-started service on a mutable install" "test ! -e '$TARGET/usr/lib/systemd/system/recab-started.service' && test ! -e '$TARGET/etc/init.d/recab-started'"
         test_command "No /usr/lib/recab on a mutable install" "test ! -e '$TARGET/usr/lib/recab'"
-        for file in ${SCENARIO_AB_DESKTOP_FILES:?SCENARIO_AB_DESKTOP_FILES is not set}; do
+        for file in ${SCENARIO_AB_DESKTOP_FILES-}; do
             test_command "No /$file (the recab app's launcher) on a mutable install" "test ! -e '$TARGET/$file'"
         done
         if [ "$SCENARIO_FLAVOUR" = desktop ]; then
-            for file in ${SCENARIO_MUTABLE_DESKTOP_FILES:?SCENARIO_MUTABLE_DESKTOP_FILES is not set}; do
+            for file in ${SCENARIO_MUTABLE_DESKTOP_FILES-}; do
                 test_file_exists "$TARGET/$file" "/$file (the Updater app's launcher) on a mutable install"
             done
         fi
@@ -122,11 +123,11 @@ case "$MODE" in
         test_file_exists "$TARGET$INSTALLATION_FILE" "recab's installation record"
         test_command "recab-started is enabled in root A" "test -L '$TARGET/$STARTED_LINK'"
         test_file_exists "$TARGET/usr/lib/recab/immutable" "Root A's slot marker"
-        for file in ${SCENARIO_MUTABLE_DESKTOP_FILES:?SCENARIO_MUTABLE_DESKTOP_FILES is not set}; do
+        for file in ${SCENARIO_MUTABLE_DESKTOP_FILES-}; do
             test_command "No /$file (the Updater app's launcher) on an A/B install" "test ! -e '$TARGET/$file'"
         done
         if [ "$SCENARIO_FLAVOUR" = desktop ]; then
-            for file in ${SCENARIO_AB_DESKTOP_FILES:?SCENARIO_AB_DESKTOP_FILES is not set}; do
+            for file in ${SCENARIO_AB_DESKTOP_FILES-}; do
                 test_file_exists "$TARGET/$file" "/$file (the recab app's launcher) in root A"
             done
         fi

@@ -80,7 +80,7 @@ test_command "A production release key is on the medium" "ls '$SCENARIO_RELEASE_
 # app's launcher and icon, from the tree its boot step copies into the target,
 # so a mutable install shows no recab app and an A/B install shows no Updater.
 section_header "The recab app and the Updater in every base"
-for file in ${SCENARIO_BASE_DESKTOP_FILES:?SCENARIO_BASE_DESKTOP_FILES is not set}; do
+for file in ${SCENARIO_BASE_DESKTOP_FILES-}; do
     test_command "/$file is in the base" "[ -f '/$file' ]"
 done
 
@@ -88,7 +88,7 @@ done
 # medium carries them in the tree the A/B boot step copies into the target.
 section_header "The recab app's launcher, for A/B installs only"
 : "${SCENARIO_AB_ONLY_TREE:?SCENARIO_AB_ONLY_TREE is not set}"
-for file in ${SCENARIO_AB_DESKTOP_FILES:?SCENARIO_AB_DESKTOP_FILES is not set}; do
+for file in ${SCENARIO_AB_DESKTOP_FILES-}; do
     test_command "/$file is in the A/B-only tree" "[ -f '$SCENARIO_AB_ONLY_TREE/$file' ]"
     test_command "/$file is not on the live system" "[ ! -e '/$file' ]"
 done
@@ -97,7 +97,7 @@ done
 # image of the above.
 section_header "The Updater's launcher, for mutable installs only"
 : "${SCENARIO_MUTABLE_ONLY_TREE:?SCENARIO_MUTABLE_ONLY_TREE is not set}"
-for file in ${SCENARIO_MUTABLE_DESKTOP_FILES:?SCENARIO_MUTABLE_DESKTOP_FILES is not set}; do
+for file in ${SCENARIO_MUTABLE_DESKTOP_FILES-}; do
     test_command "/$file is in the mutable-only tree" "[ -f '$SCENARIO_MUTABLE_ONLY_TREE/$file' ]"
     test_command "/$file is not on the live system" "[ ! -e '/$file' ]"
 done

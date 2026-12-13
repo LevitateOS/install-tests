@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! cargo run -p install-tests --bin channel-trust -- trust [--recupdate PATH] [--old-recupdate PATH]
-//! cargo run -p install-tests --bin channel-trust -- compat-1.0 [--os levitateos|acornos|all]
+//! cargo run -p install-tests --bin channel-trust -- compat-1.0 [--os levitateos|acornos|emberos|all]
 //! ```
 //!
 //! `trust` (scenario `channel-trust`) runs every case of Verification 1 against the new recupdate
@@ -51,7 +51,7 @@ fn main() {
         Some("compat-1.0") => compat(&args[1..]),
         _ => Err(anyhow::anyhow!(
             "usage: channel-trust trust [--recupdate PATH] [--old-recupdate PATH]\n       \
-             channel-trust compat-1.0 [--os levitateos|acornos|all]"
+             channel-trust compat-1.0 [--os levitateos|acornos|emberos|all]"
         )),
     };
     if let Err(error) = result {
@@ -823,10 +823,11 @@ fn trust(args: &[String]) -> Result<()> {
 
 fn compat(args: &[String]) -> Result<()> {
     let oses: Vec<&str> = match option(args, "--os").unwrap_or("all") {
-        "all" => vec!["levitateos", "acornos"],
+        "all" => vec!["levitateos", "acornos"], // emberos has no published 1.0 to be compatible with
         "levitateos" => vec!["levitateos"],
         "acornos" => vec!["acornos"],
-        other => bail!("--os is levitateos, acornos or all, not {other}"),
+        "emberos" => vec!["emberos"],
+        other => bail!("--os is levitateos, acornos, emberos or all, not {other}"),
     };
     let w = World::new()?;
     let w = &w;
