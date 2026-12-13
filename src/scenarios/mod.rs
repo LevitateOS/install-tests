@@ -100,6 +100,7 @@ pub(crate) struct ReleaseIso {
 /// A scenario's inputs (`ScenarioId::input`), resolved to what exists on disk.
 struct Inputs {
     iso: Option<ReleaseIso>,
+    /// The install run it boots; `None` also for a scenario that makes its own.
     install: Option<InstallRun>,
     flavour: Flavour,
     /// `--from-release`, which decides what `update` installs.
@@ -126,13 +127,15 @@ impl Inputs {
             .as_ref()
             .map(|r| r.product.flavour())
             .unwrap_or(options.flavour);
+        // A scenario that installs the published 1.0 itself takes one only when it is named.
+        let takes_install = input.install_run
+            || (scenario.installs_published_1_0() && options.install_run.is_some());
         Ok(Self {
             flavour,
             from_release: options.from_release,
             driver: options.driver,
             iso,
-            install: input
-                .install_run
+            install: takes_install
                 .then(|| resolve_install_selected(repo, distro_id, options, scenario.needs_ui_driver()))
                 .transpose()?,
         })
@@ -481,7 +484,7 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
                 machine_state_update::run(h, inputs.install(scenario)?, inputs.iso(scenario)?, &run.dir)
             }
             ScenarioId::MachineState10 => {
-                machine_state_1_0::run(h, inputs.install(scenario)?, inputs.iso(scenario)?, &run.dir)
+                machine_state_1_0::run(h, inputs.install.as_ref(), inputs.iso(scenario)?, &run.dir)
             }
             ScenarioId::SettingsFallback => {
                 settings_fallback::run(h, inputs.install(scenario)?, &run.dir)
@@ -1377,6 +1380,20 @@ fn scenario_input_fingerprint(
     if scenario == ScenarioId::Update {
         parts.push(format!("from-release:{:?}", inputs.from_release));
     }
+    if scenario.installs_published_1_0() && inputs.install.is_none() {
+        // The signed manifest names the SHA-256 of every file the scenario installs from; the
+        // ISO and the parts are downloaded by the scenario.
+        let published = release_cache::fetch(
+            &variant.repo_root,
+            &variant.contract.identity.os_id,
+            1,
+            release_cache::Want::default(),
+        )?;
+        parts.push(format!(
+            "published-release:{}",
+            artifact_digest(&published.dir.join(release_cache::MANIFEST))?
+        ));
+    }
     if scenario == ScenarioId::ChannelTrust {
         let recupdate = variant.repo_root.join("tools/recupdate");
         parts.push(format!(
@@ -1696,7 +1713,8 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "the initramfs did not apply the restore or reset line in /var/lib/recab/etc/requests",
         ],
         ScenarioId::MachineState10 => &[
-            "the install run is not an A/B desktop install of the published 1.0",
+            "the published 1.0 could not be downloaded from GitHub, or its installer failed on this host (the from-1.0 folder of the run)",
+            "--install-run names an install that is not an A/B desktop install of the published 1.0",
             "the candidate's base does not carry usr/bin/recab (D8), so the 1.0 Recipe could not replace it",
             "the new recab's copy does not apply the retired list to the other root",
         ],

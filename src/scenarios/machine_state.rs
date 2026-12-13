@@ -94,7 +94,7 @@ pub(super) fn require_mode(install: &InstallRun, mode: InstallMode, scenario: Sc
     Ok(())
 }
 
-/// The install run's disk and UEFI variables, booted again and again.
+/// An installed disk and its UEFI variables, booted again and again.
 pub(super) struct Machine<'a> {
     pub h: &'a Harness,
     scenario: ScenarioId,
@@ -108,18 +108,31 @@ pub(super) struct Machine<'a> {
 }
 
 impl<'a> Machine<'a> {
+    /// The install run's disk, through an overlay in `run_dir`.
     pub fn new(h: &'a Harness, install: &InstallRun, scenario: ScenarioId, run_dir: &'a Path) -> Result<Self> {
         let (disk, vars) = overlay_install(install, run_dir)?;
-        Ok(Self {
+        Ok(Self::on_disk(h, scenario, install.flavour, disk, vars, run_dir))
+    }
+
+    /// A disk and UEFI variables the scenario made itself, changed in place.
+    pub fn on_disk(
+        h: &'a Harness,
+        scenario: ScenarioId,
+        flavour: Flavour,
+        disk: PathBuf,
+        vars: PathBuf,
+        run_dir: &'a Path,
+    ) -> Self {
+        Self {
             h,
             scenario,
-            flavour: install.flavour,
+            flavour,
             disk,
             vars,
             run_dir,
             boots: 0,
             root_password: crate::expect::root_password(&h.variant).to_owned(),
-        })
+        }
     }
 
     pub fn init(&self) -> InitSystem {

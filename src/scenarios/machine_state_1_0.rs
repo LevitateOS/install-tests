@@ -2,16 +2,24 @@
 //! "Verification", and D8): an installed 1.0 A/B system gets per-machine
 //! settings through one update with its own 1.0 tools.
 //!
-//! Inputs: an A/B desktop install of the published 1.0 (checked as
-//! release-1.0-cache-workaround checks it) and the newest local release
-//! build, the candidate, whose serial must be above 1:
+//! Inputs: the newest local release build, the candidate, whose serial must
+//! be above 1, and the published 1.0, which the scenario downloads (once, into
+//! `.artifacts/releases-cache/`, checked against the production keys) and
+//! installs A/B from its own ISO into `from-1.0/` of the run, as
+//! `super::uefi::install_published` does. That is always a desktop install:
+//! the release medium carries the default software set, whose `network` group
+//! has the nmcli of step 1.
 //!
 //! ```sh
-//! cargo xtask test machine-state-1.0 levitate --flavour desktop --mode ab --install-run <the 1.0 install run>
+//! cargo xtask test machine-state-1.0 levitate --flavour desktop --mode ab
 //! ```
 //!
-//! 1. Fail-before, on the published 1.0: a password change (`chpasswd`) and
-//!    `nmcli connection add` both fail with a read-only error.
+//! With `--install-run <an A/B desktop install of the published 1.0>` it boots
+//! that install through an overlay instead, after checking it as
+//! release-1.0-cache-workaround does.
+//!
+//! 1. Fail-before, on the published 1.0: `/etc` is read-only, and a password
+//!    change (`chpasswd`) and `nmcli connection add` both fail for it.
 //! 2. The candidate is served from the host as late-update-from-1.0 serves
 //!    its release (signed with a throwaway key the guest alone trusts). The
 //!    1.0 tools update to it: the release file and the parts are copied from
@@ -38,27 +46,52 @@ use std::path::Path;
 use super::machine_state::{self, BOOTED, Machine, Settings, Sys, require_mode, retired_paths, retired_present};
 use super::machine_state_update::{BaseTar, Channel, ServedRelease, build_files, part_names, read_build};
 use super::release_1_0::{PARTS_CACHE, booted_serial, require_published_1_0};
+use super::uefi::install_published;
 use super::{Harness, InstallMode, InstallRun, ScenarioId, Skipped};
 use crate::budget::Budget;
+use crate::release_cache::{self, Want};
 
 /// Where `recupdate fetch` keeps a release, one folder per serial.
 const RECUPDATE_CACHE: &str = "/var/cache/recupdate";
 
-/// The fail-before: `command` must fail with a read-only error.
-fn read_only(sys: &mut Sys, what: &str, command: &str) -> Result<()> {
+/// How a program says that it could not write: the kernel's own error.
+const READ_ONLY: &str = "read-only file system";
+/// What shadow-utils' chpasswd says instead when it cannot take its lock in
+/// `/etc`: it does not give the reason.
+const NO_LOCK: &str = "cannot lock /etc/passwd";
+
+/// The fail-before: `command` must fail and print one of `says`.
+fn refused(sys: &mut Sys, what: &str, command: &str, says: &[&str]) -> Result<()> {
     let (code, output) = sys.code(command, Budget::Command)?;
-    if code == 0 || !output.to_ascii_lowercase().contains("read-only") {
+    let printed = output.to_ascii_lowercase();
+    if code == 0 || !says.iter().any(|text| printed.contains(text)) {
         bail!(
-            "fail-before: ran `{command}` ({what}) on the published 1.0. Expected: a failure that names a read-only file system. Got: exit {code}. It printed:\n{output}"
+            "fail-before: ran `{command}` ({what}) on the published 1.0. Expected: a failure that says '{}'. Got: exit {code}. It printed:\n{output}",
+            says.join("' or '")
         );
     }
     Ok(())
 }
 
-pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path) -> Result<String> {
-    require_mode(install, InstallMode::Ab, ScenarioId::MachineState10)?;
+/// `install` is the run `--install-run` names; without it the scenario
+/// installs the published 1.0 itself.
+pub(super) fn run(h: &Harness, install: Option<&InstallRun>, iso: &Path, run_dir: &Path) -> Result<String> {
+    let scenario = ScenarioId::MachineState10;
     let variant = &h.variant;
-    require_published_1_0(variant, install)?;
+    match install {
+        Some(install) => {
+            require_mode(install, InstallMode::Ab, scenario)?;
+            require_published_1_0(variant, install)?;
+        }
+        None if h.install_mode != InstallMode::Ab => {
+            return Err(Skipped(format!(
+                "{scenario} updates an A/B install of the published 1.0 (pass --mode {})",
+                InstallMode::Ab
+            ))
+            .into());
+        }
+        None => {}
+    }
     let (dir, manifest) = read_build(h, iso)?;
     let serial = manifest["serial"]
         .as_u64()
@@ -82,28 +115,41 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     base.remove()?;
     let release = ServedRelease { manifest, files };
 
-    let mut machine = Machine::new(h, install, ScenarioId::MachineState10, run_dir)?;
+    let mut machine = match install {
+        Some(install) => Machine::new(h, install, scenario, run_dir)?,
+        None => {
+            let os_id = &variant.contract.identity.os_id;
+            let from = release_cache::fetch(&variant.repo_root, os_id, 1, Want { install: true, base: false })
+                .with_context(|| format!("downloading the published 1.0 ({os_id}-1), which this scenario installs"))?;
+            let made = install_published(h, scenario, &from, InstallMode::Ab, &run_dir.join("from-1.0"))
+                .with_context(|| format!("installing the published 1.0 ({os_id}-1) from its ISO"))?;
+            Machine::on_disk(h, scenario, made.flavour, made.disk, made.vars, run_dir)
+        }
+    };
     let init = machine.init();
     let mut sys = machine.boot()?;
     ensure!(
         booted_serial(sys.console()?)? == 1,
-        "the booted system is not the published 1.0 (serial 1) its install run came from"
+        "the booted system is not the published 1.0 (serial 1) it was installed from"
     );
     let first = sys.booted()?;
 
     // 1. Fail-before.
+    refused(&mut sys, "a write into /etc", "touch /etc/machine-state-probe 2>&1", &[READ_ONLY])?;
     let root_line = format!("root:{}", machine.root_password);
-    read_only(
+    refused(
         &mut sys,
         "a password change",
         &format!("printf '%s\\n' {} | chpasswd 2>&1", recqemu::shell_quote(&root_line)),
+        &[READ_ONLY, NO_LOCK],
     )?;
     sys.sh("command -v nmcli")
-        .context("the published 1.0 install has no nmcli; install it with --flavour desktop")?;
-    read_only(
+        .context("the published 1.0 install has no nmcli, which its default set's network group installs")?;
+    refused(
         &mut sys,
         "saving a NetworkManager connection",
         "nmcli connection add type ethernet ifname ms-none con-name ms-probe autoconnect no 2>&1",
+        &[READ_ONLY],
     )?;
 
     // 2. The update, with the 1.0 tools.
@@ -204,7 +250,11 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     sys.poweroff()?;
 
     Ok(format!(
-        "{} boots, /var clean at each: on the published 1.0 a password change and nmcli connection add failed read-only; the 1.0 tools updated to serial {serial}, whose root holds the candidate's recab ({version}){} and shared settings, with the 1.0 retired policy still present ({}); machine-state on it: {evidence}; the copy's root had no retired policy; a second recab update completed the release",
+        "{}; {} boots, /var clean at each: on the published 1.0 a password change and nmcli connection add failed read-only; the 1.0 tools updated to serial {serial}, whose root holds the candidate's recab ({version}){} and shared settings, with the 1.0 retired policy still present ({}); machine-state on it: {evidence}; the copy's root had no retired policy; a second recab update completed the release",
+        match install {
+            Some(install) => format!("the published 1.0 of install run {}", install.run.run_id),
+            None => "the published 1.0, installed A/B from its own ISO".to_owned(),
+        },
         machine.boots,
         if gui_sha.is_some() { " and recab-gui" } else { "" },
         present.join(", ")

@@ -26,7 +26,8 @@ returns; `cargo xtask --help` is the command reference.
 - Published releases, downloaded once into `.artifacts/releases-cache/` and
   checked against `distro/keys/release/`: `src/release_cache.rs`; a whole
   release served as a signed local channel for an installed system to update
-  from: `src/release_channel.rs`. Both serve the `update` scenario.
+  from: `src/release_channel.rs`. Both serve the `update` scenario; every
+  scenario that installs a published release takes it from the first.
 - Settings handed to a test live boot: `src/boot_injection.rs` (with the guest
   side in `recinit::live` and its test-hooks fragment). Only test media read
   them; the release ISO has no test hooks.
@@ -83,7 +84,8 @@ up; the live root must have no `/root/.ssh/authorized_keys`, no
 on the kernel command line. Then it follows `live-help`: writes a key to
 `/root/.ssh/authorized_keys`, starts sshd, and logs in over SSH. Every other
 scenario that boots a desktop medium boots `test-release` instead, except
-`update`, which installs from published ISOs: it boots them the same way
+those that install from published ISOs (`update`, `update-bridge`,
+`machine-state-1.0`, `loader-refresh*`, `esp-private`): they boot them the same way
 (`boot_published_live`: plain live shell, then the harness key and sshd over
 the serial console), so both 1.0 (test hooks) and later release media work. `test-installed-boot`
 starts and stops sshd on the installed system (its `/run/sshd` entry is in the
@@ -193,7 +195,9 @@ the internet, so `test all` leaves them out; run them by name.
   reads no group, and the root it wrote finishes the update with its own tools
   and the release's parts as `RECIPE_CACHE_DIR`.
 
-The two 1.0 scenarios check that the install run's medium is the published
+The two 1.0 scenarios take an install of the published 1.0 only from
+`--install-run`, so they cannot be cells of the gate, which never passes it
+(`cargo xtask check` refuses such a cell). They check that the install run's medium is the published
 1.0 (serial 1, `release.json.sig` verifying against `distro/keys/release/`).
 Make that install from the 1.0 release run, then pass it on:
 
@@ -251,6 +255,28 @@ update) is downloaded from upstream during the run; its downloads are not kept
 in the release cache. A dead upstream URL or a guest without internet fails
 that step for reasons outside the update; the error lists every program it
 tried.
+
+## The machine-state-1.0 scenario
+
+`machine-state-1.0` (`src/scenarios/machine_state_1_0.rs`) takes the published
+1.0 to the newest local release build for the computer's settings. It downloads
+the published 1.0 and installs it A/B from its own ISO (always a desktop
+install, into `from-1.0/` of the run), shows that `/etc` is read-only there,
+updates with the 1.0 tools, runs the `machine-state` checks on the root they
+wrote and finishes the update with its second step. `update` proves the same
+hop for the programs, the kernel and the receipt; this one proves what happens
+to `/etc`: the settings shared by both roots and the retired 1.0 policy files
+gone with the next copy. It is a cell of the gate's release level. Its result
+is reused only for the same published release (the digest of its signed
+manifest) and the same release build.
+
+```sh
+cargo xtask test machine-state-1.0 levitate --flavour desktop --mode ab
+```
+
+With `--install-run` it boots that install through an overlay instead; it must
+be an A/B desktop install of the published 1.0, made as for the two pinned-input
+scenarios above.
 
 ## The update-bridge scenario
 
