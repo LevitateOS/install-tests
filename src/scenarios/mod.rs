@@ -27,6 +27,7 @@ mod release_1_0;
 mod release_media;
 mod settings_fallback;
 mod desktop_session;
+mod encrypted;
 mod settings_mutable;
 mod update;
 mod update_bridge;
@@ -456,6 +457,7 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
             ScenarioId::InstallGuards => {
                 install_guards::run(h, inputs.iso(scenario)?, inputs.flavour, &run.dir)
             }
+            ScenarioId::Encrypted => encrypted::run(h, inputs.iso(scenario)?, &run.dir),
             ScenarioId::TestInstalledBoot => run_test_installed_boot(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::AutomatedLogin => {
                 run_automated_login(h, inputs.install(scenario)?, &run.dir)
@@ -1438,10 +1440,38 @@ fn scenario_input_fingerprint(
 
 fn artifact_digest(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Mutex, OnceLock};
+    // The same artifact is fingerprinted before and after every run (and
+    // again for the next cell): memoise by identity, so an unchanged file
+    // hashes once per process. A replaced file moves ino/mtime and misses.
+    static MEMO: OnceLock<Mutex<std::collections::HashMap<String, String>>> = OnceLock::new();
+    let meta = fs::metadata(path)?;
+    let key = format!(
+        "{}:{}:{}:{}:{}:{}",
+        path.display(),
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    );
+    if let Some(hit) = MEMO
+        .get()
+        .and_then(|memo| memo.lock().ok())
+        .and_then(|memo| memo.get(&key).cloned())
+    {
+        return Ok(hit);
+    }
     let mut file = fs::File::open(path)?;
     let mut hash = Sha256::new();
     std::io::copy(&mut file, &mut hash)?;
-    Ok(format!("{:x}", hash.finalize()))
+    let digest = format!("{:x}", hash.finalize());
+    let memo = MEMO.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut known) = memo.lock() {
+        known.insert(key, digest.clone());
+    }
+    Ok(digest)
 }
 
 /// A hash of the names and contents of the files at or under `paths`.
@@ -1461,14 +1491,48 @@ fn content_hash(paths: &[PathBuf]) -> Result<u64> {
         }
     }
     files.sort();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for file in files {
-        file.hash(&mut hasher);
-        fs::read(&file)
-            .with_context(|| format!("reading '{}'", file.display()))?
-            .hash(&mut hasher);
+    // Memoised by the files' identities, as in artifact_digest: the harness
+    // sources are re-hashed for every cell's fingerprint, and they do not
+    // change mid-run.
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::{Mutex, OnceLock};
+        static MEMO: OnceLock<Mutex<std::collections::HashMap<String, u64>>> = OnceLock::new();
+        let mut key = String::new();
+        for file in &files {
+            let meta = fs::metadata(file)
+                .with_context(|| format!("reading '{}'", file.display()))?;
+            key.push_str(&format!(
+                "{}:{}:{}:{}:{}:{};",
+                file.display(),
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                meta.mtime(),
+                meta.mtime_nsec()
+            ));
+        }
+        if let Some(hit) = MEMO
+            .get()
+            .and_then(|memo| memo.lock().ok())
+            .and_then(|memo| memo.get(&key).cloned())
+        {
+            return Ok(hit);
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for file in &files {
+            file.hash(&mut hasher);
+            fs::read(file)
+                .with_context(|| format!("reading '{}'", file.display()))?
+                .hash(&mut hasher);
+        }
+        let finish = hasher.finish();
+        let memo = MEMO.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        if let Ok(mut known) = memo.lock() {
+            known.insert(key, finish);
+        }
+        return Ok(finish);
     }
-    Ok(hasher.finish())
 }
 
 fn verify_install_ux_split_behavior(remote: &mut Remote) -> Result<String> {
@@ -1596,6 +1660,12 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "recsetup ran the boot request on a partition of the second disk: the medium's recsetup or recab has no root B check (the 1.0 medium has none)",
             "the configuration finished before the kill: recsetup's steps after the time zone ran faster than the poll; run it again",
             "the live system has no sfdisk, mkfs.ext4, setsid or losetup (the builder's live tools)",
+        ],
+        ScenarioId::Encrypted => &[
+            "no question on the serial console: the boot entry names no console=ttyS0, or the initramfs was built before it asked on every console",
+            "the keymap warning: the initramfs carries no de.bmap (recinit compiles them from the rootfs's kbd)",
+            "the keyboard never opened the disk: look at keyboard-prompt.png and keyboard-refused.png in the run folder for the layout the prompt names",
+            "/var or the other root is not on a mapping: the booted root's /usr/lib/recab/disk.key does not open it (key slot 2)",
         ],
         ScenarioId::GroupMirrorFallback => &[
             "the mirror does not hold every file printing pins: run cargo xtask mirror sync, then mirror check",
