@@ -3,7 +3,7 @@
 //! group whose every pinned URL is dead still installs, each package from the
 //! LevitateOS mirror.
 //!
-//! 1. The root's release recipes (`usr/lib/recipe/release-recipes`, which hold
+//! 1. The root's release recipes (`usr/lib/recipe/system-recipes`, which hold
 //!    printing and the groups it depends on) are copied into a recipe folder in
 //!    `/root`.
 //! 2. Every pin URL of the copied `printing.pins` gets the suffix

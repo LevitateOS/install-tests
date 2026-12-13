@@ -132,6 +132,36 @@ second disk's partition and the scenario fails at that step.
 cargo xtask test install-guards levitate
 ```
 
+`encrypted` installs with disk encryption (LUKS2) from the test-install-base ISO, A/B or
+with `--mode mutable` mutable, and boots the disk four times (mutable three)
+(`src/scenarios/encrypted.rs`). It needs no install run and makes its own disk:
+
+1. the install runs `recpart apply --encrypt --passphrase-file`, recstrap, recfstab and
+   `recsetup` with the German keymap, the console options `boot-setup` writes and, on A/B,
+   `--disk-key`. Every partition but the ESP is LUKS2; `cryptsetup luksDump` shows the key
+   slots 0 (passphrase), 1 (recovery key) and, on A/B, 2 (disk key), and each opens with its
+   own secret;
+2. the first boot asks on the serial console, refuses a wrong passphrase, asks again and takes
+   the right one. On A/B `/var` and the other root are open with no second question, and the
+   disk key is root's alone and the same in both roots;
+3. on A/B, `recab copy` and `recab boot-other` work, and root B boots with one question and
+   becomes the default;
+4. the recovery key opens the disk;
+5. the passphrase typed on the VM's keyboard with US keys, as by a person who chose the German
+   layout only after the disk step, is refused at the first try (German layout) and opens the
+   disk at a later one (US layout). `keyboard-prompt.png` and `keyboard-refused.png` in the run
+   folder show the prompt on the screen;
+6. after the install and after the last boot, neither the raw ESP nor the disk image holds the
+   passphrase, the recovery key or the disk key.
+
+```sh
+cargo xtask test encrypted levitate
+cargo xtask test encrypted levitate --mode mutable
+```
+
+No other scenario encrypts: the tools driver passes no `--encrypt`, and the install screen's
+driver picks "Leave plain" in the disk step, where encryption is the default.
+
 The runtime scenario also executes an output-only recipe through the installed
 Recipe/Ginux worker and runtime image, and verifies its native architecture.
 No system package is activated for that check.
@@ -159,9 +189,9 @@ the internet, so `test all` leaves them out; run them by name.
   files are readable by all, and `/var/cache/recipe-parts` is gone after `rm`.
 - `late-update-from-1.0` (`src/scenarios/late_update.rs`), on an A/B install
   of the published 1.0: the newest release build, with one printing pin made
-  dead, is served from the host; `recab update` stops at step 3 and changes
-  nothing, then with the release's parts as `RECIPE_CACHE_DIR` it finishes and
-  the other root boots the new Recipe.
+  dead, is served from the host; the 1.0 `recab update` writes the new base and
+  reads no group, and the root it wrote finishes the update with its own tools
+  and the release's parts as `RECIPE_CACHE_DIR`.
 
 The two 1.0 scenarios check that the install run's medium is the published
 1.0 (serial 1, `release.json.sig` verifying against `distro/keys/release/`).
@@ -200,7 +230,11 @@ cargo xtask test busybox-reproducible levitate
 from their own ISOs, changes each as a person does, updates it to the newest
 local release build through a signed local channel with its own `recab
 update` (A/B) or `recupdate apply` (mutable), and checks the updated system
-(the module comment lists every check). Without `--from-release` it runs from
+(the module comment lists every check). An update from 1.0 has two steps
+(`docs/release-engineering.md`, section 6): the updated system runs the same
+command again for its groups. `src/scenarios/finish_update.rs` does and checks
+the second one, here and in `machine-state-1.0`, `late-update-from-1.0` and
+`update-bridge`. Without `--from-release` it runs from
 serial 1 and from the serial the public channel names; a published release
 whose serial is not below the build's is left out, and when every one is, the
 scenario does not apply. It is not part of `test all`; `docs/release-runbook.md`
@@ -225,7 +259,8 @@ bridge of `docs/production-readiness-designs/02-release-key-and-channel-trust.md
 in both install modes. It installs the published 1.0 from GitHub, serves the
 newest local 1.1 build through a local channel with throwaway old, new and root
 keys, and updates the 1.0 machine through the old-key-signed release asset; a
-fresh 1.0 install runs the bridge command against `bridge.json` instead. The
+fresh 1.0 install runs the bridge command against `bridge.json` instead, twice
+(the second step of an update from 1.0). The
 updated system must follow a channel signed only by the new key, verify a
 fetched release with the network off, and refuse an unchecked withdrawal list
 until `RECUPDATE_SKIP_REVOCATION_CHECK=1` (with the old recab on A/B, with the

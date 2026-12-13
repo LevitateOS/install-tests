@@ -119,6 +119,7 @@ impl Evidence {
             ScenarioId::BuildPreflight
             | ScenarioId::OtherRoot
             | ScenarioId::InstallGuards
+            | ScenarioId::Encrypted
             | ScenarioId::GroupMirrorFallback
             | ScenarioId::Release10CacheWorkaround
             | ScenarioId::LateUpdateFrom10

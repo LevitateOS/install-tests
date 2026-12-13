@@ -30,7 +30,8 @@
 //!    new one refuses and then goes on with the override.
 //! 6. A fresh 1.0 install runs the bridge command against `bridge.json` itself, with the old key
 //!    alone: it reaches the same release and reboots into it. (Step 2 ran the command against
-//!    the release asset.)
+//!    the release asset.) There the same command a second time finishes the update
+//!    (`super::finish_update`), and the system reboots into the complete release.
 //! 7. A 1.1 ISO installs with the old key retired (not revoked): the medium's `release.json` is
 //!    signed by the old key, and the base still trusts the old, new and root keys together. The
 //!    installed base carries the committed key set under `usr/share/levitate/release-keys`.
@@ -429,7 +430,8 @@ fn booted_serial(console: &mut Console) -> Result<u64> {
 }
 
 /// Run the bridge command on a fresh 1.0 install: apply the release served at `url` with the
-/// old key alone, reboot and check the recorded serial. The release asset and `bridge.json` are
+/// old key alone, reboot, check the recorded serial, and finish the update from the same `url`
+/// with the keys the new base ships and the root-signed list of withdrawn keys at `withdrawn`. The release asset and `bridge.json` are
 /// byte-identical manifests with a one-line old-key signature; both must reach the update.
 fn apply_bridge_on_fresh_1_0(
     h: &Harness,
@@ -437,8 +439,8 @@ fn apply_bridge_on_fresh_1_0(
     mode: InstallMode,
     dir: &Path,
     source: &ReleaseSource,
-    old: &TestKey,
-    url: &str,
+    [old, new, root]: [&TestKey; 3],
+    [url, withdrawn]: [&str; 2],
 ) -> Result<()> {
     let (disk, vars) = install_published(h, from, mode, dir)?;
     let mut machine = Machine {
@@ -474,6 +476,18 @@ fn apply_bridge_on_fresh_1_0(
         "after the bridge command against {url}, the system records serial {serial}; the update was to {}",
         source.serial
     );
+    let console = sys.console()?;
+    let setup = keys_setup(&[old, new, root], None);
+    ok(console, &setup, Budget::Command)?;
+    let env = format!("{env} RECUPDATE_REVOCATION_URL={}", shell_quote(withdrawn));
+    let output = super::finish_update::finish(console, &env, mode, source.serial)?;
+    fs::write(dir.join("bridge-finish.log"), &output)?;
+    sys.shutdown_from_guest("reboot")?;
+    drop(sys);
+    let mut sys = machine.boot()?;
+    let console = sys.console()?;
+    ok(console, &setup, Budget::Command)?;
+    super::finish_update::complete(console, &env, source.serial)?;
     sys.shutdown_from_guest("poweroff")
 }
 
@@ -1128,8 +1142,8 @@ pub(super) fn run(h: &Harness, iso: &Path, run_dir: &Path) -> Result<String> {
         mode,
         &work.join("bridge-asset"),
         &source,
-        &old,
-        &server.url("bridge.json"),
+        [&old, &new, &root],
+        [&server.url("bridge.json"), &server.url("empty.json")],
     )
     .context("the bridge command against bridge.json on a fresh 1.0 install")?;
     drop(server);
@@ -1180,7 +1194,7 @@ pub(super) fn run(h: &Harness, iso: &Path, run_dir: &Path) -> Result<String> {
     .context("a 1.1 install after the old key's revocation")?;
 
     Ok(format!(
-        "{}-{} ({mode}) updated to {} (serial {}) through a release asset signed by the old key, a fresh 1.0 install did the same through bridge.json, the 1.1 system followed a channel signed only by the new key, a fetched release was verified with the network off, the old recab (A/B) or the 1.0 recupdate (mutable) beside the new one refused an unchecked withdrawal list and went on with RECUPDATE_SKIP_REVOCATION_CHECK=1, a 1.1 ISO installed with the old key retired and its base carrying the committed keys, and again after its revocation online and with the parts from a local folder",
+        "{}-{} ({mode}) updated to {} (serial {}) through a release asset signed by the old key, a fresh 1.0 install did the same through bridge.json and finished with a second update, the 1.1 system followed a channel signed only by the new key, a fetched release was verified with the network off, the old recab (A/B) or the 1.0 recupdate (mutable) beside the new one refused an unchecked withdrawal list and went on with RECUPDATE_SKIP_REVOCATION_CHECK=1, a 1.1 ISO installed with the old key retired and its base carrying the committed keys, and again after its revocation online and with the parts from a local folder",
         published.os, published.version, source.version, source.serial
     ))
 }

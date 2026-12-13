@@ -66,6 +66,19 @@ pub fn wait_installed_boot(console: &mut Console, variant: &Variant) -> Result<(
     wait(console, &expect::installed_boot(variant))
 }
 
+/// Wait for the login prompt of an installed system whose boot was read up to
+/// the opened disk (the encrypted scenario).
+pub fn wait_unlocked_boot(console: &mut Console, variant: &Variant) -> Result<()> {
+    let expect = expect::installed_boot(variant);
+    console.wait_for_rest_of_boot(
+        Budget::BootSilence.get(),
+        &BootPatterns {
+            success: &expect.success,
+            fatal: &expect.fatal,
+        },
+    )
+}
+
 /// Wait for an installed system's login prompt when its hostname is not the
 /// variant's default (the install-guards re-run sets its own).
 pub fn wait_installed_boot_as(

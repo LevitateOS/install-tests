@@ -513,6 +513,10 @@ pub(super) struct Prepared {
     pub root_device: Option<String>,
     /// The device mounted at the target's `/boot`.
     pub esp_device: String,
+    /// The kernel options recsetup gives the boot entries.
+    pub options: String,
+    /// What recpart apply reported.
+    pub applied: ApplyResult,
 }
 
 /// Run a step that must succeed over SSH; its output.
@@ -534,10 +538,15 @@ pub(super) fn refused(remote: &mut Remote, what: &str, command: &str) -> Result<
 
 /// recpart, recstrap and recfstab on `/dev/vda`, as the install docs give them.
 pub(super) fn prepare(remote: &mut Remote, mode: InstallMode) -> Result<Prepared> {
+    prepare_with(remote, mode, "")
+}
+
+/// [`prepare`] with `extra` flags for `recpart apply`.
+pub(super) fn prepare_with(remote: &mut Remote, mode: InstallMode, extra: &str) -> Result<Prepared> {
     let applied: ApplyResult = serde_json::from_str(&step(
         remote,
         "Partition, format and mount the first disk (recpart)",
-        &format!("recpart apply --disk /dev/vda --mode {mode} --confirm {CONFIRM_TOKEN} --json"),
+        &format!("recpart apply --disk /dev/vda --mode {mode} --confirm {CONFIRM_TOKEN} --json {extra}"),
         Budget::Stage,
     )?)
     .context("parsing recpart apply JSON")?;
@@ -566,6 +575,8 @@ pub(super) fn prepare(remote: &mut Remote, mode: InstallMode) -> Result<Prepared
         target,
         mode,
         esp_device,
+        options: format!("{VGA_CONSOLE} {SERIAL_CONSOLE}"),
+        applied,
     })
 }
 
@@ -581,7 +592,7 @@ impl Prepared {
             self.mode,
             shell_quote(&format!("{LIVE_MEDIA_DIR}/{KERNEL_ISO_PATH}")),
             shell_quote(&format!("{LIVE_MEDIA_DIR}/{INITRAMFS_INSTALLED_ISO_PATH}")),
-            shell_quote(&format!("{VGA_CONSOLE} {SERIAL_CONSOLE}")),
+            shell_quote(&self.options),
         );
         match self.mode {
             InstallMode::Ab => setup.push_str(&format!(

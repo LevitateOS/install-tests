@@ -28,6 +28,9 @@
 //!    new recab's `recab copy`), the retired policy files are gone from that
 //!    root's own `/etc`. The `/etc` comparison of machine-state leaves the
 //!    retired files out, since the first root still has them.
+//! 5. The second step of an update from 1.0 (`super::finish_update`): the
+//!    candidate's own `recab update` updates the groups the 1.0 Recipe left,
+//!    and the root it wrote boots complete, with its set-user-ID files.
 
 use anyhow::{Context, Result, bail, ensure};
 use std::path::Path;
@@ -185,11 +188,23 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
         );
         Ok(())
     };
-    let (sys, evidence) = machine_state::body(&mut machine, sys, &settings, &mut on_other, retired_paths(init))?;
+    let (mut sys, evidence) = machine_state::body(&mut machine, sys, &settings, &mut on_other, retired_paths(init))?;
+
+    // 5. The groups the 1.0 Recipe left.
+    let channel = Channel::start_for(&release, &mut sys)?;
+    super::finish_update::finish(sys.console()?, &channel.env(), InstallMode::Ab, serial)?;
+    let other = sys.booted()?.other();
+    sys.reboot()?;
+    drop(channel);
+    let mut sys = machine.boot()?;
+    sys.expect_booted(other, "after the second step of the update")?;
+    let channel = Channel::start_for(&release, &mut sys)?;
+    super::finish_update::complete(sys.console()?, &channel.env(), serial)?;
+    drop(channel);
     sys.poweroff()?;
 
     Ok(format!(
-        "{} boots, /var clean at each: on the published 1.0 a password change and nmcli connection add failed read-only; the 1.0 tools updated to serial {serial}, whose root holds the candidate's recab ({version}){} and shared settings, with the 1.0 retired policy still present ({}); machine-state on it: {evidence}; the copy's root had no retired policy",
+        "{} boots, /var clean at each: on the published 1.0 a password change and nmcli connection add failed read-only; the 1.0 tools updated to serial {serial}, whose root holds the candidate's recab ({version}){} and shared settings, with the 1.0 retired policy still present ({}); machine-state on it: {evidence}; the copy's root had no retired policy; a second recab update completed the release",
         machine.boots,
         if gui_sha.is_some() { " and recab-gui" } else { "" },
         present.join(", ")

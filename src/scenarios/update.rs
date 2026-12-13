@@ -31,13 +31,17 @@
 //!    service) writes `available.json` naming this build.
 //! 5. The update itself: `recab update --json` on A/B, `recupdate apply --json` on mutable, the
 //!    old system's own programs; what they print goes to `update.log`. Then a reboot.
-//! 6. On the updated system: it records this build's serial; os-release's `VERSION_ID` (and
+//! 6. From serial 1 the update has a second step (`super::finish_update`): the published 1.0's
+//!    Recipe wrote the new base alone. The system boots the new base; every set-user-ID and
+//!    set-group-ID file has its bit (the 1.0 Recipe loses them, and the new initramfs has them
+//!    given back); the daily notice and `recupdate check` name the groups that are left, and the
+//!    same update command updates them (`finish.log`). Then a reboot. From a later release
+//!    there is no second step, and the release must be complete at once.
+//! 7. On the updated system: it records this build's serial; os-release's `VERSION_ID` (and
 //!    `SUPPORT_END`, when the base has one) and the running kernel are the new base's;
 //!    `/usr/bin/recab`, `recab-gui` and `updater-gui` have the new base's hashes and Recipe's
 //!    receipt gives them to the `base` package with those hashes; every file the receipt lists
-//!    with a set-user-ID or set-group-ID bit has it on disk (Recipe 0.2.0, which applies the
-//!    update from 1.0, loses them, and the new initramfs has them given back), and an
-//!    unprivileged user's `sudo` or `doas` runs as root; on A/B the updated root is the
+//!    with a set-user-ID or set-group-ID bit has it on disk, and an unprivileged user's `sudo` or `doas` runs as root; on A/B the updated root is the
 //!    boot default, on mutable `loader/entries/<os_id>-<serial>.conf` is and an older entry
 //!    stays; the catalog program runs, or the base-move check (`recupdate after-update`) lists
 //!    it; that check ran for this serial and lists no other package, and `recipe --system
@@ -428,6 +432,13 @@ fn program_runs(console: &mut Console, program: &str) -> Result<(bool, String)> 
     Ok((false, printed))
 }
 
+/// The booted root's Recipe receipt, sent through the channel's host.
+fn guest_receipt(console: &mut Console, channel: &ReleaseChannel, uploads: &Path) -> Result<levitate_recipe::system::Receipt> {
+    ok(console, &channel.upload_command(&format!("/{}", levitate_recipe::system::RECEIPT), "system.json"), Budget::Command)?;
+    let text = fs::read_to_string(uploads.join("system.json")).context("reading the receipt the guest sent")?;
+    levitate_recipe::system::Receipt::parse(Some(&text)).context("the updated system's Recipe receipt")
+}
+
 /// Every file the root's receipt lists with a set-user-ID or set-group-ID bit has the recorded
 /// mode on disk, and `privilege` (sudo or doas), run by a user who is not root, runs as root.
 fn set_id_files(console: &mut Console, receipt: &levitate_recipe::system::Receipt, privilege: &str) -> Result<()> {
@@ -541,7 +552,7 @@ fn update_from(
     let serial = booted_serial(vm.console()?)?;
     ensure!(serial == from.serial, "the system installed from {}-{} records serial {serial}", from.os, from.serial);
     let (mut vm_changed, changes) = make_changes(&mut machine, vm, mode)?;
-    let other;
+    let mut other;
     vm = {
         let console = vm_changed.console()?;
         let gateway = host_address(console)?;
@@ -597,11 +608,34 @@ fn update_from(
         machine.boot()?
     };
 
-    // 6. The updated system.
+    // 6. From 1.0: the new system finishes the update itself.
+    if from.serial == 1 {
+        let console = vm.console()?;
+        let gateway = host_address(console)?;
+        let channel = ReleaseChannel::start(release, &gateway, &uploads, Variation::default())?;
+        ok(console, &channel.guest_setup(), Budget::Command)?;
+        let env = channel.guest_env();
+        if mode == InstallMode::Ab {
+            super::ab_trial::clean_listing(console, "the first start of the new base with the 1.0 groups")?;
+        }
+        let receipt = guest_receipt(console, &channel, &uploads)?;
+        set_id_files(console, &receipt, variant.contract.profile.privilege.as_str())?;
+        daily_notice(console, init, &env, to.serial)?;
+        let output = super::finish_update::finish(console, &env, mode, to.serial)?;
+        fs::write(dir.join("finish.log"), &output)?;
+        other = (mode == InstallMode::Ab).then(|| recab_status(console)).transpose()?.map(|s| s["other"].clone());
+        vm.shutdown_from_guest("reboot")?;
+        drop(vm);
+        drop(channel);
+        vm = machine.boot()?;
+    }
+
+    // 7. The updated system.
     let console = vm.console()?;
     let gateway = host_address(console)?;
     let channel = ReleaseChannel::start(release, &gateway, &uploads, Variation::default())?;
     ok(console, &channel.guest_setup(), Budget::Command)?;
+    super::finish_update::complete(console, &channel.guest_env(), to.serial)?;
     let serial = booted_serial(console)?;
     ensure!(serial == to.serial, "after the update and a reboot the system records serial {serial}; the update was to serial {}", to.serial);
     let os = ok(console, "cat /usr/lib/os-release", Budget::Command)?;
@@ -628,9 +662,7 @@ fn update_from(
         let got = ok(console, &format!("sha256sum /{program} | awk '{{print $1}}'"), Budget::Command)?;
         ensure!(&got == sha, "/{program} on the updated system has SHA-256 {got}; the new base's has {sha}");
     }
-    ok(console, &channel.upload_command(&format!("/{}", levitate_recipe::system::RECEIPT), "system.json"), Budget::Command)?;
-    let receipt_text = fs::read_to_string(uploads.join("system.json")).context("reading the receipt the guest sent")?;
-    let receipt = levitate_recipe::system::Receipt::parse(Some(&receipt_text)).context("the updated system's Recipe receipt")?;
+    let receipt = guest_receipt(console, &channel, &uploads)?;
     let base = receipt
         .packages
         .get(levitate_recipe::system::BASE_PACKAGE)

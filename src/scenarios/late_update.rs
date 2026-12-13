@@ -16,7 +16,7 @@
 //! gets the suffix `.levitate-missing`, a path upstream answers 404 for; the
 //! digest stays, so the release's own parts still hold the file. The change
 //! goes into both copies of the release recipes: `recipes.tar.zst` and
-//! `usr/lib/recipe/release-recipes/` in `base.tar.zst` (the copy
+//! `usr/lib/recipe/system-recipes/` in `base.tar.zst` (the copy
 //! `apply-release` reads). The manifest is filled for a local address, signed
 //! with a throwaway key and served from the host as the channel file
 //! (`stable.json`) and as `release.json`, with the base, boot, recipes and
@@ -24,24 +24,19 @@
 //! the channel through `RECUPDATE_CHANNEL_URL`. Nothing else differs from a
 //! real update: the 1.0 recab, recupdate and Recipe run it.
 //!
-//! 1. Fail-before: `recab update` stops at step 3 of 5 (the 1.0 Recipe has no
-//!    mirror and printing's pin answers 404). The booted root, its entry, the
-//!    boot default and the one-time pick are unchanged.
-//! 2. The D13 commands, with the parts taken from the host instead of
-//!    GitHub, by the same `curl -fL -o` (or `wget -O`) command the release
-//!    notes give (a 1.0 base has no `gh`): the parts go into `/var/cache/recupdate/<serial>`
-//!    next to the `release.json` the failed update's fetch wrote;
-//!    `fetch-parts --from` that folder unpacks them into
-//!    `/var/cache/recipe-parts`; `RECIPE_CACHE_DIR=/var/cache/recipe-parts
-//!    recab update` finishes all five steps; the folder is removed.
-//!    `fetch-parts --from` accepts only a manifest of the serial the system
-//!    records, and a 1.0 system records serial 1, so the command also sets
-//!    `RECUPDATE_RELEASE_FILE` to the new `release.json` (1.0's recupdate reads
-//!    that variable). The release notes need the same variable.
-//! 3. The other root boots once: it records the new serial, and its
-//!    `/usr/bin/recipe` is the one in the served `base.tar.zst`.
+//! 1. `recab update` with the 1.0 tools finishes all five steps although the
+//!    pin is dead: the 1.0 Recipe writes the base alone and reads no group.
+//!    The other root boots, records the new serial, and its `/usr/bin/recipe`
+//!    is the one in the served `base.tar.zst`.
+//! 2. The second step of the update (`super::finish_update`), with the
+//!    release's parts: they go into `/var/cache/recupdate/<serial>` next to the
+//!    `release.json` the first step fetched; `recupdate fetch-parts --from`
+//!    that folder unpacks them into `/var/cache/recipe-parts`; `recab update`
+//!    with `RECIPE_CACHE_DIR=/var/cache/recipe-parts` updates printing, whose
+//!    file no server has at its address; the folder is removed.
+//! 3. The root it wrote boots, and the release is complete.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::{Signer, SigningKey};
@@ -60,18 +55,18 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::group_mirror_fallback::pins_section;
-use super::guest_shell::{host_address, json as parse_json, ok, run as run_code};
+use super::guest_shell::{host_address, json as parse_json, ok};
 use super::release_1_0::{GROUP, PARTS_CACHE, booted_serial, require_published_1_0};
 use super::{Harness, InstallRun, ScenarioId, Skipped, overlay_install};
 use crate::budget::Budget;
-use crate::channel::{MEDIUM_RELEASE_RECORD, Served, answer};
+use crate::channel::{Served, answer};
 use crate::qemu::session::{self, Vars, VmSpec};
 use crate::qemu::{Console, wait_installed_boot};
 
 /// What the rewritten pin URL ends in.
 const SUFFIX: &str = ".levitate-missing";
 /// The release recipes inside `base.tar.zst`.
-const BASE_RECIPES: &str = "usr/lib/recipe/release-recipes";
+const BASE_RECIPES: &str = levitate_recipe::sources::RELEASE_RECIPES;
 /// The Recipe program inside `base.tar.zst`.
 const BASE_RECIPE_BIN: &str = "usr/bin/recipe";
 /// Where the throwaway public key goes in the guest.
@@ -401,31 +396,12 @@ fn status(console: &mut Console) -> Result<Value> {
     parse_json(command, &ok(console, command, Budget::Command)?)
 }
 
-/// What the failed update must leave as it was: the booted root, the boot
-/// default, the one-time pick, and the booted root's release record, Recipe
-/// and boot entry.
-fn booted_state(console: &mut Console, os_id: &str) -> Result<String> {
-    let s = status(console)?;
-    let booted = s["booted"].as_str().unwrap_or_default().to_owned();
-    let slot = match booted.to_ascii_lowercase().as_str() {
-        "a" => recab::Slot::A,
-        "b" => recab::Slot::B,
-        _ => bail!("recab status names no booted root A or B: {s}"),
-    };
-    let hashes = ok(
-        console,
-        &format!(
-            "sha256sum {MEDIUM_RELEASE_RECORD} /usr/bin/recipe {esp}/{entries}/{entry}",
-            esp = recpart::policy::ESP_MOUNT,
-            entries = recab::ENTRIES_DIR,
-            entry = recab::entry_name(os_id, slot)
-        ),
-        Budget::Command,
-    )?;
-    Ok(format!(
-        "booted {booted}, boot default {}, next boot once {}\n{hashes}",
-        s["boot_default"], s["next_boot_once"]
-    ))
+/// Put the channel's public key into the guest's key folder (gone after a restart).
+fn key_setup(channel: &Channel) -> String {
+    format!(
+        "mkdir -p {GUEST_KEYS_DIR} && printf '%s\\n' {} > {GUEST_KEYS_DIR}/scenario.pub",
+        shell_quote(&channel.public_key)
+    )
 }
 
 pub(super) fn run(h: &Harness, install: &InstallRun, to_iso: &Path, run_dir: &Path) -> Result<String> {
@@ -437,7 +413,6 @@ pub(super) fn run(h: &Harness, install: &InstallRun, to_iso: &Path, run_dir: &Pa
     );
     require_published_1_0(variant, install)?;
     let release = prepare(h, to_iso, run_dir)?;
-    let os_id = variant.contract.identity.os_id.clone();
     let (disk, vars) = overlay_install(install, run_dir)?;
     let mut machine = Machine { h, install, disk, vars, run_dir, boots: 0 };
 
@@ -449,63 +424,16 @@ pub(super) fn run(h: &Harness, install: &InstallRun, to_iso: &Path, run_dir: &Pa
     );
     let gateway = host_address(console)?;
     let channel = Channel::start(&release, &gateway)?;
-    ok(
-        console,
-        &format!(
-            "mkdir -p {GUEST_KEYS_DIR} && printf '%s\\n' {} > {GUEST_KEYS_DIR}/scenario.pub",
-            shell_quote(&channel.public_key)
-        ),
-        Budget::Command,
-    )?;
+    ok(console, &key_setup(&channel), Budget::Command)?;
     let env = channel.env();
 
-    // 1. Fail-before: step 3 stops on the dead pin; the booted root is untouched.
-    let before = booted_state(console, &os_id)?;
+    // 1. The 1.0 tools write the new base, and the dead pin does not matter.
     let update = format!("env {env} recab update 2>&1");
-    let (code, output) = run_code(console, &update, Budget::Setup)?;
-    if code == 0 || !output.contains("Step 3 of 5") || output.contains("Step 4 of 5") || !output.contains("404") {
-        bail!(
-            "fail-before: ran `{update}` on the published 1.0 against a release whose {GROUP} pin {} points at {} (404 upstream). \
-             Expected: a failure in step 3 of 5 that names a 404. Got: exit {code}. It printed:\n{output}",
-            release.dead_pin.0,
-            release.dead_pin.1
-        );
-    }
-    let after = booted_state(console, &os_id)?;
-    ensure!(
-        before == after,
-        "the failed recab update changed the booted root or the boot choice:\nbefore:\n{before}\nafter:\n{after}"
-    );
-
-    // 2. D13, with the parts from the host.
-    let folder = format!("{RECUPDATE_CACHE}/{}", release.serial);
-    ok(console, &format!("test -f {folder}/release.json && test -f {folder}/release.json.sig"), Budget::Command)
-        .with_context(|| format!("the failed update's recupdate fetch left no signed release.json in {folder}"))?;
-    for part in &release.parts {
-        ok(
-            console,
-            &format!(
-                "f={folder}/{part}.tar.zst; u={}{part}.tar.zst; if command -v curl >/dev/null 2>&1; then curl -fL -o \"$f\" \"$u\"; else wget -O \"$f\" \"$u\"; fi",
-                channel.base
-            ),
-            Budget::Stage,
-        )
-        .with_context(|| format!("copying {part}.tar.zst from the host into {folder}"))?;
-    }
-    ok(
-        console,
-        &format!(
-            "env {env} RECUPDATE_RELEASE_FILE={folder}/release.json RECUPDATE_RECIPE_CACHE_DIR={PARTS_CACHE} recupdate fetch-parts --from {folder} 2>&1"
-        ),
-        Budget::Setup,
-    )?;
-    let update = format!("env {env} RECIPE_CACHE_DIR={PARTS_CACHE} recab update 2>&1");
     let done = ok(console, &update, Budget::Setup)?;
     ensure!(
         done.contains("Step 5 of 5"),
         "ran `{update}`; it exited 0 without reaching step 5 of 5. It printed:\n{done}"
     );
-    ok(console, &format!("rm -rf {PARTS_CACHE} && test ! -e {PARTS_CACHE}"), Budget::Command)?;
     let picked = status(console)?;
     let other = picked["other"].clone();
     ensure!(
@@ -516,7 +444,6 @@ pub(super) fn run(h: &Harness, install: &InstallRun, to_iso: &Path, run_dir: &Pa
     drop(vm);
     drop(channel);
 
-    // 3. The updated root boots with the new Recipe.
     let mut vm = machine.boot()?;
     let console = vm.console()?;
     let now = status(console)?;
@@ -535,9 +462,55 @@ pub(super) fn run(h: &Harness, install: &InstallRun, to_iso: &Path, run_dir: &Pa
         "/usr/bin/recipe in the updated root has SHA-256 {recipe}; the served base.tar.zst has {}",
         release.recipe_sha256
     );
+
+    // 2. The groups, with the new tools and the parts from the host.
+    let channel = Channel::start(&release, &gateway)?;
+    ok(console, &key_setup(&channel), Budget::Command)?;
+    let env = channel.env();
+    let folder = format!("{RECUPDATE_CACHE}/{}", release.serial);
+    ok(console, &format!("test -f {folder}/release.json && test -f {folder}/release.json.sig"), Budget::Command)
+        .with_context(|| format!("the first step's recupdate fetch left no signed release.json in {folder}"))?;
+    for part in &release.parts {
+        ok(
+            console,
+            &format!(
+                "f={folder}/{part}.tar.zst; u={}{part}.tar.zst; if command -v curl >/dev/null 2>&1; then curl -fL -o \"$f\" \"$u\"; else wget -O \"$f\" \"$u\"; fi",
+                channel.base
+            ),
+            Budget::Stage,
+        )
+        .with_context(|| format!("copying {part}.tar.zst from the host into {folder}"))?;
+    }
+    ok(
+        console,
+        &format!(
+            "env {env} RECUPDATE_RECIPE_CACHE_DIR={PARTS_CACHE} recupdate fetch-parts --from {folder} 2>&1"
+        ),
+        Budget::Setup,
+    )?;
+    super::finish_update::finish(
+        console,
+        &format!("{env} RECIPE_CACHE_DIR={PARTS_CACHE}"),
+        install.mode,
+        release.serial,
+    )?;
+    ok(console, &format!("rm -rf {PARTS_CACHE} && test ! -e {PARTS_CACHE}"), Budget::Command)?;
+    let first = status(console)?["other"].clone();
+    vm.shutdown_from_guest("reboot")?;
+    drop(vm);
+    drop(channel);
+
+    // 3. The complete release.
+    let mut vm = machine.boot()?;
+    let console = vm.console()?;
+    let now = status(console)?;
+    ensure!(now["booted"] == first, "after the second step root {first} was expected to boot: {now}");
+    let channel = Channel::start(&release, &gateway)?;
+    ok(console, &key_setup(&channel), Budget::Command)?;
+    super::finish_update::complete(console, &channel.env(), release.serial)?;
     vm.shutdown_from_guest("poweroff")?;
     Ok(format!(
-        "{} boots: on the published 1.0, recab update stopped at step 3 on {}'s dead pin {} and changed nothing; with serial {}'s parts from the host as RECIPE_CACHE_DIR it finished, and root {other} booted serial {} with the new Recipe",
-        machine.boots, GROUP, release.dead_pin.0, release.serial, release.serial
+        "{} boots: the published 1.0's recab update wrote serial {}'s base although {}'s pin {} is dead upstream, and root {other} booted it with the new Recipe; its own recab update then updated the groups with the release's parts as RECIPE_CACHE_DIR, and root {first} booted the complete release",
+        machine.boots, release.serial, GROUP, release.dead_pin.0
     ))
 }

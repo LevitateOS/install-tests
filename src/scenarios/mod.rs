@@ -28,6 +28,7 @@ mod release_media;
 mod settings_fallback;
 mod desktop_session;
 mod encrypted;
+mod finish_update;
 mod settings_mutable;
 mod update;
 mod update_bridge;
@@ -1444,7 +1445,8 @@ fn artifact_digest(path: &Path) -> Result<String> {
     use std::sync::{Mutex, OnceLock};
     // The same artifact is fingerprinted before and after every run (and
     // again for the next cell): memoise by identity, so an unchanged file
-    // hashes once per process. A replaced file moves ino/mtime and misses.
+    // hashes once per process. A changed file moves its change time, which
+    // nothing can set back, and misses.
     static MEMO: OnceLock<Mutex<std::collections::HashMap<String, String>>> = OnceLock::new();
     let meta = fs::metadata(path)?;
     let key = format!(
@@ -1453,8 +1455,8 @@ fn artifact_digest(path: &Path) -> Result<String> {
         meta.dev(),
         meta.ino(),
         meta.len(),
-        meta.mtime(),
-        meta.mtime_nsec()
+        meta.ctime(),
+        meta.ctime_nsec()
     );
     if let Some(hit) = MEMO
         .get()
@@ -1508,8 +1510,8 @@ fn content_hash(paths: &[PathBuf]) -> Result<u64> {
                 meta.dev(),
                 meta.ino(),
                 meta.len(),
-                meta.mtime(),
-                meta.mtime_nsec()
+                meta.ctime(),
+                meta.ctime_nsec()
             ));
         }
         if let Some(hit) = MEMO
@@ -1531,7 +1533,7 @@ fn content_hash(paths: &[PathBuf]) -> Result<u64> {
         if let Ok(mut known) = memo.lock() {
             known.insert(key, finish);
         }
-        return Ok(finish);
+        Ok(finish)
     }
 }
 
@@ -1680,7 +1682,8 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
         ScenarioId::LateUpdateFrom10 => &[
             "the install run is not an A/B install of the published 1.0",
             "the newest release build has no serial above 1, or lacks base.tar.zst, recipes.tar.zst, boot.tar.zst or its parts",
-            "the 1.0 recupdate refused the parts folder (its serial check), or Recipe did not read RECIPE_CACHE_DIR",
+            "the 1.0 Recipe read the release's groups: the base must ship usr/lib/recipe/release-recipes empty (distro/builder/src/update_release.rs)",
+            "recupdate refused the parts folder (its serial check), or Recipe did not read RECIPE_CACHE_DIR",
         ],
         ScenarioId::MachineState | ScenarioId::MachineStateMutable => &[
             "the installed initramfs did not mount the overlay on /etc (see /run/recab/settings and the boot log)",
@@ -1707,6 +1710,7 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "the published ISO's installer failed on this host (see the from-<serial> folder's serial logs)",
             "the catalog program did not install: the guest needs a route to the internet (its default gateway, DNS)",
             "the old system's recab update or recupdate apply failed: update.log in the from-<serial> folder",
+            "the second step of an update from 1.0 failed: finish.log there; recipe --system release-state --json names the groups that are left",
             "the base-move check could not run: recipe --system check-libraries is missing or failed (after-update.json)",
         ],
         ScenarioId::UpdateBridge => &[
