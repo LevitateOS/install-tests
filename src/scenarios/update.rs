@@ -34,7 +34,10 @@
 //! 6. On the updated system: it records this build's serial; os-release's `VERSION_ID` (and
 //!    `SUPPORT_END`, when the base has one) and the running kernel are the new base's;
 //!    `/usr/bin/recab`, `recab-gui` and `updater-gui` have the new base's hashes and Recipe's
-//!    receipt gives them to the `base` package with those hashes; on A/B the updated root is the
+//!    receipt gives them to the `base` package with those hashes; every file the receipt lists
+//!    with a set-user-ID or set-group-ID bit has it on disk (Recipe 0.2.0, which applies the
+//!    update from 1.0, loses them, and the new initramfs has them given back), and an
+//!    unprivileged user's `sudo` or `doas` runs as root; on A/B the updated root is the
 //!    boot default, on mutable `loader/entries/<os_id>-<serial>.conf` is and an older entry
 //!    stays; the catalog program runs, or the base-move check (`recupdate after-update`) lists
 //!    it; that check ran for this serial and lists no other package, and `recipe --system
@@ -52,7 +55,7 @@ use distro_contract::profile::{Flavour, InitSystem};
 use recpart::InstallMode;
 use recqemu::shell_quote;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -425,6 +428,49 @@ fn program_runs(console: &mut Console, program: &str) -> Result<(bool, String)> 
     Ok((false, printed))
 }
 
+/// Every file the root's receipt lists with a set-user-ID or set-group-ID bit has the recorded
+/// mode on disk, and `privilege` (sudo or doas), run by a user who is not root, runs as root.
+fn set_id_files(console: &mut Console, receipt: &levitate_recipe::system::Receipt, privilege: &str) -> Result<()> {
+    let recorded: BTreeMap<&str, u32> = receipt
+        .packages
+        .values()
+        .flat_map(|p| &p.files)
+        .filter(|(_, entry)| matches!(entry.kind.as_str(), "file" | "hardlink") && entry.mode & 0o6000 != 0)
+        .map(|(path, entry)| (path.as_str(), entry.mode & 0o7777))
+        .collect();
+    ensure!(
+        recorded.keys().any(|path| path.rsplit('/').next() == Some(privilege)),
+        "Recipe's receipt lists no {privilege} with a set-user-ID bit; it lists {:?}",
+        recorded.keys()
+    );
+    let paths: Vec<String> = recorded.keys().map(|path| shell_quote(&format!("/{path}")).to_string()).collect();
+    let (_, output) = run_code(console, &format!("stat -c '%a %n' {} 2>&1", paths.join(" ")), Budget::Command)?;
+    let wrong: Vec<String> = recorded
+        .iter()
+        .filter(|(path, mode)| !output.lines().any(|line| line.trim() == format!("{mode:o} /{path}")))
+        .map(|(path, mode)| format!("/{path} ({mode:o})"))
+        .collect();
+    // The ways to become root are named again on their own line.
+    let named: Vec<&String> = wrong
+        .iter()
+        .filter(|file| ["/sudo (", "/su (", "/doas (", "/pkexec ("].iter().any(|name| file.contains(name)))
+        .collect();
+    ensure!(
+        wrong.is_empty(),
+        "on the updated system these files lack the mode Recipe's receipt records: {}{}\nstat printed:\n{output}",
+        wrong.join(", "),
+        if named.is_empty() { String::new() } else { format!("\nAmong them, the ways to become root: {named:?}") }
+    );
+    // It refuses the user, who has no rule; without the bit, or on a nosuid mount, it says so first.
+    let command = format!("su -s /bin/sh nobody -c '{privilege} -n true' 2>&1");
+    let (code, output) = run_code(console, &command, Budget::Command)?;
+    ensure!(
+        code != 126 && code != 127 && !["setuid", "effective uid"].iter().any(|text| output.contains(text)),
+        "ran `{command}`; {privilege} did not run as root (exit {code}). It printed:\n{output}"
+    );
+    Ok(())
+}
+
 /// The daily notice job writes `available.json` naming `to`.
 fn daily_notice(console: &mut Console, init: InitSystem, env: &str, to: u64) -> Result<()> {
     ok(console, &format!("rm -f {STATE_DIR}/available.json"), Budget::Command)?;
@@ -600,6 +646,7 @@ fn update_from(
             entry.sha256
         );
     }
+    set_id_files(console, &receipt, variant.contract.profile.privilege.as_str())?;
     match mode {
         InstallMode::Ab => {
             let other = other.context("no other root was read before the reboot")?;
