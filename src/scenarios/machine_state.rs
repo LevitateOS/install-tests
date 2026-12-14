@@ -35,23 +35,28 @@
 //!
 //! The shutdown check runs at every boot of this and the other topic-01
 //! scenarios: the installed initramfs's `e2fsck -p` of `/var` printed
-//! `<device>: clean,` and replayed no journal, so the previous shutdown left
-//! `/var` clean.
+//! `<label>: clean,` and replayed no journal, so the previous shutdown left
+//! `/var` clean. That line goes to /dev/console, the last `console=` of the boot
+//! entry. An install made through the install screen names the screen last, so
+//! there the line is not in the serial log and the check reads the same facts
+//! from `/var`'s superblock on the disk image, as they were before the boot.
 //!
 //! This module also holds what the other topic-01 scenarios share: the
 //! machine booted again and again, the serial-shell session, the settings
 //! and their checks.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use distro_contract::Variant;
 use distro_contract::profile::{Flavour, InitSystem};
 use recab::Slot;
+use recpart::Role;
 use recqemu::shell_quote;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use super::guest_shell::{json, ok, run as run_code};
@@ -160,10 +165,11 @@ impl<'a> Machine<'a> {
 
     /// Boot to the login prompt; nobody is logged in.
     pub fn boot_to_prompt(&mut self) -> Result<Sys> {
+        let before = ext4_partitions(&self.disk, self.run_dir).map_err(|err| format!("{err:#}"));
         let (mut vm, log) = self.spawn()?;
         wait_installed_boot(vm.console()?, &self.h.variant)
             .with_context(|| format!("boot {} did not reach the login prompt", self.boots))?;
-        Ok(Sys { vm, log, user: None })
+        Ok(Sys { vm, log, user: None, before })
     }
 
     /// Boot, log in as root with the password the settings hold, and run the
@@ -192,6 +198,76 @@ pub(super) struct Sys {
     pub log: PathBuf,
     /// Who is logged in on the console.
     user: Option<String>,
+    /// The disk's ext4 filesystems before this boot, or why they could not be read.
+    before: std::result::Result<Vec<Ext4>, String>,
+}
+
+/// An ext4 filesystem on a partition of a disk no VM runs on.
+struct Ext4 {
+    /// The partition's number, counted from 1.
+    partition: usize,
+    /// The journal waits for a replay: it was not unmounted or made read-only.
+    needs_recovery: bool,
+    /// Marked valid, and no error recorded.
+    valid: bool,
+}
+
+/// The ext4 filesystems on the GPT partitions of the qcow2 image `disk`, from
+/// their superblocks. An encrypted partition is none. `run_dir` takes a scratch file.
+fn ext4_partitions(disk: &Path, run_dir: &Path) -> Result<Vec<Ext4>> {
+    const SECTOR: u64 = 512;
+    let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+    let u64_at = |b: &[u8], at: usize| u64::from(u32_at(b, at)) | u64::from(u32_at(b, at + 4)) << 32;
+
+    let header = read_sectors(disk, run_dir, 1, 1)?;
+    ensure!(header.starts_with(b"EFI PART"), "'{}' has no GPT", disk.display());
+    let (count, size) = (u32_at(&header, 80) as usize, u32_at(&header, 84) as usize);
+    ensure!(size >= 128 && count <= 1024, "the GPT of '{}' names {count} entries of {size} bytes", disk.display());
+    let table = read_sectors(disk, run_dir, u64_at(&header, 72), ((count * size) as u64).div_ceil(SECTOR))?;
+
+    let mut found = Vec::new();
+    for (index, entry) in table.chunks_exact(size).take(count).enumerate() {
+        if entry[..16].iter().all(|b| *b == 0) {
+            continue;
+        }
+        // The superblock lies 1024 bytes into the filesystem.
+        let superblock = read_sectors(disk, run_dir, u64_at(entry, 32) + 2, 2)?;
+        if u16_at(&superblock, 0x38) != 0xEF53 {
+            continue;
+        }
+        found.push(Ext4 {
+            partition: index + 1,
+            needs_recovery: u32_at(&superblock, 0x60) & 0x4 != 0,
+            valid: u16_at(&superblock, 0x3A) & 0x3 == 0x1,
+        });
+    }
+    Ok(found)
+}
+
+/// `count` 512-byte sectors of the qcow2 image `disk`, from sector `start` of the disk it holds.
+fn read_sectors(disk: &Path, run_dir: &Path, start: u64, count: u64) -> Result<Vec<u8>> {
+    let copy = run_dir.join("sectors.raw");
+    let status = Command::new("qemu-img")
+        .args(["dd", "-f", "qcow2", "-O", "raw", "bs=512"])
+        .arg(format!("skip={start}"))
+        // qemu-img counts the skipped blocks too.
+        .arg(format!("count={}", start + count))
+        .arg(format!("if={}", disk.display()))
+        .arg(format!("of={}", copy.display()))
+        .status()
+        .context("running qemu-img dd")?;
+    ensure!(status.success(), "reading sector {start} of '{}' failed: {status}", disk.display());
+    let bytes = fs::read(&copy).with_context(|| format!("reading '{}'", copy.display()))?;
+    fs::remove_file(&copy).with_context(|| format!("removing '{}'", copy.display()))?;
+    ensure!(
+        bytes.len() as u64 == count * 512,
+        "qemu-img read {} bytes at sector {start} of '{}', expected {}",
+        bytes.len(),
+        disk.display(),
+        count * 512
+    );
+    Ok(bytes)
 }
 
 impl Sys {
@@ -339,18 +415,27 @@ impl Sys {
 
     /// The shutdown check: this boot's initramfs ran `e2fsck -p` on `/var`,
     /// which found it clean and replayed no journal. A system without a
-    /// separate `/var` (a mutable install) has nothing to check.
+    /// separate `/var` (a mutable install) has nothing to check. When
+    /// /dev/console is not the serial port, the disk before the boot answers.
     pub fn check_var_clean(&mut self) -> Result<()> {
         let var = self.probe("findmnt -n -o SOURCE /var")?;
         let root = self.probe("findmnt -n -o SOURCE /")?;
         if var.is_empty() || var == root || !var.starts_with('/') {
             return Ok(());
         }
-        let device = format!("{var}:");
+        // The last one listed is /dev/console, where e2fsck prints.
+        let consoles = self.sh("cat /sys/class/tty/console/active")?;
+        if consoles.split_whitespace().last().is_none_or(|last| !last.starts_with("ttyS")) {
+            return self.check_var_clean_on_disk(&var, &consoles);
+        }
+        // e2fsck names a filesystem by its label when it has one, as the installer gives it.
+        let label = Role::State.label().context("recpart labels no /var")?;
+        let names = [format!("{label}:"), format!("{var}:")];
+        let of_var = |line: &str| names.iter().any(|name| line.contains(name.as_str()));
         let mut text = String::new();
         for _ in 0..20 {
             text = fs::read_to_string(&self.log).unwrap_or_default();
-            if text.lines().any(|l| l.contains(&device)) {
+            if text.lines().any(of_var) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -359,7 +444,7 @@ impl Sys {
             .lines()
             .filter(|l| l.contains("clean,") || l.contains("recovering journal") || l.contains("e2fsck"))
             .collect();
-        let lines: Vec<&str> = text.lines().filter(|l| l.contains(&device)).collect();
+        let lines: Vec<&str> = text.lines().filter(|l| of_var(l)).collect();
         ensure!(
             !lines.iter().any(|l| l.contains("recovering journal")),
             "the initramfs's e2fsck replayed the journal of /var ({var}) at this boot: the previous shutdown did not leave /var unmounted or read-only and clean. Its lines in {}:\n{}",
@@ -368,9 +453,51 @@ impl Sys {
         );
         ensure!(
             lines.iter().any(|l| l.contains(": clean,")),
-            "the boot log {} has no '{var}: clean,' line from the initramfs's e2fsck -p of /var. The e2fsck lines it has:\n{}",
+            "the boot log {} has no 'clean,' line about /var (as '{}' or '{}') from the initramfs's e2fsck -p. The e2fsck lines it has:\n{}",
             self.log.display(),
+            names[0],
+            names[1],
             fsck.join("\n")
+        );
+        Ok(())
+    }
+
+    /// The shutdown check without e2fsck's line: `/var`'s superblock before this
+    /// boot. Nothing in the booted system tells any more: e2fsck replays a
+    /// journal before the kernel mounts `/var`, and the mount rewrites the
+    /// superblock.
+    fn check_var_clean_on_disk(&mut self, var: &str, consoles: &str) -> Result<()> {
+        // Only a partition has the file; an encrypted /var is a mapping.
+        let number = self.probe(&format!(
+            "cat /sys/class/block/$(basename $(readlink -f {}))/partition 2>/dev/null",
+            shell_quote(var)
+        ))?;
+        if number.is_empty() {
+            eprintln!(
+                "note: not checked: whether the previous shutdown left /var clean. e2fsck's line went to the screen (consoles: {consoles}), and /var ({var}) is not a plain partition, so its superblock cannot be read from the disk image"
+            );
+            return Ok(());
+        }
+        let partition: usize = number
+            .parse()
+            .with_context(|| format!("the partition number of /var ({var}): '{number}'"))?;
+        let before = self.before.as_ref().map_err(|why| {
+            anyhow!("e2fsck's line about /var went to the screen (consoles: {consoles}), and the disk could not be read before this boot: {why}")
+        })?;
+        let state = before
+            .iter()
+            .find(|fs| fs.partition == partition)
+            .with_context(|| format!("partition {partition} ({var}, /var) held no ext4 filesystem before this boot"))?;
+        ensure!(
+            !state.needs_recovery,
+            "before this boot the journal of /var ({var}) was waiting for a replay: the previous shutdown did not leave /var unmounted or read-only and clean (read from the superblock on the disk image; e2fsck's line went to the screen)"
+        );
+        ensure!(
+            state.valid,
+            "before this boot the superblock of /var ({var}) was not marked valid or recorded an error (read from the disk image; e2fsck's line went to the screen)"
+        );
+        eprintln!(
+            "note: /var ({var}) was clean before this boot, by its superblock on the disk image: e2fsck's line went to the screen (consoles: {consoles})"
         );
         Ok(())
     }
