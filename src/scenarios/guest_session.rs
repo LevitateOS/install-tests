@@ -156,7 +156,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     if old {
         let mut seen = Vec::new();
         for action in &REFUSED[..2] {
-            let (_, who, code, out) = answers_to(*action).next().with_context(|| {
+            let (_, who, code, out) = answers_to(action).next().with_context(|| {
                 format!("the 1.0 install has no polkit action {action}, so the fail-before cannot see the hole")
             })?;
             ensure!(
@@ -173,12 +173,12 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     }
 
     for action in &refused {
-        for (_, who, code, out) in answers_to(*action) {
+        for (_, who, code, out) in answers_to(action) {
             ensure!(*code != 0, "pkcheck allowed {action} for {who}; it must be refused:\n{out}");
         }
     }
     for action in &ALLOWED {
-        for (_, who, code, out) in answers_to(*action) {
+        for (_, who, code, out) in answers_to(action) {
             ensure!(*code == 0, "pkcheck refused {action} for {who} (exit {code}); it must be allowed:\n{out}");
         }
     }
