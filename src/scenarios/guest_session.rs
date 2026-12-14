@@ -9,7 +9,9 @@
 //! 2. A guest session starts by itself: logind/elogind list it as active and
 //!    not remote, and `/run/reclogin/guest` is a tmpfs of mode 0700 owned by
 //!    60600.
-//! 3. `pkcheck` as root for the guest's first process: the system actions
+//! 3. `pkcheck` as root for a process of the guest's session and, on
+//!    LevitateOS, for one of its `systemd --user` (D-Bus services and most of
+//!    Plasma run there, outside the session's scope): the system actions
 //!    are refused (system network settings, time zone, time, lingering,
 //!    Recipe's system change, and KDE's clock on LevitateOS), network
 //!    control and mounting a drive are allowed. An action the install has
@@ -131,7 +133,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     check_session(&mut sys, &session)?;
 
     // 3. polkit's answers for the guest.
-    let pid = guest_pid(&mut sys, &session)?;
+    let pids = guest_pids(&mut sys, init, &session)?;
     let mut refused = REFUSED.to_vec();
     if levitate {
         refused.push(REFUSED_PLASMA);
@@ -143,38 +145,41 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
             missing.push(*action);
             continue;
         }
-        let (code, out) = sys.code(&format!("pkcheck --action-id {action} --process {pid} 2>&1"), Budget::Command)?;
-        answers.push((*action, code, out.trim().to_owned()));
+        for who in &pids {
+            let (code, out) = sys.code(&format!("pkcheck --action-id {action} --process {} 2>&1", who.pid), Budget::Command)?;
+            answers.push((*action, who, code, out.trim().to_owned()));
+        }
     }
-    let answer = |action: &str| answers.iter().find(|(a, _, _)| *a == action);
+    // One answer per kind of process.
+    let answers_to = |action: &'static str| answers.iter().filter(move |(a, ..)| *a == action);
 
     if old {
         let mut seen = Vec::new();
         for action in &REFUSED[..2] {
-            let (_, code, out) = answer(action).with_context(|| {
+            let (_, who, code, out) = answers_to(*action).next().with_context(|| {
                 format!("the 1.0 install has no polkit action {action}, so the fail-before cannot see the hole")
             })?;
             ensure!(
                 *code == 0,
-                "fail-before on 1.0: pkcheck refused {action} for the guest (exit {code}: {out}); the hole LEV-02/ACO-08 was expected to let it through, so this scenario would not see it"
+                "fail-before on 1.0: pkcheck refused {action} for {who} (exit {code}: {out}); the hole LEV-02/ACO-08 was expected to let it through, so this scenario would not see it"
             );
             seen.push(*action);
         }
         sys.poweroff()?;
         return Ok(format!(
-            "fail-before on the published 1.0 ({OLD_RULE}): the guest session (pid {pid}) is allowed {}; the guest rule is read too late there",
+            "fail-before on the published 1.0 ({OLD_RULE}): the guest session is allowed {}; the guest rule is read too late there",
             seen.join(" and ")
         ));
     }
 
     for action in &refused {
-        if let Some((_, code, out)) = answer(action) {
-            ensure!(*code != 0, "pkcheck allowed {action} for the guest (pid {pid}); it must be refused:\n{out}");
+        for (_, who, code, out) in answers_to(*action) {
+            ensure!(*code != 0, "pkcheck allowed {action} for {who}; it must be refused:\n{out}");
         }
     }
     for action in &ALLOWED {
-        if let Some((_, code, out)) = answer(action) {
-            ensure!(*code == 0, "pkcheck refused {action} for the guest (pid {pid}, exit {code}); it must be allowed:\n{out}");
+        for (_, who, code, out) in answers_to(*action) {
+            ensure!(*code == 0, "pkcheck refused {action} for {who} (exit {code}); it must be allowed:\n{out}");
         }
     }
 
@@ -227,10 +232,11 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     sys.poweroff()?;
 
     let mut evidence = format!(
-        "{} boots: guest session {session} active and local on a 0700 tmpfs of 60600; polkit refuses {} and allows {} for it; ending it leaves nothing of 60600; an earlier rule turns the guest off at start and at the next guest login, a changed /etc copy of its rule too, guest_rules_check = off offers it again",
+        "{} boots: guest session {session} active and local on a 0700 tmpfs of 60600; polkit refuses {} and allows {} for {}; ending it leaves nothing of 60600; an earlier rule turns the guest off at start and at the next guest login, a changed /etc copy of its rule too, guest_rules_check = off offers it again",
         machine.boots,
-        answers.iter().filter(|(_, code, _)| *code != 0).map(|(a, _, _)| *a).collect::<Vec<_>>().join(", "),
-        answers.iter().filter(|(_, code, _)| *code == 0).map(|(a, _, _)| *a).collect::<Vec<_>>().join(", "),
+        refused.iter().filter(|a| !missing.contains(a)).copied().collect::<Vec<_>>().join(", "),
+        ALLOWED.iter().filter(|a| !missing.contains(a)).copied().collect::<Vec<_>>().join(", "),
+        pids.iter().map(Subject::to_string).collect::<Vec<_>>().join(" and "),
     );
     if !missing.is_empty() {
         evidence.push_str(&format!("; not registered on this install, not checked: {}", missing.join(", ")));
@@ -238,11 +244,13 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     Ok(evidence)
 }
 
-/// What reclogind wrote this boot (`reclogin_log` of the test scripts' init
-/// backends).
+/// What reclogind wrote this boot. On systemd by its name, not by
+/// `-u reclogin.service`: the guest's worker moves into the session's scope
+/// when PAM opens the session, and the journal files its lines (the cleanup
+/// after the logout) under that scope.
 fn log_command(init: InitSystem) -> &'static str {
     match init {
-        InitSystem::Systemd => "journalctl -b -u reclogin.service -o cat --no-pager 2>/dev/null",
+        InitSystem::Systemd => "journalctl -b -t reclogind -o cat --no-pager 2>/dev/null",
         InitSystem::Openrc => "{ logread 2>/dev/null || cat /var/log/messages 2>/dev/null; } | grep 'reclogind'",
     }
 }
@@ -256,9 +264,13 @@ fn wait_for(sys: &mut Sys, cond: &str, seconds: u32) -> Result<bool> {
 }
 
 /// The guest's session id, once logind/elogind lists one (the automatic
-/// login waits for the start's cleanup, up to 110 seconds).
+/// login waits for the start's cleanup, up to 110 seconds). logind lists the
+/// guest's `systemd --user` as a session too (class `manager-early`, always
+/// active, no seat and no process in a scope of its own), often first; only
+/// the session of class `user` is the login.
 fn wait_guest_session(sys: &mut Sys, init: InitSystem, when: &str) -> Result<String> {
-    let list = "loginctl list-sessions --no-legend 2>/dev/null | awk '$3 == \"guest\" { print $1; exit }'";
+    let list = "for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '$3 == \"guest\" { print $1 }'); do \
+         if loginctl show-session $s -p Class 2>/dev/null | grep -qx Class=user; then echo $s; break; fi; done";
     if !wait_for(sys, &format!("[ -n \"$({list})\" ]"), 240)? {
         let log = sys.probe(&format!("{} | tail -n 30", log_command(init)))?;
         bail!("{when}: no guest session started within 240 seconds. reclogind's log:\n{log}");
@@ -279,26 +291,49 @@ fn check_session(sys: &mut Sys, session: &str) -> Result<()> {
     Ok(())
 }
 
-/// A process of the guest's session `session`: the lowest pid whose real
-/// uid is 60600 and whose `/proc/PID/cgroup` names that session (systemd:
-/// `.../session-<id>.scope`; elogind: a path segment `<id>`). polkit takes
-/// the subject's session from the same place, so a uid-60600 process outside
-/// the session (a leftover, a lingering job) is never the one asked about.
-fn guest_pid(sys: &mut Sys, session: &str) -> Result<String> {
-    let id = recqemu::shell_quote(session);
+/// A process of the guest that polkit is asked about.
+struct Subject {
+    pid: String,
+    place: &'static str,
+}
+
+impl std::fmt::Display for Subject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the guest's {} (pid {})", self.place, self.pid)
+    }
+}
+
+/// A process of the guest's session `session` and, on systemd, one of its
+/// `systemd --user`. polkit finds the first one's session from its
+/// `/proc/PID/cgroup` (systemd: `.../session-<id>.scope`; elogind: a path
+/// segment `<id>`). The second is in no session: polkit takes the user's
+/// display session for it.
+fn guest_pids(sys: &mut Sys, init: InitSystem, session: &str) -> Result<Vec<Subject>> {
+    let scope = format!("session-{session}.scope");
+    let mut pids = vec![Subject { pid: guest_pid(sys, &[session, &scope])?, place: "session" }];
+    if init == InitSystem::Systemd {
+        pids.push(Subject { pid: guest_pid(sys, &["user@60600.service"])?, place: "systemd --user" });
+    }
+    Ok(pids)
+}
+
+/// The lowest pid whose real uid is 60600 and whose `/proc/PID/cgroup` has one
+/// of `segments` in its path.
+fn guest_pid(sys: &mut Sys, segments: &[&str]) -> Result<String> {
+    let wanted = recqemu::shell_quote(&format!("/{}/", segments.join("/")));
     let pid = sys.sh(&format!(
         "for d in /proc/[0-9]*; do \
            [ \"$(awk '/^Uid:/ {{ print $2 }}' $d/status 2>/dev/null)\" = 60600 ] || continue; \
-           awk -F: -v id={id} '{{ p = substr($0, length($1) + length($2) + 3); n = split(p, s, \"/\"); \
-             for (i = 1; i <= n; i++) if (s[i] == id || s[i] == \"session-\" id \".scope\") f = 1 }} \
+           awk -F: -v wanted={wanted} '{{ p = substr($0, length($1) + length($2) + 3); n = split(p, s, \"/\"); \
+             for (i = 1; i <= n; i++) if (s[i] != \"\" && index(wanted, \"/\" s[i] \"/\")) f = 1 }} \
              END {{ exit !f }}' $d/cgroup 2>/dev/null && echo ${{d#/proc/}}; \
          done | sort -n | head -n 1"
     ))?;
     if pid.is_empty() {
         let cgroups = sys.probe(
-            "for d in /proc/[0-9]*; do [ \"$(awk '/^Uid:/ { print $2 }' $d/status 2>/dev/null)\" = 60600 ] && { echo \"${d#/proc/}: $(tr '\\n' ' ' < $d/cgroup)\"; }; done | head -n 5",
+            "loginctl list-sessions --no-legend; for d in /proc/[0-9]*; do [ \"$(awk '/^Uid:/ { print $2 }' $d/status 2>/dev/null)\" = 60600 ] && { echo \"${d#/proc/}: $(tr '\\n' ' ' < $d/cgroup)\"; }; done",
         )?;
-        bail!("the guest session {session} is listed, but no uid-60600 process has it in /proc/PID/cgroup:\n{cgroups}");
+        bail!("no uid-60600 process has {} in /proc/PID/cgroup. The sessions and the guest's processes:\n{cgroups}", segments.join(" or "));
     }
     Ok(pid)
 }
