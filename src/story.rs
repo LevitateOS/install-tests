@@ -35,6 +35,13 @@ pub const PLACEHOLDERS: &[(&str, &str)] = &[
 /// What a scenario log shows in place of a secret.
 pub const MASK: &str = "***";
 
+/// The install apps' notice for a key they refused because a command still runs. It stays on
+/// the screen after that command ends; the apps clear it on the next key they accept.
+const BUSY_NOTICE: &str = "wait for the running step to finish";
+
+/// How long a refused Enter waits before it is typed again.
+const RETRY_PAUSE: Duration = Duration::from_secs(2);
+
 /// Whether the screen shows `expect`: a plain substring of the screen's text.
 pub fn shows(plain: &str, expect: &str) -> bool {
     plain.contains(expect)
@@ -169,8 +176,9 @@ pub fn replay(
     session.settle(waits.key_quiet, waits.step, true)?;
     for (index, step) in story.steps.iter().enumerate() {
         let keys = fill(&step.keys, values)?;
-        for key in parse_keys(&keys)? {
-            session.send_key(&key)?;
+        let parsed = parse_keys(&keys)?;
+        for key in &parsed {
+            session.send_key(key)?;
             if let Settled::Exited(status) = session.settle(waits.key_quiet, waits.step, false)? {
                 let screen = mask(&plain_text(session.screen()), &secrets);
                 bail!(
@@ -187,10 +195,18 @@ pub fn replay(
             .transpose()?;
         let wait = if step.long { waits.long } else { waits.step };
         let deadline = Instant::now() + wait;
+        // A lone Enter the app refused as busy is typed again, as a person would; never text
+        // or a toggle. An accepted key clears the notice, so it is not repeated.
+        let lone_enter = matches!(parsed.as_slice(), [key] if key == b"\r");
+        let mut retry_at = Instant::now() + RETRY_PAUSE;
         loop {
             let plain = plain_text(session.screen());
             if expect.as_deref().is_none_or(|e| shows(&plain, e)) {
                 break;
+            }
+            if lone_enter && shows(&plain, BUSY_NOTICE) && Instant::now() >= retry_at {
+                session.send_key(b"\r")?;
+                retry_at = Instant::now() + RETRY_PAUSE;
             }
             let left = deadline.saturating_duration_since(Instant::now());
             let ended = left.is_zero()
