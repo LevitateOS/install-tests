@@ -158,6 +158,7 @@ impl Evidence {
             | ScenarioId::Runtime
             | ScenarioId::DesktopBoot
             | ScenarioId::Session
+            | ScenarioId::SuspendLock
             | ScenarioId::Login => Some(Self::named(scenario.key())),
         }
     }

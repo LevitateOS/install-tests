@@ -31,6 +31,7 @@ mod desktop_session;
 mod encrypted;
 mod finish_update;
 mod settings_mutable;
+mod suspend_lock;
 mod update;
 mod update_bridge;
 mod uefi;
@@ -399,7 +400,7 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
     // release medium's default set is server groups, installed through
     // Recipe exactly like a desktop flavour's, but nothing graphical runs.
     if !variant.contract.profile.has_desktop()
-        && matches!(scenario, ScenarioId::Login | ScenarioId::Session | ScenarioId::GuestSession)
+        && matches!(scenario, ScenarioId::Login | ScenarioId::Session | ScenarioId::GuestSession | ScenarioId::SuspendLock)
     {
         let why = format!(
             "{} checks a desktop login session; {} is headless (no desktop, no login screen)",
@@ -539,6 +540,7 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
             ScenarioId::EspPrivate => esp_private::run(h, inputs.install(scenario)?, inputs.iso(scenario)?, &run.dir),
             ScenarioId::GuestSession => guest_session::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::Session => desktop_session::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::SuspendLock => suspend_lock::run(h, inputs.install(scenario)?, &run.dir),
         }
     })();
 
@@ -1838,6 +1840,14 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "the session started but its desktop, PipeWire or WirePlumber did not: see 2-session.png and the user's journal",
             "AcornOS: XLibre does not drive the VM's display (virtio-gpu): see 2-session.png and /var/log/Xorg.0.log",
             "the privilege tool lets the user in without a password (sudo NOPASSWD, doas nopass) or not at all (not in wheel)",
+        ],
+        ScenarioId::SuspendLock => &[
+            "the install run was made by the tools, not through the install screen: install with --driver ui (only that makes the user scenario)",
+            "the login screen's focus order changed: the harness presses Enter on the user list, types the password, presses Enter (tools/reclogin/README.md)",
+            "the session did not lock across the suspend: the desktop's inhibitor never took the lock (lxqt-session's LockScreenManager, or KScreenLocker on LevitateOS), or the domain has no S3 suspend (the scenario's own <pm> entry)",
+            "the domain never reported pmsuspended: the guest has no suspend path (elogind/systemd suspend through the kernel's S3), or the suspend arrived before the harness polled for it",
+            "after the wake the lock screen never took the password: see the numbered screenshots and the user's journal; on AcornOS a missing setuid bit on xscreensaver-auth locks the screen without a way back",
+            "a wrong password unlocked the session: the locker never engaged, so the check passed vacuously before the suspend",
         ],
         ScenarioId::GuestSession => &[
             "the install run is a base install: install with --flavour desktop (only a desktop has the login screen)",

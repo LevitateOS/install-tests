@@ -23,7 +23,8 @@ test-scripts/
 ├── runtime.sh             # privilege policy and real Recipe/Ginux native worker execution
 ├── desktop-boot.sh        # test-release medium (the release's parts): installer up, live network, default software set and its package cache
 ├── login.sh               # desktop install: reclogin on console 7 (greeter as reclogin), no SDDM, text login on console 1
-└── session.sh             # desktop install made with --driver ui: per phase (greeter: the session checks must fail first; session: logind session, desktop, PipeWire, privilege tool asks for and takes the password; refused: a wrong password starts nothing)
+├── session.sh             # desktop install made with --driver ui: per phase (greeter: the session checks must fail first; session: logind session, desktop, PipeWire and the PulseAudio socket, privilege tool asks for and takes the password; refused: a wrong password starts nothing)
+└── suspend-lock.sh        # the same install, logged in: per phase (unlocked: the session runs with its desktop and sound and is not locked; locked: the session still runs and is locked, Plasma's locker or XScreenSaver)
 ```
 
 ## Rules

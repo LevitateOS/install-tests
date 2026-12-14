@@ -67,6 +67,9 @@ pub struct VmSpec<'a> {
     /// Settings for the live init; only live boots read them.
     pub injection: Option<&'a BootInjection>,
     pub serial: Serial,
+    /// Advertise S3 suspend-to-RAM to the guest (the scenario suspends the
+    /// domain with `loginctl suspend` and wakes it with `dompmwakeup`).
+    pub suspend_to_mem: bool,
     /// Explicit fresh transcript, retained by a multi-boot scenario's run.
     pub serial_log: Option<&'a Path>,
 }
@@ -88,6 +91,7 @@ impl<'a> VmSpec<'a> {
             ssh: Ssh::None,
             injection: None,
             serial: Serial::Harness,
+            suspend_to_mem: false,
             serial_log: None,
         }
     }
@@ -225,6 +229,7 @@ pub fn spawn(spec: VmSpec<'_>) -> Result<Vm> {
             Serial::Terminal => SerialTarget::Pty,
         },
         serial_log,
+        suspend_to_mem: spec.suspend_to_mem,
     };
 
     let domain = Domain::create_paused(&domain_spec)?;

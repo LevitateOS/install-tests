@@ -380,11 +380,31 @@ console as root, runs `test-scripts/session.sh` per phase: with the login screen
 up and no key typed, the session checks must fail; then it types the user's
 Enter, password and Enter through the VM's keyboard (`virsh send-key`), and a
 logind session of `scenario` must run with its desktop (kwin and plasmashell, or
-X and lxqt-session and lxqt-panel), PipeWire and WirePlumber with their socket,
-and no login screen left, and the privilege tool must ask for the password and
-take it. sudo is asked live, with the password piped to `sudo -S`. doas reads a
-password only from a terminal, so on AcornOS this is shown by its rule, not by a
-live prompt: read as root, `/etc/doas.conf` has `permit persist :wheel` and no
-`nopass`, and the user is in `wheel`. After `loginctl terminate-user` and a wrong password no session starts and
+X and lxqt-session and lxqt-panel), PipeWire and WirePlumber with their sockets
+(`pipewire-0` and `pulse/native`), and no login screen left, and the privilege
+tool must ask for the password and take it. sudo is asked live, with the password
+piped to `sudo -S`. doas reads a password only from a terminal, so on AcornOS
+this is shown by its rule, not by a live prompt: read as root, `/etc/doas.conf`
+has `permit persist :wheel` and no `nopass`, and the user is in `wheel`. After
+`loginctl terminate-user` and a wrong password no session starts and
 the login screen is still up. Screenshots `1-greeter.png` to `4-refused.png` go
 into the run folder.
+
+`suspend-lock` needs the same install. It logs in the same way and checks the
+session is not locked; then it suspends with `loginctl suspend` on the serial
+console, waits until libvirt reports the domain as `pmsuspended`, and wakes it
+with `virsh dompmwakeup` (the domain advertises S3 to the guest, this
+scenario's domain XML only). After the wake it checks the session is locked:
+LevitateOS `loginctl show-session -p LockedHint` says `yes` with
+`kscreenlocker_greet` running as the user; AcornOS `xscreensaver-command -time`
+run as the user with the `DISPLAY` and `XAUTHORITY` of its `lxqt-session` says
+the screen is locked. A wrong password typed through the keyboard leaves it
+locked; the right one unlocks it with the same session id, the same desktop
+process ids as before the sleep, and PipeWire still running. A lock asked for
+by the person (`loginctl lock-session` on the user's session; the configured `lock_command` run as
+the user on AcornOS) locks and unlocks the same way. Screenshots
+(`1-greeter.png` to `8-unlocked-again.png`) go into the run folder:
+`3-after-wake.png` is taken right after the wake before any key, so it shows
+the lock screen with no desktop content visible; every later shot sends a
+harmless `KEY_LEFTSHIFT` first so the display wakes from its fade. The
+password is masked in every log.

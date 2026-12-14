@@ -77,7 +77,7 @@ desktop_runs() {
 }
 
 sound_runs() {
-    runs pipewire "$USER_ID" && runs wireplumber "$USER_ID" && test -S "$RUNTIME/pipewire-0"
+    runs pipewire "$USER_ID" && runs wireplumber "$USER_ID" && test -S "$RUNTIME/pipewire-0" && test -S "$RUNTIME/pulse/native"
 }
 
 greeter_runs() {
@@ -141,7 +141,7 @@ case "$SCENARIO_SESSION_PHASE" in
         test_command "A session for $SCENARIO_USER" "eventually has_session"
         test_command "$RUNTIME exists" "eventually 'test -d $RUNTIME'"
         test_command "The $SCENARIO_DESKTOP desktop runs" "eventually desktop_runs"
-        test_command "PipeWire and WirePlumber run, $RUNTIME/pipewire-0 is a socket" "eventually sound_runs"
+        test_command "PipeWire and WirePlumber run, $RUNTIME/pipewire-0 and $RUNTIME/pulse/native are sockets" "eventually sound_runs"
         test_command "No login screen is left" "eventually '! greeter_runs'"
         section_header "Administrator"
         if [ "$SCENARIO_PRIVILEGE" = doas ]; then
