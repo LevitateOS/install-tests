@@ -679,8 +679,23 @@ impl Settings {
         if applied.cups {
             let (code, out) = sys.code(&format!("lpstat -v {} 2>&1", self.queue), Budget::Command)?;
             ensure!(code == 0, "{when}: CUPS does not know the queue {} (lpstat exit {code}):\n{out}", self.queue);
-            let conf = sys.probe(&format!("grep -s '{}' /etc/cups/printers.conf", self.queue))?;
-            ensure!(!conf.is_empty(), "{when}: /etc/cups/printers.conf does not name the queue {}", self.queue);
+            // cupsd writes printers.conf lazily (DirtyCleanInterval, 30 s by
+            // default), so the queue shows up in the file after a delay; wait
+            // for it, bounded, and keep the check itself.
+            let q = self.queue;
+            let (_, waited) = sys.code(
+                &format!(
+                    "i=0; while [ $i -lt 60 ] && ! grep -qs '{q}' /etc/cups/printers.conf; do sleep 1; i=$((i+1)); done; echo waited=$i"
+                ),
+                Budget::Evidence,
+            )?;
+            let conf = sys.probe(&format!("grep -s '{q}' /etc/cups/printers.conf"))?;
+            ensure!(
+                !conf.is_empty(),
+                "{when}: /etc/cups/printers.conf does not name the queue {q} ({} within 60 s)",
+                waited.trim()
+            );
+            eprintln!("{when}: printers.conf names {q} ({})", waited.trim());
         }
         if applied.reclogin {
             let line = sys.probe("grep -x 'guest = off' /etc/reclogin.conf")?;
