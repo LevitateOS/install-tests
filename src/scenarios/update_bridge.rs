@@ -406,7 +406,7 @@ fn install_published(
         mode,
         root_password: expect::root_password(&h.variant),
         flavour: distro_contract::profile::Flavour::Desktop,
-        release_dir: &from.dir,
+        release_dir: Some(&from.dir),
     };
     let (target, _) = super::install::install(&mut live.remote, &h.variant, &system)?;
     live.remote

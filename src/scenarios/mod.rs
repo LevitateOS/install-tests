@@ -11,6 +11,7 @@ mod ab_lock;
 mod ab_trial;
 mod ab_unhealthy_other;
 mod busybox_reproducible;
+mod cold_fetch;
 mod group_mirror_fallback;
 mod guest_session;
 mod guest_shell;
@@ -415,6 +416,9 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
     }
     let fingerprint = scenario_input_fingerprint(variant, scenario, &inputs, h.install_mode)?;
 
+    // The public servers change without the checkout changing: a pass of cold-fetch says
+    // nothing about the next day.
+    let force = force || scenario == ScenarioId::ColdFetch;
     if force {
         eprintln!("Forcing {} rerun.", scenario.title());
     } else if let Some(Ok(last)) = latest_result(variant, scenario)? {
@@ -502,6 +506,7 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
             ScenarioId::UpdateBridge => {
                 update_bridge::run(h, inputs.iso(scenario)?, &run.dir)
             }
+            ScenarioId::ColdFetch => cold_fetch::run(h, &run.dir),
             ScenarioId::ChannelTrust => run_channel_host(h, false, &run.dir),
             ScenarioId::ChannelCompat10 => run_channel_host(h, true, &run.dir),
             ScenarioId::ReleaseMedia => release_media::run(h, inputs.iso(scenario)?, &run.dir),
@@ -938,7 +943,7 @@ fn run_installation(h: &Harness, iso: &Path, run: &mut Run) -> Result<String> {
         mode,
         root_password: expect::root_password(variant),
         flavour: h.selection.flavour,
-        release_dir: &release_dir,
+        release_dir: Some(&release_dir),
     };
     let driver = h.selection.driver;
     run.manifest.driver = Some(driver);
@@ -1730,6 +1735,12 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "the old system's recab update or recupdate apply failed: update.log in the from-<serial> folder",
             "the second step of an update from 1.0 failed: finish.log there; recipe --system release-state --json names the groups that are left",
             "the base-move check could not run: recipe --system check-libraries is missing or failed (after-update.json)",
+        ],
+        ScenarioId::ColdFetch => &[
+            "the distro has no published release: the channel file channels/<os>/stable.json is missing in LevitateOS/releases (publish first)",
+            "a package part answered an HTTP error, or is not where the signed manifest says: the message names its URL and status",
+            "a part's SHA-256 is not the signed manifest's: the part was replaced or damaged after the manifest was signed",
+            "recupdate on the medium could not verify the manifest against the keys the medium ships (/usr/share/levitate/release-keys), or the guest has no route to the internet",
         ],
         ScenarioId::UpdateBridge => &[
             "the published 1.0 could not be downloaded from GitHub: run on a host with network access to LevitateOS/releases",

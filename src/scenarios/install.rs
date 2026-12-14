@@ -34,7 +34,9 @@ pub struct TestSystem<'a> {
     pub flavour: distro_contract::profile::Flavour,
     /// The release run directory (`release.json` and the `parts-*.tar.zst` files), whose
     /// parts the installer fetches from a local signed channel; the desktop flavour only.
-    pub release_dir: &'a Path,
+    /// `None`: no local channel at all. The live system fetches the parts from the public
+    /// servers with the keys the medium ships and no override (`cold-fetch`).
+    pub release_dir: Option<&'a Path>,
 }
 
 /// Install onto the guest's first writable disk and leave it mounted at the
@@ -147,13 +149,34 @@ pub fn install(
     // this run (recsetup hands its environment on to recupdate).
     let mut channel = None;
     let mut env = String::new();
-    if desktop {
+    if desktop && system.release_dir.is_none() {
+        // Nothing of the host is involved: no channel, no key, no override. Say so in the
+        // live session, and that no part is there yet, so the software step has to fetch all.
+        run(
+            "The live session carries no RECUPDATE_* override",
+            "! env | grep -q '^RECUPDATE_'".to_string(),
+            Budget::Command,
+        )?;
+        let list = run(
+            "Every package part is still to be fetched (empty caches)",
+            "recupdate fetch-parts --list".to_string(),
+            Budget::Stage,
+        )?;
+        let list: serde_json::Value =
+            serde_json::from_str(list.trim()).context("parsing `recupdate fetch-parts --list`")?;
+        let parts = list["parts"].as_array().context("fetch-parts --list names no parts")?;
+        anyhow::ensure!(!parts.is_empty(), "the release medium's manifest lists no package part");
+        if let Some(part) = parts.iter().find(|p| p["present"] == true) {
+            anyhow::bail!("the part {} is already present in the live session before any fetch", part["name"]);
+        }
+    }
+    if let (true, Some(release_dir)) = (desktop, system.release_dir) {
         let gateway = run(
             "Find the host address the live session reaches (its default gateway)",
             "ip -4 route show default | awk '{print $3; exit}'".to_string(),
             Budget::Command,
         )?;
-        let started = Channel::start(system.release_dir, &gateway)?;
+        let started = Channel::start(release_dir, &gateway)?;
         run(
             "Trust the run's throwaway release key in the live session",
             started.guest_setup(),
@@ -175,11 +198,21 @@ pub fn install(
         )?;
         channel = Some(started);
     }
-    run(
+    // Without a local channel the output is kept: it carries recsetup's reason when a part
+    // cannot be fetched, and a part that was "already unpacked" was not fetched at all.
+    let public = desktop && system.release_dir.is_none();
+    let redirect = if public { " 2>&1" } else { "" };
+    let output = run(
         "Configure and boot the installed system (recsetup)",
-        format!("{passwords} | {env}{setup}"),
+        format!("{passwords} | {env}{setup}{redirect}"),
         Budget::Setup,
     )?;
+    if public {
+        anyhow::ensure!(
+            !output.contains("already unpacked"),
+            "recsetup's software step found a package part already unpacked in a cold session:\n{output}"
+        );
+    }
     drop(channel);
     Ok((target, steps))
 }
@@ -245,13 +278,13 @@ pub fn install_ui(
     let desktop = system.flavour == distro_contract::profile::Flavour::Desktop;
     let mut channel = None;
     let mut env = String::new();
-    if desktop {
+    if let (true, Some(release_dir)) = (desktop, system.release_dir) {
         let gateway = remote.run(
             "finding the host address the live session reaches",
             "ip -4 route show default | awk '{print $3; exit}'",
             Budget::Command.get(),
         )?;
-        let started = Channel::start(system.release_dir, &gateway)?;
+        let started = Channel::start(release_dir, &gateway)?;
         remote.run("trusting the run's throwaway release key", &started.guest_setup(), Budget::Command.get())?;
         env = format!("{} ", started.guest_env());
         channel = Some(started);

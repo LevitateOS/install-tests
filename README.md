@@ -72,6 +72,32 @@ Before the real run, one run with `--parts-from` a folder that holds the signed
 manifest and no part must fail with recsetup's list of missing parts and the way
 forward. Nothing goes to the internet.
 
+## Cold fetch
+
+`cold-fetch` (`src/scenarios/cold_fetch.rs`) is the check that the public URLs work. It
+takes no local build: it reads the distro's public channel (`channels/<os>/stable.json` in
+`LevitateOS/releases`, signature checked against `distro/keys/release`), downloads the
+published ISO of that release, asks the public server for one byte of every package part the
+manifest lists, and installs the ISO with `install::install` and no local channel: no
+throwaway key, no `RECUPDATE_*` variable, no `--parts-from`. The live session must carry no
+override and no part before the software step, so `recupdate fetch-parts` fetches every part
+from the manifest's addresses and verifies it against the signed manifest. A part that
+answers an HTTP error, or whose hash is wrong, fails the scenario with recsetup's reason
+and every part with its URL. Then Recipe's receipt on the target must name every recipe of
+the medium's own default set (for EmberOS: network, firewall, manuals, filesystems and the
+web console; no desktop) and the installed disk boots once with nothing failed. When the
+repository has no channel for the distro it fails before any disk or VM. It is never reused
+from an earlier pass. It runs after `release publish`, in the gate's `published` level
+(`testing/gate.toml`, `docs/release-runbook.md` step 10), not in `test all`, `nightly` or
+`release`.
+
+**Written, not run.** No run of it exists yet.
+
+```sh
+cargo xtask test cold-fetch levitate --mode ab
+cargo xtask test cold-fetch ember --mode mutable
+```
+
 ## Release media
 
 `release-media` boots the real `release` ISO, the one that is published. It
@@ -84,7 +110,7 @@ up; the live root must have no `/root/.ssh/authorized_keys`, no
 on the kernel command line. Then it follows `live-help`: writes a key to
 `/root/.ssh/authorized_keys`, starts sshd, and logs in over SSH. Every other
 scenario that boots a desktop medium boots `test-release` instead, except
-those that install from published ISOs (`update`, `update-bridge`,
+those that install from published ISOs (`update`, `update-bridge`, `cold-fetch`,
 `machine-state-1.0`, `loader-refresh*`, `esp-private`): they boot them the same way
 (`boot_published_live`: plain live shell, then the harness key and sshd over
 the serial console), so both 1.0 (test hooks) and later release media work. `test-installed-boot`

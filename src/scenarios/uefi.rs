@@ -753,7 +753,7 @@ pub(super) fn install_published<'a>(
         mode,
         root_password: expect::root_password(&h.variant),
         flavour: Flavour::Desktop,
-        release_dir: &from.dir,
+        release_dir: Some(&from.dir),
     };
     let (target, _) = super::install::install(&mut live.remote, &h.variant, &system)?;
     live.remote.run("flushing installed filesystem writes", "sync", Budget::Stage.get())?;

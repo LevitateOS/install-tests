@@ -80,6 +80,34 @@ pub fn channel_serial(repo: &Path, os: &str) -> Result<u64> {
     manifest["serial"].as_u64().with_context(|| format!("the channel file {url} has no serial"))
 }
 
+/// The serial the public channel of `os` names now, or `None` when the repository has no
+/// channel file for `os` (the answer 404): no release of `os` was published.
+pub fn published_serial(repo: &Path, os: &str) -> Result<Option<u64>> {
+    let url = format!("https://raw.githubusercontent.com/{RELEASES_REPO}/main/channels/{os}/stable.json");
+    let output = Command::new("curl")
+        .args(["-sSL", "--retry", "3", "--connect-timeout", "30", "-o", "/dev/null", "-w", "%{http_code}"])
+        .arg(&url)
+        .output()
+        .context("running curl (the host needs it to read the public channel)")?;
+    ensure!(
+        output.status.success(),
+        "reaching {url} failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    if String::from_utf8_lossy(&output.stdout).trim() == "404" {
+        return Ok(None);
+    }
+    channel_serial(repo, os).map(Some)
+}
+
+/// Downloads the ISO of `release` (its manifest verified already) into its folder, unless a
+/// file of the manifest's size and SHA-256 is there.
+pub fn fetch_iso(release: &Published) -> Result<()> {
+    download(&release.dir, &release.manifest["iso"])
+        .with_context(|| format!("the ISO of the published release {}-{}", release.os, release.serial))
+}
+
 /// The published release `<os>-<serial>`, with what `want` names downloaded and verified.
 pub fn fetch(repo: &Path, os: &str, serial: u64, want: Want) -> Result<Published> {
     let dir = repo.join(CACHE_DIR).join(format!("{os}-{serial}"));
