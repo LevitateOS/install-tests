@@ -372,11 +372,15 @@ fn wait_log(sys: &mut Sys, init: InitSystem, mark: usize, text: &str, when: &str
 }
 
 /// Restart the login screen with its automatic-login mark removed; the log
-/// line count before it.
+/// line count before it. The unit allows three starts a minute (StartLimitBurst
+/// in reclogin.service), which the scenario's own four restarts can exceed on a
+/// fast machine, so systemd's start count is reset first.
 fn restart_login_screen(sys: &mut Sys, init: InitSystem) -> Result<usize> {
     let mark = log_lines(sys, init)?;
     let restart = match init {
-        InitSystem::Systemd => "systemctl restart reclogin.service",
+        InitSystem::Systemd => {
+            "systemctl reset-failed reclogin.service && systemctl restart reclogin.service"
+        }
         InitSystem::Openrc => "rc-service reclogin restart",
     };
     sys.ok(&format!("rm -f {AUTOLOGIN_MARK} && {restart}"), Budget::Stage)?;
