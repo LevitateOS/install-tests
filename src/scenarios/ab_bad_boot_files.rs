@@ -25,37 +25,57 @@ use recqemu::shell_quote;
 use std::path::Path;
 
 use super::ab_trial::{
-    clean_listing, expect_entries_follow, expect_self_reboot, point_default_at, put_file, slot,
+    clean_listing, expect_entries_follow, expect_self_reboot, fail_text_on_serial, point_default_at, put_file, slot,
     started_stays_for_repair, status,
 };
 use super::machine_state::{Machine, require_mode};
 use super::{Harness, InstallMode, InstallRun, ScenarioId};
 use crate::budget::Budget;
 
-/// The guest script that patches the initramfs: walks the gzip-compressed
-/// newc archive's headers to `/init`, replaces the kernel release in it with
-/// another of the same length (so no offset moves) and compresses the
-/// archive back over the file. Arguments: the initramfs, its release, the
-/// other release.
+/// The guest script that patches the initramfs: steps over the uncompressed
+/// early-microcode archive it starts with (an image without one starts with
+/// the gzip stream), walks the gzip-compressed newc archive's headers to
+/// `/init`, replaces the kernel release in it with another of the same length
+/// (so no offset moves) and writes the microcode archive, unchanged, and the
+/// compressed archive back over the file. Arguments: the initramfs, its
+/// release, the other release.
 const PATCH_SCRIPT: &str = r#"#!/bin/sh
 INITRD=$1
 RELEASE=$2
 OTHER=$3
 WORK=/run/ab-bad-initrd
 rm -rf "$WORK" && mkdir -p "$WORK" || exit 1
-gzip -dc "$INITRD" > "$WORK/archive" || { echo "$INITRD is not gzip-compressed"; exit 1; }
-size=$(wc -c < "$WORK/archive")
-off=0
-while [ "$off" -lt "$size" ]; do
-    head=$(dd if="$WORK/archive" bs=1 skip="$off" count=110 2>/dev/null)
+
+# Read the newc header at offset $off of file $1: name, data, filesize, next.
+entry() {
+    head=$(dd if="$1" bs=1 skip="$off" count=110 2>/dev/null)
     case "$head" in
         070701*|070702*) ;;
-        *) echo "no newc header at offset $off"; exit 1 ;;
+        *) echo "no newc header at offset $off of $1"; exit 1 ;;
     esac
     filesize=$((0x$(printf '%s' "$head" | cut -c55-62)))
     namesize=$((0x$(printf '%s' "$head" | cut -c95-102)))
-    name=$(dd if="$WORK/archive" bs=1 skip=$((off + 110)) count=$((namesize - 1)) 2>/dev/null)
+    name=$(dd if="$1" bs=1 skip=$((off + 110)) count=$((namesize - 1)) 2>/dev/null)
     data=$(( (off + 110 + namesize + 3) / 4 * 4 ))
+    next=$(( (data + filesize + 3) / 4 * 4 ))
+}
+
+# The microcode archive ends with its trailer; the gzip stream follows at once.
+off=0
+if [ "$(dd if="$INITRD" bs=1 count=6 2>/dev/null | tr -d '\0')" = 070701 ]; then
+    name=
+    while [ "$name" != 'TRAILER!!!' ]; do
+        entry "$INITRD"
+        off=$next
+    done
+fi
+head -c "$off" "$INITRD" > "$WORK/microcode" || exit 1
+tail -c +$((off + 1)) "$INITRD" | gzip -dc > "$WORK/archive" || { echo "$INITRD has no gzip stream at offset $off"; exit 1; }
+
+size=$(wc -c < "$WORK/archive")
+off=0
+while [ "$off" -lt "$size" ]; do
+    entry "$WORK/archive"
     case "$name" in
         'TRAILER!!!') echo "the archive has no /init"; exit 1 ;;
         init|./init)
@@ -66,14 +86,15 @@ while [ "$off" -lt "$size" ]; do
             grep -qF "\"$OTHER\"" "$WORK/init.other" || { echo "the release in /init was not replaced"; exit 1; }
             [ "$(wc -c < "$WORK/init.other")" -eq "$filesize" ] || { echo "the patched /init changed its size"; exit 1; }
             dd if="$WORK/init.other" of="$WORK/archive" bs=1 seek="$data" conv=notrunc 2>/dev/null || exit 1
-            gzip -c "$WORK/archive" > "$WORK/initramfs.img" || exit 1
+            cp "$WORK/microcode" "$WORK/initramfs.img" || exit 1
+            gzip -c "$WORK/archive" >> "$WORK/initramfs.img" || exit 1
             cat "$WORK/initramfs.img" > "$INITRD" && sync || exit 1
             rm -rf "$WORK"
             echo patched
             exit 0
             ;;
     esac
-    off=$(( (data + filesize + 3) / 4 * 4 ))
+    off=$next
 done
 echo "the archive ended without a trailer"
 exit 1
@@ -121,6 +142,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
         .context("recab boot-other refused a root whose own files are whole (its initramfs is checked only by booting it)")?;
     let picked = status(sys.console()?)?;
     ensure!(slot(&picked["next_boot_once"]) == Some(other), "recab boot-other did not pick root {other}: {picked}");
+    fail_text_on_serial(sys.console()?, &os_id, other)?;
     sys.reboot()?;
     let (mut vm, log) = machine.spawn()?;
     // Fail-before: recab before topic 14 wrote root B's entry without

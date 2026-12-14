@@ -47,7 +47,7 @@ use crate::guest;
 use crate::preflight::require_preflight;
 use crate::qemu::session::{self, Ssh, Vars, VmSpec};
 use crate::release_cache;
-use crate::qemu::{wait_installed_boot, wait_live_boot};
+use crate::qemu::{Console, wait_installed_boot, wait_live_boot};
 use anyhow::{Context, Result, bail};
 use colored::Colorize;
 use distro_builder::install_ux::{LAUNCHER, PROBE_PREFIX, SMOKE_ENV, SPLIT, SPLIT_SMOKE_OK};
@@ -1044,17 +1044,47 @@ fn installed_login(
     let console = vm.console()?;
     wait_installed_boot(console, variant)?;
     crate::qemu::login(console, "root", expect::root_password(variant))?;
-    // The desktop flavour's install got the default software set through
-    // Recipe, whose receipt is in the root; the base install has none.
-    let receipt = console.exec(
-        &format!("test -f /{}", levitate_recipe::system::RECEIPT),
-        Budget::Command.get(),
-    )?;
-    anyhow::ensure!(
-        receipt.success() == (install.flavour == Flavour::Desktop),
-        "booted install differs from the selected base/desktop artifact"
-    );
+    expect_recorded_software(console, variant, install.flavour)?;
     Ok(vm)
+}
+
+/// What Recipe's receipt in the booted root records. Every root records the
+/// release's base as the package `base` (the build's `record-base`, so `recab
+/// update` can replace it). The desktop flavour's install got the default
+/// software set through Recipe on top of it; the base install got nothing else.
+fn expect_recorded_software(console: &mut Console, variant: &Variant, flavour: Flavour) -> Result<()> {
+    const BASE: &str = "base";
+    let command = format!(
+        "grep -o '\"name\": *\"[^\"]*\"' /{} | cut -d'\"' -f4 | sort -u",
+        levitate_recipe::system::RECEIPT
+    );
+    let output = guest_shell::ok(console, &command, Budget::Command)?;
+    let recorded: Vec<&str> = output.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    anyhow::ensure!(
+        recorded.contains(&BASE),
+        "Recipe's receipt /{} in the booted root does not record the release's base as the package '{BASE}'; it records: {recorded:?}",
+        levitate_recipe::system::RECEIPT
+    );
+    match flavour {
+        Flavour::Desktop => {
+            let missing: Vec<&String> = variant
+                .contract
+                .desktop
+                .recipes
+                .iter()
+                .filter(|name| !recorded.contains(&name.as_str()))
+                .collect();
+            anyhow::ensure!(
+                missing.is_empty(),
+                "booted install differs from the selected desktop artifact: Recipe's receipt lacks {missing:?} of the default software set; it records: {recorded:?}"
+            );
+        }
+        Flavour::Base => anyhow::ensure!(
+            recorded == [BASE],
+            "booted install differs from the selected base artifact: Recipe's receipt records more than the package '{BASE}': {recorded:?}"
+        ),
+    }
+    Ok(())
 }
 
 /// Installed boot: the installed system reaches its login prompt, starts up
@@ -1086,17 +1116,21 @@ fn run_automated_login(h: &Harness, install: &InstallRun, run_dir: &Path) -> Res
 }
 
 /// Runtime: every tool the contract lists for the installed system runs (a
-/// desktop install also the default set's, such as nmcli).
+/// desktop install also the default set's, such as nmcli), and a recipe builds
+/// in Ginux: the first time with the runtime image copied into `/var`, the
+/// second time at once (`runtime.sh`).
 fn run_runtime(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<String> {
     let variant = &h.variant;
     let mut vm = installed_login(h, install, ScenarioId::Runtime, run_dir)?;
     let console = vm.console()?;
     let tools = guest::check_tools(console, variant, &variant.contract.installed_tools(install.flavour))?;
-    let evidence = guest::run_evidence(
+    // The script's first Recipe build copies the runtime image into /var.
+    let evidence = guest::run_evidence_within(
         console,
         variant,
         &scenario_evidence(ScenarioId::Runtime)?,
         &[],
+        Budget::Stage,
     )?;
     Ok(format!("{tools}; {evidence}"))
 }

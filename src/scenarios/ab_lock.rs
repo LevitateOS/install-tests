@@ -88,14 +88,16 @@ fn wait_for(sys: &mut Sys, condition: &str, tries: u32, budget: Budget) -> Resul
     Ok(code == 0)
 }
 
-/// Every guest process that holds recab's lock, sampled until Recipe ends or `tries` quarter
-/// seconds pass, with the PID and command of each.
-fn sampled_lock_holders(sys: &mut Sys, tries: u32) -> Result<String> {
+/// Every guest process that holds recab's lock, sampled until Recipe ends, with the PID and
+/// command of each. The first build on a system imports the compiler image into /var before it
+/// starts, which takes minutes, so this watches for as long as one command may run.
+fn sampled_lock_holders(sys: &mut Sys) -> Result<String> {
+    let seconds = Budget::Stage.get().as_secs() - 60;
     let command = format!(
-        "rm -f {LINGER_HOLDERS}; : > {LINGER_HOLDERS}; i=0; while [ $i -lt {tries} ] && [ ! -e {LINGER_RC} ]; do \
+        "rm -f {LINGER_HOLDERS}; : > {LINGER_HOLDERS}; end=$(($(date +%s) + {seconds})); while [ $(date +%s) -lt $end ] && [ ! -e {LINGER_RC} ]; do \
          for p in /proc/[0-9]*; do \
          ls -l $p/fd 2>/dev/null | grep -q {RECAB_LOCK} && echo \"${{p##*/}} $(cat $p/comm 2>/dev/null)\" >> {LINGER_HOLDERS}; \
-         done; i=$((i+1)); sleep 0.25; done; sort -u {LINGER_HOLDERS} 2>/dev/null"
+         done; sleep 0.25; done; sort -u {LINGER_HOLDERS} 2>/dev/null"
     );
     sys.ok(&command, Budget::Stage)
 }
@@ -122,6 +124,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     let mut sys = machine.boot()?;
     let first = sys.booted()?;
     let other = first.other();
+    super::guest_shell::network(sys.console()?)?;
 
     // 1. Recipe in the middle of a run, holding recab's lock.
     sys.sh(&format!("rm -f /run/ab-lock.* && mkdir -p {CHANGE_DIR}"))?;
@@ -231,7 +234,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     // Sample the guest while Recipe runs: its build starts a program in Ginux, whose PID
     // namespace the guest cannot see. A ginux CLI, guard or helper process in the guest that
     // inherited descriptor 9 is exactly the leak this catches.
-    let holders = sampled_lock_holders(&mut sys, 600)?;
+    let holders = sampled_lock_holders(&mut sys)?;
     let unexpected = holders_except(&holders, &[wrapper_pid.as_str(), recipe_pid.as_str()]);
     ensure!(
         unexpected.is_empty(),

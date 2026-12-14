@@ -98,6 +98,18 @@ pub fn run_evidence(
     evidence: &Evidence,
     env: &[(&str, &str)],
 ) -> Result<String> {
+    run_evidence_within(guest, variant, evidence, env, Budget::Evidence)
+}
+
+/// [`run_evidence`] for a script that does a disk-writing stage's work, with
+/// the budget that bounds it.
+pub fn run_evidence_within(
+    guest: &mut dyn Guest,
+    variant: &Variant,
+    evidence: &Evidence,
+    env: &[(&str, &str)],
+    budget: Budget,
+) -> Result<String> {
     install_lib(guest, variant)?;
     copy_script(guest, &variant.repo_root, &evidence.script)?;
     let mut command = format!("SCENARIO_PASS_MARKER={}", shell_quote(&evidence.pass_marker));
@@ -107,7 +119,7 @@ pub fn run_evidence(
     }
     let path = format!("{GUEST_DIR}/{}", evidence.script);
     command.push_str(&format!(" sh {}", shell_quote(&path)));
-    let outcome = guest.exec(&command, Budget::Evidence.get())?;
+    let outcome = guest.exec(&command, budget.get())?;
     let marker = outcome.output().contains(&evidence.pass_marker);
     if !outcome.success() || !marker {
         bail!(

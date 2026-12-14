@@ -2,8 +2,11 @@
 //! (`tools/recab/REQUIREMENTS.md`), over the install run's disk and UEFI
 //! variables (a disposable overlay, kept for all boots of the run):
 //!
-//! 1. Root A boots as the default: it is locked, root B is unlocked at
-//!    `/run/recab/other`. `recab update` with `recipe` missing from `PATH`
+//! 1. Root A boots as the default: it is locked (no write at `/`, below `/usr`
+//!    or in its own `/etc`), and root B is unlocked at `/run/recab/other`.
+//!    `/etc` takes a write: it is the settings overlay both roots share, so the
+//!    file lands in `/var/lib/recab/etc/upper` and in neither root. Every later
+//!    boot checks the same. `recab update` with `recipe` missing from `PATH`
 //!    refuses before it starts any program (REQ-7) and changes nothing; a
 //!    set `RECAB_RECIPE_BIN` does not stand in for it. A file is written into
 //!    B and `recab boot-other` picks B for the next boot only.
@@ -33,6 +36,7 @@ use recqemu::{shell_quote, Guest, Outcome};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
+use super::machine_state::{BOOTED, SETTINGS_FILE, UPPER};
 use super::{overlay_install, Harness, InstallRun, ScenarioId};
 use crate::budget::Budget;
 use crate::qemu::session::{self, Vars, VmSpec};
@@ -146,8 +150,8 @@ impl Booted {
         serde_json::from_str(text).with_context(|| format!("parsing recab status: {out}"))
     }
 
-    /// The booted root is `booted`, locked; the other root is unlocked and
-    /// mounted read-write at recab's mount point.
+    /// The booted root is `booted`, locked, with the settings on `/var`; the
+    /// other root is unlocked and mounted read-write at recab's mount point.
     fn expect_locked(&mut self, booted: Slot) -> Result<Status> {
         let status = self.status()?;
         ensure!(
@@ -163,14 +167,61 @@ impl Booted {
             .context("the booted root is not mounted read-only")?;
         self.sh(r#"[ "$(blockdev --getro "$(findmnt -n -o SOURCE /)")" = 1 ]"#)
             .context("the booted root's device is not read-only")?;
-        self.sh("if (printf x > /etc/.other-root-refused) 2>/dev/null; then false; else true; fi")
-            .context("the booted root took a write")?;
+        self.expect_root_refuses_writes()?;
+        self.expect_settings_on_var()?;
         self.sh(&format!(
             "findmnt -n -o OPTIONS {} | tr ',' '\\n' | grep -qx rw",
             recab::OTHER_MOUNT
         ))
         .context("the other root is not mounted read-write")?;
         Ok(status)
+    }
+
+    /// The booted root takes no write: not at `/`, not below `/usr`, and not in
+    /// its own `/etc`, which the settings overlay hides and recab's bind of the
+    /// bare root shows.
+    fn expect_root_refuses_writes(&mut self) -> Result<()> {
+        for dir in ["/".to_owned(), "/usr/".to_owned(), format!("{BOOTED}/"), format!("{BOOTED}/etc/")] {
+            let file = format!("{dir}.other-root-refused");
+            let (code, output) = self.code(&format!("LC_ALL=C touch {file} 2>&1"))?;
+            ensure!(
+                code != 0,
+                "the booted root took a write: {file} was made"
+            );
+            // Any other error (a missing folder) would prove nothing about the lock.
+            ensure!(
+                output.contains("Read-only file system"),
+                "writing {file} in the booted root failed, but not because the root is read-only:\n{output}"
+            );
+        }
+        Ok(())
+    }
+
+    /// `/etc` is the computer's settings, an overlay shared by both roots: a
+    /// file written there lands in the upper on `/var` and in neither root.
+    fn expect_settings_on_var(&mut self) -> Result<()> {
+        const NAME: &str = ".other-root-setting";
+        let other = recab::OTHER_MOUNT;
+        let state = self.sh(&format!("head -n 1 {SETTINGS_FILE}"))?;
+        ensure!(
+            state == "shared",
+            "{SETTINGS_FILE} says '{state}', 'shared' was expected: /etc does not use the stored settings"
+        );
+        let upper = self.sh(&format!("findmnt -n -o SOURCE -T {UPPER}"))?;
+        let var = self.sh("findmnt -n -o SOURCE /var")?;
+        ensure!(
+            upper == var,
+            "the settings' folder {UPPER} is on {upper}, not on the shared /var ({var})"
+        );
+        self.sh(&format!("printf setting > /etc/{NAME}"))
+            .context("/etc, the computer's settings, took no write")?;
+        self.sh(&format!("test \"$(cat {UPPER}/{NAME})\" = setting"))
+            .with_context(|| format!("a file written to /etc is not in {UPPER}"))?;
+        self.sh(&format!("test ! -e {BOOTED}/etc/{NAME} && test ! -e {other}/etc/{NAME}"))
+            .context("a file written to /etc is in a root's own /etc")?;
+        self.sh(&format!("rm -f /etc/{NAME} && test ! -e {UPPER}/{NAME}"))
+            .with_context(|| format!("a file removed from /etc stayed in {UPPER}"))?;
+        Ok(())
     }
 
     /// The roots' state and the ESP's boot entries, to compare before and
@@ -351,6 +402,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
         status.next_boot_once == Some(Slot::A) && status.boot_default == Some(Slot::B),
         "boot-other --unchecked must pick A once and leave B the default: {status:?}"
     );
+    super::ab_trial::fail_text_on_serial(sys.vm.console()?, &os_id, Slot::A)?;
     sys.reboot()?;
     machine.boot_without_init()?;
 

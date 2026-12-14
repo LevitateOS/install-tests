@@ -23,7 +23,7 @@
 use anyhow::{Result, bail, ensure};
 use distro_contract::profile::Libc;
 
-use super::guest_shell::{ok, run as run_code};
+use super::guest_shell::{network, ok, run as run_code};
 use super::{Harness, InstallRun, ScenarioId, installed_login};
 use crate::budget::Budget;
 
@@ -57,6 +57,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &std::path::Path) 
     let section = pins_section(variant.contract.profile.libc);
     let mut vm = installed_login(h, install, ScenarioId::GroupMirrorFallback, run_dir)?;
     let console = vm.console()?;
+    network(console)?;
     let release = format!("/{}", levitate_recipe::sources::RELEASE_RECIPES);
     let pins = format!("{FOLDER}/printing.pins");
 

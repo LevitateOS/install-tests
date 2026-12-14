@@ -15,7 +15,8 @@
 //! 3. While held back: `recab copy` and `recab update` refuse with exit 21
 //!    and the held-back text (update with a `recupdate` on PATH that reports
 //!    a newer release, so recab gets as far as the write rule and nothing is
-//!    downloaded); `recipe --system install jq` refuses with recab's text;
+//!    downloaded); `recipe --system install jq` refuses with exit 21 and
+//!    recab's text;
 //!    `recipe --system installed` still prints its report.
 //! 4. Restart: A starts, the default.
 //! 5. A service that runs `recab keep` while startup runs (and saves
@@ -88,17 +89,12 @@ fn add_keeper(sys: &mut Sys, init: InitSystem, root: &str) -> Result<()> {
     Ok(())
 }
 
-/// `command` must exit `want` (or, with `None`, anything but 0) and print `text`.
-fn expect_refused(sys: &mut Sys, command: &str, want: Option<i32>, text: &str, budget: Budget) -> Result<()> {
+/// `command` must exit 21, recab's refusal by the write rule, and print `text`.
+fn expect_refused(sys: &mut Sys, command: &str, text: &str, budget: Budget) -> Result<()> {
     let (code, output) = sys.code(command, budget)?;
-    let code_ok = match want {
-        Some(want) => code == want,
-        None => code != 0,
-    };
     ensure!(
-        code_ok && output.contains(text),
-        "while root is held back, `{command}` must refuse ({}) with '{text}'; it exited {code}:\n{output}",
-        want.map_or("a non-zero exit".to_string(), |w| format!("exit {w}"))
+        code == 21 && output.contains(text),
+        "while root is held back, `{command}` must refuse (exit 21) with '{text}'; it exited {code}:\n{output}"
     );
     Ok(())
 }
@@ -143,14 +139,17 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     // 3. Nothing writes the default root meanwhile.
     let held = format!("Root {other} was not made the boot default");
     // Fail-before: recab before topic 14 copied over the default root here (exit 0).
-    expect_refused(&mut sys, "recab copy 2>&1", Some(21), &held, Budget::Stage)?;
+    expect_refused(&mut sys, "recab copy 2>&1", &held, Budget::Stage)?;
     put_file(sys.console()?, &format!("{STUB_DIR}/recupdate"), STUB_RECUPDATE, 0o755)?;
     // Fail-before: recab before topic 14 went on to step 1 and failed at the
     // stand-in's fetch, not with exit 21.
-    expect_refused(&mut sys, &format!("env PATH={STUB_DIR}:$PATH recab update 2>&1"), Some(21), &held, Budget::Stage)?;
-    // Recipe prints recab's refusal as-is and exits 1. Fail-before: Recipe
+    expect_refused(&mut sys, &format!("env PATH={STUB_DIR}:$PATH recab update 2>&1"), &held, Budget::Stage)?;
+    // Recipe fetches what it installs first and asks recab before its first
+    // write, so it needs the network to get as far as the refusal.
+    super::guest_shell::network(sys.console()?)?;
+    // Recipe prints recab's refusal as-is and exits with its status. Fail-before: Recipe
     // before topic 14 ran no recab other-check and installed into the default root.
-    expect_refused(&mut sys, "recipe --system install jq 2>&1", None, &held, Budget::Stage)?;
+    expect_refused(&mut sys, "recipe --system install jq 2>&1", &held, Budget::Stage)?;
     let report = sys
         .ok("recipe --system installed 2>&1", Budget::Stage)
         .context("recipe --system installed must still report while the root is held back")?;

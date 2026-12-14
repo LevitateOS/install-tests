@@ -521,7 +521,7 @@ pub(super) fn pick_entry_once(sys: &mut Sys, id: &str) -> Result<()> {
         STANDARD.encode(&bytes)
     ))
     .with_context(|| format!("writing LoaderEntryOneShot = {id}"))?;
-    let back = sys.sh(&format!("od -An -tx1 {var} | tr -d ' \\n'"))?;
+    let back = sys.sh(&format!("od -An -tx1 {var} | tr -d ' \\n'; echo"))?;
     let want: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     ensure!(
         back == want,
@@ -720,11 +720,37 @@ impl Settings {
 /// The upper has no redirect or metacopy attribute, and the overlay on
 /// `/etc` runs with the four pinned options off (see the module comment).
 pub(super) fn check_overlay(sys: &mut Sys) -> Result<()> {
-    sys.sh("command -v getfattr")
-        .context("reading the upper's overlay attributes needs getfattr (attr, or busybox's applet) in the installed system")?;
-    let found = sys.probe(&format!(
-        "find {UPPER} | while IFS= read -r f; do for a in trusted.overlay.redirect trusted.overlay.metacopy; do if getfattr -h -n $a \"$f\" >/dev/null 2>&1; then echo \"$a $f\"; fi; done; done"
-    ))?;
+    // getfattr is busybox's on AcornOS; LevitateOS has none (attr is not in
+    // its base), but python3, whose os.listxattr reads the same list.
+    let found = if sys.code("command -v getfattr", Budget::Command)?.0 == 0 {
+        sys.sh(&format!(
+            "find {UPPER} | while IFS= read -r f; do for a in trusted.overlay.redirect trusted.overlay.metacopy; do if getfattr -h -n $a \"$f\" >/dev/null 2>&1; then echo \"$a $f\"; fi; done; done"
+        ))?
+    } else {
+        // An empty answer would prove nothing if the attributes could not be
+        // seen this way: the script first sets and lists one of its own, on
+        // the same filesystem but outside the mounted upper.
+        let script = format!(
+            r#"import os, sys
+names = ("trusted.overlay.redirect", "trusted.overlay.metacopy")
+probe = "/var/lib/recab/overlay-attribute-check"
+open(probe, "w").close()
+os.setxattr(probe, names[1], b"y")
+seen = names[1] in os.listxattr(probe)
+os.unlink(probe)
+if not seen:
+    sys.exit("an overlay attribute just set on " + probe + " is not listed")
+for folder, folders, files in os.walk("{UPPER}"):
+    for path in [folder] + [os.path.join(folder, name) for name in folders + files]:
+        for name in os.listxattr(path, follow_symlinks=False):
+            if name in names:
+                print(name, path)
+"#
+        );
+        super::ab_trial::put_file(sys.console()?, "/run/overlay-attributes.py", &script, 0o644)?;
+        sys.sh("python3 -I /run/overlay-attributes.py 2>&1")
+            .context("reading the upper's overlay attributes needs getfattr or python3 in the installed system")?
+    };
     ensure!(
         found.is_empty(),
         "the upper {UPPER} carries overlay attributes the pinned options never write:\n{found}"

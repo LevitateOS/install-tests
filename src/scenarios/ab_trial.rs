@@ -211,8 +211,51 @@ pub(super) fn started_stays_for_repair(console: &mut Console, when: &str) -> Res
     Ok(output)
 }
 
+/// Make the trial of `slot` (just picked) print the initramfs's fail() text on
+/// the serial port, where [`expect_self_reboot`] reads it. fail() writes to
+/// /dev/console, the last `console=` of the entry, and to the kernel log, which
+/// the entry's `loglevel=3` keeps off the consoles. An install made through the
+/// install screen names the screen last; there the serial console, which the
+/// entry must already have, moves to the end. Nothing else of the entry changes.
+pub(super) fn fail_text_on_serial(console: &mut Console, os_id: &str, slot: Slot) -> Result<()> {
+    let path = entry_path(&recab::entry_name(os_id, slot));
+    let text = ok(console, &format!("cat {path}"), Budget::Command)
+        .with_context(|| format!("reading the boot entry {path}"))?;
+    let options = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("options"))
+        .with_context(|| format!("the boot entry {path} has no options line:\n{text}"))?;
+    let words: Vec<&str> = options.split_whitespace().collect();
+    let consoles: Vec<&str> = words.iter().copied().filter(|w| w.starts_with("console=")).collect();
+    if consoles.last().is_some_and(|last| last.starts_with("console=ttyS")) {
+        return Ok(());
+    }
+    let serial = consoles
+        .iter()
+        .copied()
+        .find(|w| w.starts_with("console=ttyS"))
+        .with_context(|| format!("the boot entry {path} names no serial console: {options}"))?;
+    let moved: Vec<&str> = words.iter().copied().filter(|w| *w != serial).chain([serial]).collect();
+    ok(
+        console,
+        &format!(
+            "sed 's|^options.*|options {}|' {path} > /run/ab-trial-entry.conf && cat /run/ab-trial-entry.conf > {path} && sync",
+            moved.join(" ")
+        ),
+        Budget::Command,
+    )
+    .with_context(|| format!("moving {serial} to the end of {path}"))?;
+    ensure!(
+        carries_trial(console, &recab::entry_name(os_id, slot))? == words.contains(&TRIAL_OPTION),
+        "moving {serial} in {path} changed whether it carries {TRIAL_OPTION}"
+    );
+    eprintln!("note: {path} named the screen as /dev/console; {serial} is now its last console, so the initramfs's fail() text reaches the serial log");
+    Ok(())
+}
+
 /// A trial boot (the VM just spawned, its transcript at `log`) must stop in
-/// the installed initramfs with `error` and restart by itself: the domain
+/// the installed initramfs with `error` (on the serial port, see
+/// [`fail_text_on_serial`]) and restart by itself: the domain
 /// ends without anyone cutting the power, and the transcript says the trial
 /// option made it reboot.
 ///

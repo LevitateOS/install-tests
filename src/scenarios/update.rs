@@ -22,7 +22,8 @@
 //! 2. Boot the installed system and change it as a person does: a catalog program that is not
 //!    in the default set (installed with `recipe --system install`; on A/B it goes into the
 //!    other root, which then boots once and becomes the default), a line added to
-//!    `/etc/profile`, a file under `/home`.
+//!    `/etc/profile` (on an A/B 1.0, whose booted `/etc` is read-only, in the other root; since
+//!    1.1 in `/etc` itself, and the other root must show it), a file under `/home`.
 //! 3. Negative checks, on the old system: after a fetch of the undamaged release succeeds (the
 //!    control), a channel whose `base.tar.zst` has one byte changed is refused by `recupdate
 //!    fetch`, which names the SHA-256 mismatch, and leaves the booted release and the boot choice as they
@@ -65,6 +66,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::guest_shell::{host_address, json as parse_json, ok, run as run_code};
+use super::machine_state::SETTINGS_FILE;
 use super::{Harness, ScenarioId, Skipped, boot_published_live};
 use crate::budget::Budget;
 use crate::channel::MEDIUM_RELEASE_RECORD;
@@ -382,7 +384,22 @@ fn make_changes(
         )
     })?;
     let profile_before = ok(console, "sha256sum /etc/profile | awk '{print $1}'", Budget::Command)?;
-    ok(console, &format!("printf '%s\\n' {} >> /etc/profile", shell_quote(PROFILE_LINE)), Budget::Command)?;
+    // Since 1.1 the /etc of an A/B system is its settings, shared by both roots. The published
+    // 1.0 has no settings: the booted root's /etc is read-only, and a change goes into the other
+    // root, which boots next.
+    let shared = run_code(console, &format!("test \"$(head -n 1 {SETTINGS_FILE} 2>/dev/null)\" = shared"), Budget::Command)?.0 == 0;
+    let profile = if mode == InstallMode::Ab && !shared {
+        let serial = booted_serial(console)?;
+        ensure!(serial == 1, "the /etc of this A/B system of serial {serial} is not its shared settings; only the published 1.0 (serial 1) has none");
+        ensure!(
+            run_code(console, "touch /etc/.update-scenario 2>&1", Budget::Command)?.0 != 0,
+            "this A/B system says nothing of shared settings, but its booted root took a write into /etc"
+        );
+        format!("{}/etc/profile", recab::OTHER_MOUNT)
+    } else {
+        "/etc/profile".to_owned()
+    };
+    ok(console, &format!("printf '%s\\n' {} >> {profile}", shell_quote(PROFILE_LINE)), Budget::Command)?;
     let home = format!("kept across the update, written at serial {}", booted_serial(console)?);
     ok(
         console,
@@ -404,11 +421,8 @@ fn make_changes(
         let now = recab_status(console)?;
         ensure!(now["booted"] == other, "after recab boot-other and a reboot, root {other} was expected to boot: {now}");
         wait_default(console, &other)?;
-        // The /etc line was written in the root that booted before; write it here too.
-        let has = run_code(console, &format!("grep -qxF {} /etc/profile", shell_quote(PROFILE_LINE)), Budget::Command)?.0 == 0;
-        if !has {
-            ok(console, &format!("printf '%s\\n' {} >> /etc/profile && sync", shell_quote(PROFILE_LINE)), Budget::Command)?;
-        }
+        ok(console, &format!("grep -qxF {} /etc/profile", shell_quote(PROFILE_LINE)), Budget::Command)
+            .with_context(|| format!("the line added to {profile} is not in the /etc of root {other}"))?;
     }
     Ok((vm, Changes { package, profile_before, home }))
 }

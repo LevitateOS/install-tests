@@ -119,6 +119,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     let first = sys.booted()?;
     let other = first.other();
     let mount = recab::OTHER_MOUNT;
+    super::guest_shell::network(sys.console()?)?;
     let hand = format!("{mount}/usr/share/ms-hand-edit");
 
     // 1. A record.

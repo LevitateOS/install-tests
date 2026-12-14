@@ -16,6 +16,8 @@ case "${SCENARIO_PRIVILEGE:?SCENARIO_PRIVILEGE is not set}" in
 esac
 
 section_header "Recipe and Ginux runtime"
+# Build a recipe whose worker runs in Ginux. $1: the seconds it may take; the
+# harness's own budget bounds the first run.
 recipe_runtime() {
     local work
     work=$(mktemp -d /var/tmp/recipe-runtime.XXXXXX) || return 1
@@ -28,12 +30,21 @@ fn build(src, out) {
     write_file(out, trim(exec_output("uname", ["-m"])) + "\n");
 }
 RHAI
-    if ! (cd "$work" && recipe --json --no-activate --build-dir "$work/build" --state-dir "$work/state" install "$work/scenario-native-worker.rhai") > "$work/report.json" 2> "$work/stderr"; then
-        cat "$work/stderr"; return 1
+    if ! (cd "$work" && timeout "$1" recipe --json --no-activate --build-dir "$work/build" --state-dir "$work/state" install "$work/scenario-native-worker.rhai") > "$work/report.json" 2> "$work/stderr"; then
+        tail -n 5 "$work/stderr"; return 1
     fi
+    RECIPE_STDERR="$work/stderr"
     set -- "$work"/state/exports/*/proof
     [ "$#" -eq 1 ] && [ -f "$1" ] && [ "$(cat "$1")" = "$(uname -m)" ]
 }
-test_command "Native worker executes through the installed Recipe/Ginux/runtime image" "recipe_runtime"
+# The first run on a host copies the runtime image (1.3 GB) from the root into
+# /var and prepares it, which takes minutes on a slow disk.
+test_command "Native worker executes through the installed Recipe/Ginux/runtime image" "recipe_runtime 840"
+# Every later run uses what the first one left: it is quick and copies no image.
+recipe_runtime_again() {
+    recipe_runtime 60 || return 1
+    ! grep -F 'importing the image' "$RECIPE_STDERR"
+}
+test_command "A second run uses the imported runtime image and ends within a minute" "recipe_runtime_again"
 
 report_results "Runtime"

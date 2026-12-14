@@ -18,7 +18,7 @@
 //!    stored upper (`/var/lib/recab/etc/upper`), and after a normal restart
 //!    the user logs in again.
 //! 3. The stored `shadow` is emptied (through `/etc/shadow`, so the upper's
-//!    copy is empty). The shipped-settings entry warns (a line in its boot log
+//!    copy is empty). The shipped-settings entry warns (a line in its kernel log
 //!    and the second line of `/run/recab/settings` name `shadow`) and uses the
 //!    root's own file: root logs in with the install-time password. The saved
 //!    `shadow` is put back into the upper.
@@ -147,12 +147,10 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
         notes.contains("shadow"),
         "the shipped-settings boot left the empty shadow out, but the second line of /run/recab/settings does not say so ('{word}' / '{notes}')"
     );
-    let log = fs::read_to_string(&sys.log).unwrap_or_default();
-    ensure!(
-        log.lines().any(|l| l.contains("shadow")),
-        "the shipped-settings boot printed no warning that names shadow ({})",
-        sys.log.display()
-    );
+    // The warning goes to the kernel log; the entry's loglevel=3 keeps it off the consoles.
+    let warning = "initramfs: WARNING: the stored /etc/shadow is left out";
+    sys.sh(&format!("dmesg | grep -F {}", shell_quote(warning)))
+        .with_context(|| format!("the shipped-settings boot's kernel log has no '{warning}'"))?;
     sys.sh(&format!("cp -p {SAVED_SHADOW} {UPPER}/shadow && rm -f {SAVED_SHADOW}"))
         .context("putting the saved shadow back into the upper")?;
 

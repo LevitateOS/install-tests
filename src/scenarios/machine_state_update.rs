@@ -76,7 +76,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::guest_shell::host_address;
+use super::guest_shell::{host_address, network};
 use super::machine_state::{BOOTED, Machine, SETTINGS_DIR, Settings, Sys, require_mode, retired_present};
 use super::release_1_0::booted_serial;
 use super::{Harness, InstallMode, InstallRun, ScenarioId};
@@ -315,6 +315,7 @@ impl Channel {
 
     /// Start the channel for the booted guest and put its key in the guest.
     pub fn start_for(release: &ServedRelease, sys: &mut Sys) -> Result<Self> {
+        network(sys.console()?)?;
         let gateway = host_address(sys.console()?)?;
         let channel = Self::start(release, &gateway)?;
         sys.sh(&channel.guest_setup())?;
