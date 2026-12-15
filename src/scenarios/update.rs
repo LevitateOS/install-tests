@@ -275,14 +275,15 @@ fn install_published(h: &Harness, from: &Published, mode: InstallMode, dir: &Pat
     // A published ISO from 1.1 on is release media: no test hooks, so no SSH
     // until the harness opens it over the serial console.
     let mut live = boot_published_live(h, ScenarioId::Update, &iso, Some((&disk, &vars)))?;
-    // EmberOS 1.0's root effects fail when glib2's empty GSettings schemas
-    // directory meets glib-compile-schemas (fixed in 1.1's root-effects.rhai),
-    // so its published installer cannot finish the default server set. The
-    // workaround skips that one cache there, nothing else, so the update from
-    // the published 1.0 can still be exercised.
+    // EmberOS 1.0's root effects run glib-compile-schemas on glib2's empty
+    // /usr/share/glib-2.0/schemas directory and fail because no cache is
+    // written (fixed in 1.1's root-effects.rhai), so its published installer
+    // cannot finish the default server set. Give that directory one minimal
+    // schema so the old tool writes a cache; no owned file is touched, so the
+    // package receipt and the later update stay valid.
     let workaround = (from.os == "emberos" && from.serial == 1).then_some(super::install::BeforeSetup {
         what: "Work around EmberOS 1.0's empty GSettings schemas cache failure",
-        script: r#"test -f "$1/usr/lib/recipe/effects.rhai" && sed -i 's/^    gsettings_schemas(job);$/    \/\/ skipped for the update scenario: EmberOS 1.0 root effects on a server root with no GSettings schemas/' "$1/usr/lib/recipe/effects.rhai" && ! grep -q '^    gsettings_schemas(job);$' "$1/usr/lib/recipe/effects.rhai""#,
+        script: r#"mkdir -p "$1/usr/share/glib-2.0/schemas" && printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<schemalist>' '  <schema id="org.levitateos.update-scenario" path="/org/levitateos/update-scenario/">' '    <key name="placeholder" type="b">' '      <default>false</default>' '    </key>' '  </schema>' '</schemalist>' > "$1/usr/share/glib-2.0/schemas/zz-update-scenario.gschema.xml""#,
     });
     let system = super::install::TestSystem {
         mode,
@@ -896,7 +897,7 @@ fn update_from(
     vm.shutdown_from_guest("poweroff")?;
     drop(channel);
     let from_workaround = if from.os == "emberos" && from.serial == 1 {
-        "; installed 1.0 with the empty-GSettings-schemas workaround"
+        "; installed 1.0 with the empty-GSettings-schemas workaround (a minimal schema file)"
     } else {
         ""
     };
