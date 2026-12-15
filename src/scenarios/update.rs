@@ -380,6 +380,24 @@ fn make_changes(
         eprintln!("    -> Install the catalog program {candidate} (recipe --system install)");
         let (code, output) = run_code(console, &format!("recipe --system install {candidate} 2>&1"), Budget::Stage)?;
         if code == 0 {
+            if mode == InstallMode::Ab {
+                // On A/B, Recipe puts a system change in the other root; its
+                // program is checked in the running root after booting it.
+                let mut found = None;
+                for rel in ["usr/bin", "usr/lib/recipe/profile/bin"] {
+                    let path = format!("{}/{rel}/{candidate}", recab::OTHER_MOUNT);
+                    if run_code(console, &format!("test -x {}", shell_quote(&path)), Budget::Command)?.0 == 0 {
+                        found = Some(path);
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    package = Some((*candidate).to_owned());
+                    break;
+                }
+                tried.push(format!("{candidate}: installed, but no executable in the other root's usr/bin or usr/lib/recipe/profile/bin"));
+                continue;
+            }
             // Only a program that runs before the update tells whether the update broke it.
             let (runs, printed) = program_runs(console, candidate)?;
             if runs {
@@ -436,21 +454,38 @@ fn make_changes(
         let now = recab_status(console)?;
         ensure!(now["booted"] == other, "after recab boot-other and a reboot, root {other} was expected to boot: {now}");
         wait_default(console, &other)?;
+        // Now the root that holds the catalog program is the running one.
+        let (runs, printed) = program_runs(console, &package)?;
+        ensure!(
+            runs,
+            "the catalog program {package} installed in the other root does not run after booting it:\n{printed}"
+        );
         ok(console, &format!("grep -qxF {} /etc/profile", shell_quote(PROFILE_LINE)), Budget::Command)
             .with_context(|| format!("the line added to {profile} is not in the /etc of root {other}"))?;
     }
     Ok((vm, Changes { package, profile_before, home }))
 }
 
-/// Whether `/usr/bin/<program>` runs: `--version`, else `--help`, exits 0 (with Qt's offscreen
-/// platform, within 20 seconds). Any other end (a crash such as 139, a loader error, a timeout)
-/// is not running. Also what it printed.
+/// Whether a Recipe-installed program runs: `--version`, else `--help`, exits 0 (with Qt's
+/// offscreen platform, within 20 seconds). Any other end (a crash such as 139, a loader error,
+/// a timeout) is not running. Also what it printed. A group recipe installs its program under
+/// `/usr/bin`; a tool recipe installs a package output under `/usr/lib/recipe/profile/bin`.
 fn program_runs(console: &mut Console, program: &str) -> Result<(bool, String)> {
+    let mut path = None;
+    for candidate in [format!("/usr/bin/{program}"), format!("/usr/lib/recipe/profile/bin/{program}")] {
+        if run_code(console, &format!("test -x {}", shell_quote(&candidate)), Budget::Command)?.0 == 0 {
+            path = Some(candidate);
+            break;
+        }
+    }
+    let Some(path) = path else {
+        return Ok((false, format!("{program}: no executable in /usr/bin or /usr/lib/recipe/profile/bin\n")));
+    };
     let mut printed = String::new();
     for flag in ["--version", "--help"] {
         let (code, output) = run_code(
             console,
-            &format!("timeout 20 env QT_QPA_PLATFORM=offscreen /usr/bin/{program} {flag} 2>&1"),
+            &format!("timeout 20 env QT_QPA_PLATFORM=offscreen {path} {flag} 2>&1"),
             Budget::Command,
         )?;
         if code == 0 && !LOADER_ERRORS.iter().any(|e| output.contains(e)) {
