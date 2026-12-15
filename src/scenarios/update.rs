@@ -281,7 +281,7 @@ fn install_published(h: &Harness, from: &Published, mode: InstallMode, dir: &Pat
     live.remote.run(
         "unmounting the install target",
         &format!("umount -R {}", shell_quote(&target)),
-        Budget::Command.get(),
+        Budget::Unmount.get(),
     )?;
     live.vm.shutdown_from_guest("poweroff")?;
     Ok((disk, vars))

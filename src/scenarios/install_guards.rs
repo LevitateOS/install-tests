@@ -349,7 +349,7 @@ pub(super) fn run(h: &Harness, iso: &Path, flavour: Flavour, run_dir: &Path) -> 
         r,
         "Unmount the install target",
         &format!("umount -R {t}"),
-        Budget::Command,
+        Budget::Unmount,
     )?;
     vm.shutdown_from_guest("poweroff")?;
     drop(vm);

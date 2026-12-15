@@ -1021,7 +1021,7 @@ fn run_installation(h: &Harness, iso: &Path, run: &mut Run) -> Result<String> {
     live.remote.run(
         "unmounting the install target",
         &format!("umount -R {target_q}"),
-        Budget::Command.get(),
+        Budget::Unmount.get(),
     )?;
     // A clean power-off, so the install disk is left as a shut-down system.
     live.vm.shutdown_from_guest("poweroff")?;

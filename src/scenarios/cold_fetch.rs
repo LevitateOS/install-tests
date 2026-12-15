@@ -159,7 +159,7 @@ pub(super) fn run(h: &Harness, run_dir: &Path) -> Result<String> {
     let missing = live.remote.run("reading Recipe's receipt on the target", &receipt_command(&receipt, &default_set), Budget::Command.get())?;
     ensure!(missing.trim().is_empty(), "Recipe's receipt on the target lacks default recipes of the medium: {}", missing.trim());
     live.remote.run("flushing installed filesystem writes", "sync", Budget::Stage.get())?;
-    live.remote.run("unmounting the install target", &format!("umount -R {}", shell_quote(&target)), Budget::Command.get())?;
+    live.remote.run("unmounting the install target", &format!("umount -R {}", shell_quote(&target)), Budget::Unmount.get())?;
     live.vm.shutdown_from_guest("poweroff")?;
     drop(live);
 

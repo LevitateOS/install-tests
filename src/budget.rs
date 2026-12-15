@@ -28,6 +28,10 @@ pub enum Budget {
     Evidence,
     /// One install step (recpart, recstrap, recsetup) or a recab copy or compare.
     Stage,
+    /// Unmounting a freshly installed target: the filesystem flushes its
+    /// writes (a 20 GiB desktop tree on a slow disk can take longer than a
+    /// short command probe, especially when the host disk stalls).
+    Unmount,
     /// The recsetup step of an install: on the desktop flavour it installs
     /// the default software set (about 33 groups) and copies root A to root B.
     Setup,
@@ -47,6 +51,7 @@ impl Budget {
             Self::Command => 30,
             Self::Evidence => 120,
             Self::Stage => 900,
+            Self::Unmount => 300,
             Self::Setup => 3600,
             Self::Shutdown => 180,
             Self::Started => 300,

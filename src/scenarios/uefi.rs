@@ -621,7 +621,7 @@ impl Prepared {
     /// Flush, unmount the target and power the live system off.
     pub fn finish(&self, remote: &mut Remote, vm: &mut session::Vm) -> Result<()> {
         step(remote, "Flush installed filesystem writes", "sync", Budget::Stage)?;
-        step(remote, "Unmount the install target", &format!("umount -R {}", shell_quote(&self.target)), Budget::Command)?;
+        step(remote, "Unmount the install target", &format!("umount -R {}", shell_quote(&self.target)), Budget::Unmount)?;
         vm.shutdown_from_guest("poweroff")
     }
 }
@@ -758,7 +758,7 @@ pub(super) fn install_published<'a>(
     let (target, _) = super::install::install(&mut live.remote, &h.variant, &system)?;
     live.remote.run("flushing installed filesystem writes", "sync", Budget::Stage.get())?;
     live.remote
-        .run("unmounting the install target", &format!("umount -R {}", shell_quote(&target)), Budget::Command.get())?;
+        .run("unmounting the install target", &format!("umount -R {}", shell_quote(&target)), Budget::Unmount.get())?;
     live.vm.shutdown_from_guest("poweroff")?;
     Ok(Disk {
         h,

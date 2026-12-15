@@ -204,6 +204,18 @@ pub fn replay(
             if expect.as_deref().is_none_or(|e| shows(&plain, e)) {
                 break;
             }
+            if let Some(failure) = step.fail_on.as_deref() {
+                if shows(&plain, failure) {
+                    let screen = mask(&plain, &secrets);
+                    bail!(
+                        "step {} of '{}' (keys '{}'): the app showed '{failure}' while waiting for '{}'; screen:\n{screen}",
+                        index + 1,
+                        story.name,
+                        mask(&step.keys, &typed),
+                        mask(expect.as_deref().unwrap_or(""), &secrets),
+                    );
+                }
+            }
             if lone_enter && shows(&plain, BUSY_NOTICE) && Instant::now() >= retry_at {
                 session.send_key(b"\r")?;
                 retry_at = Instant::now() + RETRY_PAUSE;
