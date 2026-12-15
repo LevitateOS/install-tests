@@ -76,13 +76,12 @@ use crate::qemu::{Console, wait_installed_boot};
 use crate::release_cache::{self, Published, Want};
 use crate::release_channel::{PreparedRelease, ReleaseChannel, Variation};
 
-/// The programs of the base the update must replace, and that Recipe's receipt gives to the base.
-const BASE_PROGRAMS: &[&str] = &["usr/bin/recab", "usr/bin/recab-gui", "usr/bin/updater-gui"];
 /// Catalog programs a person may add, per OS; the first one not in the default set that
 /// installs is used. Each package's program has the package's name.
 const CATALOG_CANDIDATES: &[(&str, &[&str])] = &[
     ("levitate", &["kcalc", "kwrite"]),
     ("acorn", &["qps", "screengrab", "qalculate-qt", "mousepad", "lximage-qt"]),
+    ("ember", &["jq", "bat"]),
 ];
 /// The system receipt schema the release under test writes (`SCHEMA_VERSION` in
 /// tools/recipe/src/system.rs).
@@ -110,7 +109,8 @@ struct ToBase {
     support_end: Option<String>,
     /// The kernel versions it has modules for (`usr/lib/modules/<version>/`).
     kernels: BTreeSet<String>,
-    /// SHA-256 of each of [`BASE_PROGRAMS`].
+    /// SHA-256 of each base program for this variant (the desktops also carry
+    /// recab-gui and updater-gui; the headless server carries recab only).
     programs: Vec<(String, String)>,
     /// SHA-256 of `etc/profile`, when the base has one.
     profile: Option<String>,
@@ -141,7 +141,12 @@ fn os_release_value(text: &str, key: &str) -> Option<String> {
 }
 
 impl ToBase {
-    fn read(release: &PreparedRelease, release_dir: &Path, work: &Path) -> Result<Self> {
+    fn read(release: &PreparedRelease, release_dir: &Path, work: &Path, has_desktop: bool) -> Result<Self> {
+        let base_programs: &[&str] = if has_desktop {
+            &["usr/bin/recab", "usr/bin/recab-gui", "usr/bin/updater-gui"]
+        } else {
+            &["usr/bin/recab"]
+        };
         let base = release_dir.join("base.tar.zst");
         let base_s = base.display().to_string();
         eprintln!("    -> Read the new base's programs, os-release and kernels ({})", base.display());
@@ -162,9 +167,9 @@ impl ToBase {
         }
         ensure!(!kernels.is_empty(), "{} has no usr/lib/modules/<version>/: the base carries the kernel's modules", base.display());
         let mut wanted: Vec<String> = Vec::new();
-        for program in BASE_PROGRAMS {
+        for program in base_programs {
             wanted.push(entry(program).with_context(|| {
-                format!("{} has no {program}; every base carries it (distro/contract BASE_TOOLS, BASE_DESKTOP_APP_FILES)", base.display())
+                format!("{} has no {program}; every base for this variant carries it (distro/contract BASE_TOOLS, BASE_DESKTOP_APP_FILES)", base.display())
             })?);
         }
         let os_release = entry("usr/lib/os-release").with_context(|| format!("{} has no usr/lib/os-release", base.display()))?;
@@ -178,7 +183,7 @@ impl ToBase {
         args.extend(wanted.iter().map(String::as_str));
         host("tar", &args)?;
         let mut programs = Vec::new();
-        for (program, member) in BASE_PROGRAMS.iter().zip(&wanted) {
+        for (program, member) in base_programs.iter().zip(&wanted) {
             programs.push(((*program).to_owned(), release_cache::sha256_file(&work.join(member))?));
         }
         let os_text = fs::read_to_string(work.join(&os_release))?;
@@ -823,12 +828,17 @@ fn update_from(
             }
         }
     }
-    let login = crate::guest::run_evidence(
-        console,
-        variant,
-        &Evidence::named("login"),
-        &[("SCENARIO_LOGIN_CONSOLE", "7"), ("SCENARIO_TEXT_CONSOLE", "1")],
-    )?;
+    let login = if variant.contract.profile.has_desktop() {
+        crate::guest::run_evidence(
+            console,
+            variant,
+            &Evidence::named("login"),
+            &[("SCENARIO_LOGIN_CONSOLE", "7"), ("SCENARIO_TEXT_CONSOLE", "1")],
+        )?
+    } else {
+        ok(console, "systemctl is-active getty@tty1", Budget::Command)?;
+        "headless text login (serial root login, getty@tty1 running)".to_owned()
+    };
 
     // A lower serial is refused; nothing newer is found.
     let lower = ReleaseChannel::start(release, &gateway, &uploads, Variation { serial: Some(to.serial - 1), ..Default::default() })?;
@@ -841,7 +851,7 @@ fn update_from(
     vm.shutdown_from_guest("poweroff")?;
     drop(channel);
     Ok(format!(
-        "{}-{} ({}) {mode}: {program}; serial {} ({}) booted kernel {kernel} with the new base's recab, recab-gui and updater-gui owned by the base; damaged base and lower serial refused; changes kept; {login}",
+        "{}-{} ({}) {mode}: {program}; serial {} ({}) booted kernel {kernel} with the new base's own tools owned by the base; damaged base and lower serial refused; changes kept; {login}",
         from.os, from.serial, from.version, to.serial, to.version
     ))
 }
@@ -855,7 +865,7 @@ pub(super) fn run(h: &Harness, to_iso: &Path, run_dir: &Path) -> Result<String> 
         format!("reading the release build {}; `cargo xtask build release {}` writes it", release_dir.display(), variant.id)
     })?;
     let froms = from_serials(h, &os_id, release.serial)?;
-    let to = ToBase::read(&release, release_dir, &run_dir.join("to-base"))?;
+    let to = ToBase::read(&release, release_dir, &run_dir.join("to-base"), variant.contract.profile.has_desktop())?;
     let mut done = Vec::new();
     for serial in froms {
         let from = release_cache::fetch(&variant.repo_root, &os_id, serial, Want { install: true, base: false })?;
