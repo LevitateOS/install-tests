@@ -27,6 +27,14 @@ use distro_contract::Variant;
 pub(super) const VGA_CONSOLE: &str = "console=tty0";
 pub(super) const SERIAL_CONSOLE: &str = "console=ttyS0,115200n8";
 
+/// A workaround run in the live system on the extracted target before
+/// recsetup, for a defect of an older published installer. The script gets
+/// the target path as `$1`.
+pub struct BeforeSetup<'a> {
+    pub what: &'a str,
+    pub script: &'a str,
+}
+
 /// What the test system needs beyond the shipped tools.
 pub struct TestSystem<'a> {
     pub mode: InstallMode,
@@ -37,6 +45,7 @@ pub struct TestSystem<'a> {
     /// `None`: no local channel at all. The live system fetches the parts from the public
     /// servers with the keys the medium ships and no override (`cold-fetch`).
     pub release_dir: Option<&'a Path>,
+    pub before_setup: Option<BeforeSetup<'a>>,
 }
 
 /// Install onto the guest's first writable disk and leave it mounted at the
@@ -77,6 +86,13 @@ pub fn install(
         ),
         Budget::Stage,
     )?;
+    if let Some(hook) = system.before_setup.as_ref() {
+        run(
+            hook.what,
+            format!("sh -c {} sh {}", shell_quote(hook.script), shell_quote(&target)),
+            Budget::Stage,
+        )?;
+    }
     // Every medium extracts the same base system; the release medium also
     // carries the default software set, which recsetup's software step below
     // installs through Recipe.

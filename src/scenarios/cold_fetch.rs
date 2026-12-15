@@ -148,6 +148,7 @@ pub(super) fn run(h: &Harness, run_dir: &Path) -> Result<String> {
         root_password: expect::root_password(variant),
         flavour: Flavour::Desktop,
         release_dir: None,
+        before_setup: None,
     };
     let listed = parts.iter().map(|(name, url)| format!("  {name}: {url}")).collect::<Vec<_>>().join("\n");
     let (target, _) = super::install::install(&mut live.remote, variant, &system).with_context(|| {

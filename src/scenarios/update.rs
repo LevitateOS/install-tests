@@ -275,11 +275,21 @@ fn install_published(h: &Harness, from: &Published, mode: InstallMode, dir: &Pat
     // A published ISO from 1.1 on is release media: no test hooks, so no SSH
     // until the harness opens it over the serial console.
     let mut live = boot_published_live(h, ScenarioId::Update, &iso, Some((&disk, &vars)))?;
+    // EmberOS 1.0's root effects fail when glib2's empty GSettings schemas
+    // directory meets glib-compile-schemas (fixed in 1.1's root-effects.rhai),
+    // so its published installer cannot finish the default server set. The
+    // workaround skips that one cache there, nothing else, so the update from
+    // the published 1.0 can still be exercised.
+    let workaround = (from.os == "emberos" && from.serial == 1).then_some(super::install::BeforeSetup {
+        what: "Work around EmberOS 1.0's empty GSettings schemas cache failure",
+        script: r#"test -f "$1/usr/lib/recipe/effects.rhai" && sed -i 's/^    gsettings_schemas(job);$/    \/\/ skipped for the update scenario: EmberOS 1.0 root effects on a server root with no GSettings schemas/' "$1/usr/lib/recipe/effects.rhai" && ! grep -q '^    gsettings_schemas(job);$' "$1/usr/lib/recipe/effects.rhai""#,
+    });
     let system = super::install::TestSystem {
         mode,
         root_password: expect::root_password(&h.variant),
         flavour: Flavour::Desktop,
         release_dir: Some(&from.dir),
+        before_setup: workaround,
     };
     let (target, _) = super::install::install(&mut live.remote, &h.variant, &system)?;
     live.remote.run("flushing installed filesystem writes", "sync", Budget::Stage.get())?;
@@ -850,8 +860,13 @@ fn update_from(
     ensure!(report["available"].is_null(), "ran `{check}` on the updated system; it reports a newer release: {report}");
     vm.shutdown_from_guest("poweroff")?;
     drop(channel);
+    let from_workaround = if from.os == "emberos" && from.serial == 1 {
+        "; installed 1.0 with the empty-GSettings-schemas workaround"
+    } else {
+        ""
+    };
     Ok(format!(
-        "{}-{} ({}) {mode}: {program}; serial {} ({}) booted kernel {kernel} with the new base's own tools owned by the base; damaged base and lower serial refused; changes kept; {login}",
+        "{}-{} ({}) {mode}: {program}; serial {} ({}) booted kernel {kernel} with the new base's own tools owned by the base; damaged base and lower serial refused; changes kept; {login}{from_workaround}",
         from.os, from.serial, from.version, to.serial, to.version
     ))
 }

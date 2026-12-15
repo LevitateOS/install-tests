@@ -946,6 +946,7 @@ fn run_installation(h: &Harness, iso: &Path, run: &mut Run) -> Result<String> {
         root_password: expect::root_password(variant),
         flavour: h.selection.flavour,
         release_dir: Some(&release_dir),
+        before_setup: None,
     };
     let driver = h.selection.driver;
     run.manifest.driver = Some(driver);
