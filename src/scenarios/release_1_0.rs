@@ -153,7 +153,9 @@ pub(super) fn group_category(variant: &Variant) -> Result<String> {
 
 /// The release this booted system runs, from its `/usr/lib/levitate/release.json`.
 pub(super) fn booted_serial(console: &mut crate::qemu::Console) -> Result<u64> {
-    let command = format!("cat {}", crate::channel::MEDIUM_RELEASE_RECORD);
+    // The JSON file ends without a newline; `echo` keeps the closing line from
+    // sharing the serial console's done-marker line.
+    let command = format!("cat {} && echo", crate::channel::MEDIUM_RELEASE_RECORD);
     let record = json(&command, &ok(console, &command, Budget::Command)?)?;
     record["serial"]
         .as_u64()

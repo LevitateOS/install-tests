@@ -50,9 +50,14 @@ impl Budget {
             Self::Login => 30,
             Self::Command => 30,
             Self::Evidence => 120,
-            Self::Stage => 900,
+            // A release's recipe install (for example printing with its desktop-libs
+            // dependencies fetching from the mirror) can run longer than fifteen minutes on
+            // a loaded host.
+            Self::Stage => 3600,
             Self::Unmount => 300,
-            Self::Setup => 3600,
+            // A desktop install or an update applying the desktop set builds dozens of
+            // groups from their RPMs; on this host that ran past an hour.
+            Self::Setup => 10800,
             Self::Shutdown => 180,
             Self::Started => 300,
         }

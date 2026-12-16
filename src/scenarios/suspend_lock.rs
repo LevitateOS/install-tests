@@ -3,7 +3,8 @@
 //! Over the serial console, as root, `suspend-lock.sh` checks each phase; the
 //! login and lock screens are typed through the VM's keyboard the way a
 //! person does (`recqemu::libvirt::Domain::send_keys`); the suspend is
-//! `loginctl suspend` on the serial console, the wake `virsh dompmwakeup`.
+//! `systemctl suspend` on systemd (loginctl dropped the verb) or `loginctl
+//! suspend` on elogind, on the serial console, the wake `virsh dompmwakeup`.
 //! The domain advertises S3 to the guest (`<pm><suspend-to-mem
 //! enabled='yes'/>`, this scenario's `VmSpec` only). The password is masked
 //! in every log the run leaves. Design:
@@ -249,7 +250,7 @@ fn wait_domstate(vm: &mut session::Vm, want: &str, timeout: Duration) -> Result<
 /// poll after it is the check.
 fn suspend(vm: &mut session::Vm) -> Result<()> {
     let outcome = vm.console()?.exec(
-        "(sleep 3; loginctl suspend) >/dev/null 2>&1 &",
+        "(sleep 3; if command -v systemctl >/dev/null 2>&1; then systemctl suspend; else loginctl suspend; fi) >/dev/null 2>&1 &",
         Budget::Command.get(),
     )?;
     if !outcome.success() {

@@ -95,9 +95,9 @@ fn sampled_lock_holders(sys: &mut Sys) -> Result<String> {
     let seconds = Budget::Stage.get().as_secs() - 60;
     let command = format!(
         "rm -f {LINGER_HOLDERS}; : > {LINGER_HOLDERS}; end=$(($(date +%s) + {seconds})); while [ $(date +%s) -lt $end ] && [ ! -e {LINGER_RC} ]; do \
-         for p in /proc/[0-9]*; do \
-         ls -l $p/fd 2>/dev/null | grep -q {RECAB_LOCK} && echo \"${{p##*/}} $(cat $p/comm 2>/dev/null)\" >> {LINGER_HOLDERS}; \
-         done; sleep 0.25; done; sort -u {LINGER_HOLDERS} 2>/dev/null"
+         for p in /proc/[0-9]*; do for f in $p/fd/*; do \
+         if [ $f -ef {RECAB_LOCK} ]; then c=; IFS= read -r c 2>/dev/null < $p/comm; echo \"${{p##*/}} ${{c:-?}}\" >> {LINGER_HOLDERS}; break; fi; \
+         done; done; done; sort -u {LINGER_HOLDERS} 2>/dev/null"
     );
     sys.ok(&command, Budget::Stage)
 }
@@ -187,7 +187,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
 
     // 4. Nobody keeps the lock.
     let holders = sys.probe(&format!(
-        "for p in /proc/[0-9]*; do ls -l $p/fd 2>/dev/null | grep -q {RECAB_LOCK} && echo \"$p $(cat $p/comm 2>/dev/null)\"; done"
+        "for p in /proc/[0-9]*; do for f in $p/fd/*; do if [ $f -ef {RECAB_LOCK} ]; then c=; IFS= read -r c 2>/dev/null < $p/comm; echo \"${{p##*/}} ${{c:-?}}\"; break; fi; done; done"
     ))?;
     ensure!(holders.is_empty(), "after Recipe and recab copy ended, processes still hold {RECAB_LOCK} open (a leaked descriptor):\n{holders}");
     sys.sh(&format!("flock -n {RECAB_LOCK} -c true"))
@@ -238,7 +238,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     let unexpected = holders_except(&holders, &[wrapper_pid.as_str(), recipe_pid.as_str()]);
     ensure!(
         unexpected.is_empty(),
-        "while Recipe ran its build, a guest descendant other than the wrapper and Recipe held {RECAB_LOCK} open (descriptor 9 leaked across exec):\n{unexpected}"
+        "while Recipe ran its build, a guest descendant other than the wrapper and Recipe held {RECAB_LOCK} open (descriptor 9 leaked across exec; `?` means its name could not be read):\n{unexpected}"
     );
     if !wait_for(&mut sys, &format!("[ -e {LINGER_RC} ]"), 1700, Budget::Stage)? {
         let log = sys.probe(&format!("cat {LINGER_LOG} {LINGER_RC}"))?;
@@ -256,7 +256,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
         bail!("the wrapper (pid {wrapper_pid}) still runs after Recipe ended");
     }
     let holders = sys.probe(&format!(
-        "for p in /proc/[0-9]*; do ls -l $p/fd 2>/dev/null | grep -q {RECAB_LOCK} && echo \"${{p##*/}} $(cat $p/comm 2>/dev/null)\"; done"
+        "for p in /proc/[0-9]*; do for f in $p/fd/*; do if [ $f -ef {RECAB_LOCK} ]; then c=; IFS= read -r c 2>/dev/null < $p/comm; echo \"${{p##*/}} ${{c:-?}}\"; break; fi; done; done"
     ))?;
     ensure!(
         holders.is_empty(),

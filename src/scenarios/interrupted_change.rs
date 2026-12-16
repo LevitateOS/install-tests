@@ -214,7 +214,9 @@ fn cut_at<'a>(machine: &mut Machine<'a>, mut sys: Sys, point: Point) -> Result<(
         if stop_at(&mut sys, point)? {
             // Dropping the VM destroys the domain: the power is cut.
             drop(sys);
-            return Ok((machine.boot()?, before));
+            let mut next = machine.boot()?;
+            super::guest_shell::network(next.console()?)?;
+            return Ok((next, before));
         }
     }
     bail!(
@@ -306,6 +308,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     let init = machine.init();
 
     let mut sys = machine.boot()?;
+    super::guest_shell::network(sys.console()?)?;
     let nothing = sys
         .json("recipe --system --json recover 2>/dev/null")
         .context("this Recipe has no `recipe --system recover`")?;

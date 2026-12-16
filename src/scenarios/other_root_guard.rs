@@ -85,9 +85,9 @@ fn other_entries(sys: &mut Sys, os_id: &str, other: Slot) -> Result<String> {
 }
 
 /// Start `command` in its own process group, wait until the other root's
-/// normal entry is gone, give it `after` seconds of writing, then kill the
-/// group. Fails when the command ended before it could be killed.
-fn interrupt(sys: &mut Sys, os_id: &str, other: Slot, command: &str, after: u32) -> Result<()> {
+/// normal entry is gone and the command has written a few megabytes, then
+/// kill the group. Fails when the command ended before it could be killed.
+fn interrupt(sys: &mut Sys, os_id: &str, other: Slot, command: &str) -> Result<()> {
     let entry = format!(
         "{}/{}/{}",
         recpart::policy::ESP_MOUNT,
@@ -95,9 +95,13 @@ fn interrupt(sys: &mut Sys, os_id: &str, other: Slot, command: &str, after: u32)
         recab::entry_name(os_id, other)
     );
     let script = format!(
-        "setsid sh -c {} > /run/ms-interrupted.log 2>&1 & pid=$!; \
+        "set -m; {} > /run/ms-interrupted.log 2>&1 < /dev/null & pid=$!; \
          i=0; while [ -e {entry} ] && [ $i -lt 3000 ] && kill -0 $pid 2>/dev/null; do sleep 0.2; i=$((i+1)); done; \
-         sleep {after}; \
+         i=0; while kill -0 $pid 2>/dev/null; do \
+           w=$(awk '/^wchar:/{{print $2}}' /proc/$pid/io 2>/dev/null); \
+           [ -n \"$w\" ] && [ \"$w\" -ge 4194304 ] && break; \
+           i=$((i+1)); [ $i -ge 600 ] && break; sleep 0.05; \
+         done; \
          if kill -0 $pid 2>/dev/null; then kill -9 -- -$pid 2>/dev/null || kill -9 $pid; sleep 1; echo killed; else echo ended; fi",
         shell_quote(command)
     );
@@ -204,10 +208,10 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     ensure!(fresh["recreated"] == true, "recab copy --fresh did not make a new filesystem: {fresh}");
 
     // 7. Interrupted copy and update.
-    interrupt(&mut sys, &os_id, other, "recab copy --fresh --discard-changes", 3)?;
+    interrupt(&mut sys, &os_id, other, "recab copy --fresh --discard-changes")?;
     let left = other_entries(&mut sys, &os_id, other)?;
     ensure!(left.is_empty(), "after recab copy was killed mid-write, the ESP still holds entries of root {other}:\n{left}");
-    interrupt(&mut sys, &os_id, other, &format!("env {env} recab update --reinstall --discard-changes"), 5)?;
+    interrupt(&mut sys, &os_id, other, &format!("env {env} recab update --reinstall --discard-changes"))?;
     let left = other_entries(&mut sys, &os_id, other)?;
     ensure!(left.is_empty(), "after recab update was killed mid-write, the ESP still holds entries of root {other}:\n{left}");
     drop(channel);
