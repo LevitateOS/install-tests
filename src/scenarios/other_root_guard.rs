@@ -35,7 +35,6 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use recab::Slot;
-use recqemu::shell_quote;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -103,7 +102,7 @@ fn interrupt(sys: &mut Sys, os_id: &str, other: Slot, command: &str) -> Result<(
            i=$((i+1)); [ $i -ge 600 ] && break; sleep 0.05; \
          done; \
          if kill -0 $pid 2>/dev/null; then kill -9 -- -$pid 2>/dev/null || kill -9 $pid; sleep 1; echo killed; else echo ended; fi",
-        shell_quote(command)
+        command
     );
     let out = sys.ok(&script, Budget::Setup)?;
     if !out.lines().any(|l| l.trim() == "killed") {
