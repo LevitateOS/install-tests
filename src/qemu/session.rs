@@ -11,7 +11,7 @@ use crate::qemu::Console;
 use anyhow::{Context, Result};
 use distro_contract::profile::Flavour;
 use distro_contract::{ScenarioId, Variant};
-use recqemu::libvirt::{Domain, DomainSpec, SerialTarget, UefiVars, runtime_dir};
+use recqemu::libvirt::{DiskCache, Domain, DomainSpec, SerialTarget, UefiVars, runtime_dir};
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -70,6 +70,10 @@ pub struct VmSpec<'a> {
     /// Advertise S3 suspend-to-RAM to the guest (the scenario suspends the
     /// domain with `loginctl suspend` and wakes it with `dompmwakeup`).
     pub suspend_to_mem: bool,
+    /// How the writable disks' flushes reach the host. The harness's disks are
+    /// thrown away after the run (`Throwaway`); a VM a person keeps
+    /// (`interactive`) uses `Default`.
+    pub disk_cache: DiskCache,
     /// Explicit fresh transcript, retained by a multi-boot scenario's run.
     pub serial_log: Option<&'a Path>,
 }
@@ -92,6 +96,7 @@ impl<'a> VmSpec<'a> {
             injection: None,
             serial: Serial::Harness,
             suspend_to_mem: false,
+            disk_cache: DiskCache::Throwaway,
             serial_log: None,
         }
     }
@@ -221,6 +226,7 @@ pub fn spawn(spec: VmSpec<'_>) -> Result<Vm> {
             .iter()
             .map(|disk| absolute(disk))
             .collect::<Result<_>>()?,
+        disk_cache: spec.disk_cache,
         boot_iso: spec.iso.map(absolute).transpose()?,
         extra_cdroms,
         ssh_forward: ssh_port,

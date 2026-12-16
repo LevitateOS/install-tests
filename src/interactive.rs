@@ -6,6 +6,7 @@ use crate::qemu::wait_live_boot;
 use crate::scenarios::{self, Harness, RunOptions, ScenarioId};
 use anyhow::{Context, Result, bail};
 use distro_contract::runs;
+use recqemu::libvirt::DiskCache;
 use std::path::Path;
 use std::process::Command;
 
@@ -77,6 +78,7 @@ pub fn open(
                 _ => Ssh::None,
             },
             serial,
+            disk_cache: DiskCache::Default,
             ..VmSpec::new(variant, scenario)
         })?
     } else {
@@ -97,6 +99,7 @@ pub fn open(
             flavour: install.flavour,
             vars: Vars::Existing(&vars),
             serial,
+            disk_cache: DiskCache::Default,
             ..VmSpec::new(variant, scenario)
         })?
     };
