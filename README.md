@@ -51,8 +51,12 @@ software set, a base install has none). Live-only scenarios retain their own
 named product. A wrong explicit run fails rather than substituting the newest
 product or another flavour. Old install records without a flavour establish base only.
 
-Selected ISO bytes, run records and install disk/firmware
-identity participate in result reuse. Status rechecks the same recorded paths,
+A pass is reused when the newest finished run of the same scenario, mode,
+flavour and driver passed with the same fingerprint; a newer failure of that
+combination means it runs again. The fingerprint covers the selected ISO bytes,
+run records, install disk/firmware identity and the harness sources, except
+source files that only other scenarios use (`src/private_sources.rs` works out
+which). An `install` is reused only while its disk is the one it left. Status rechecks the same recorded paths,
 including explicit historical artifacts. Preflight checks the selected release's
 own canonical payload hashes and kernel/module binding; it does not substitute
 the checkout's current kernel for a selected historical baseline. No input

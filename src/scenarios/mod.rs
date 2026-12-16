@@ -47,6 +47,7 @@ use crate::budget::Budget;
 use crate::expect::{self, Evidence};
 use crate::guest;
 use crate::preflight::require_preflight;
+use crate::private_sources::private_files;
 use crate::qemu::session::{self, Ssh, Vars, VmSpec};
 use crate::release_cache;
 use crate::qemu::{Console, wait_installed_boot, wait_live_boot};
@@ -57,6 +58,7 @@ use distro_contract::runs::{self, InstallDriver, Run, RunManifest, RunRef, RunSt
 use distro_contract::{Missing, ProductId, Variant, profile::Flavour};
 use recqemu::Guest;
 use recshuttle::{Login, Remote};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -66,8 +68,16 @@ pub use recpart::InstallMode;
 /// The install run's disk and UEFI variable store, in its run directory.
 pub(super) const INSTALL_DISK_FILENAME: &str = "disk.qcow2";
 pub(super) const INSTALL_OVMF_VARS_FILENAME: &str = "ovmf-vars.fd";
-/// The harness's own sources: a change to any of them reruns cached results.
+/// What [`install_identity`] said when the install ended, in its run directory.
+const INSTALL_IDENTITY_FILENAME: &str = "install-identity";
+/// In the directory of a passing run, naming a newer run with the same mode, flavour and driver
+/// that failed: retention may remove that run's record first, and the pass must not count again.
+const SUPERSEDED_FILENAME: &str = "failed-since";
+/// The harness's own sources: a change to any of them reruns cached results, except a scenario
+/// source only another scenario runs (`crate::private_sources`). The scripts are all shared:
+/// what each scenario runs is chosen by name at run time.
 const HARNESS_SOURCES: &[&str] = &[
+    "testing/install-tests/Cargo.toml",
     "testing/install-tests/src",
     "testing/install-tests/test-scripts",
     "tools/recqemu/src",
@@ -108,8 +118,13 @@ struct Inputs {
     flavour: Flavour,
     /// `--from-release`, which decides what `update` installs.
     from_release: Option<u64>,
+    /// Without `--from-release`, `update` also updates from the release the public channel
+    /// names, which changes without this checkout changing.
+    channel_serial: Option<u64>,
     /// `--driver`, which decides how `install` installs.
     driver: InstallDriver,
+    /// The run's own extra injection lines.
+    injection: Vec<String>,
 }
 
 impl Inputs {
@@ -133,10 +148,19 @@ impl Inputs {
         // A scenario that installs the published 1.0 itself takes one only when it is named.
         let takes_install = input.install_run
             || (scenario.installs_published_1_0() && options.install_run.is_some());
+        let channel_serial = (scenario == ScenarioId::Update && options.from_release.is_none())
+            .then(|| {
+                let os_id = load_variant(repo, distro_id)?.contract.identity.os_id;
+                release_cache::channel_serial(repo, &os_id)
+                    .with_context(|| format!("reading the public channel of {os_id}; --from-release {os_id}-<serial> updates from one published release without it"))
+            })
+            .transpose()?;
         Ok(Self {
             flavour,
             from_release: options.from_release,
+            channel_serial,
             driver: options.driver,
+            injection: options.injection.clone(),
             iso,
             install: takes_install
                 .then(|| resolve_install_selected(repo, distro_id, options, scenario.needs_ui_driver()))
@@ -172,7 +196,8 @@ fn load_variant(repo: &Path, distro_id: &str) -> Result<Variant> {
     Ok(distro_contract::load(repo, distro_id)?)
 }
 
-/// The newest finished run of `scenario`: its record, or why it cannot be read.
+/// The newest finished run of `scenario`, whatever its mode, flavour and driver: its record, or
+/// why it cannot be read. `status` shows it; [`reusable_run`] decides what need not run again.
 fn latest_result(
     variant: &Variant,
     scenario: ScenarioId,
@@ -182,6 +207,94 @@ fn latest_result(
         .into_iter()
         .map(|run| run.manifest)
         .find(|manifest| !matches!(manifest, Ok(m) if m.status == RunStatus::Building)))
+}
+
+/// Whether `run` ran `scenario` with this mode and these inputs' flavour and driver.
+fn same_combination(run: &RunManifest, scenario: ScenarioId, inputs: &Inputs, mode: InstallMode) -> bool {
+    run.install_mode.as_deref() == Some(mode.to_string().as_str())
+        && run.flavour == Some(inputs.flavour)
+        && (scenario != ScenarioId::Install
+            || match run.driver {
+                Some(driver) => driver == inputs.driver,
+                // Records from before the field are the tools'. An install that failed early
+                // did not record its driver until 2026-12: it counts against both.
+                None => run.status == RunStatus::Failed || inputs.driver == InstallDriver::Tools,
+            })
+}
+
+/// The run directory of the newest finished run of `scenario` with this mode, flavour and
+/// driver, when it passed for the same inputs and nothing it left for other scenarios changed.
+/// `None` runs the scenario again: a newer failure wins over an older pass, and so does a record
+/// that cannot be read, since it may be one.
+fn reusable_run(
+    h: &Harness,
+    scenario: ScenarioId,
+    inputs: &Inputs,
+    fingerprint: &str,
+) -> Result<Option<PathBuf>> {
+    let variant = &h.variant;
+    let dir = runs::scenario_dir(&variant.repo_root, &variant.id, scenario);
+    for run in runs::list(&dir)? {
+        let Ok(last) = run.manifest else { return Ok(None) };
+        if last.status == RunStatus::Building || !same_combination(&last, scenario, inputs, h.install_mode) {
+            continue;
+        }
+        if last.status != RunStatus::Success
+            || last.fingerprint.as_deref() != Some(fingerprint)
+            || run.dir.join(SUPERSEDED_FILENAME).exists()
+        {
+            return Ok(None);
+        }
+        if scenario == ScenarioId::Install {
+            // The scenarios after it boot its disk: the disk must be there as the install left
+            // it, and be the one they take.
+            let left = fs::read_to_string(run.dir.join(INSTALL_IDENTITY_FILENAME)).ok();
+            if left.is_none() || left != install_identity(&run.dir).ok() {
+                eprintln!("{} passed before, but its disk is gone or changed.", scenario.title());
+                return Ok(None);
+            }
+            let options = RunOptions { install_run: None, ..h.selection.clone() };
+            let taken = resolve_install_selected(&variant.repo_root, &variant.id, &options, false);
+            if !taken.is_ok_and(|install| install.run.run_id == last.run_id) {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(run.dir));
+    }
+    Ok(None)
+}
+
+/// Mark the older passes with the combination of `failed`, a run that is about to be recorded
+/// as failed ([`SUPERSEDED_FILENAME`]).
+fn supersede_passes(h: &Harness, scenario: ScenarioId, inputs: &Inputs, failed: &Run) -> Result<()> {
+    let dir = runs::scenario_dir(&h.variant.repo_root, &h.variant.id, scenario);
+    for run in runs::list(&dir)? {
+        let passed = run.manifest.is_ok_and(|m| {
+            m.status == RunStatus::Success && same_combination(&m, scenario, inputs, h.install_mode)
+        });
+        if passed && run.dir != failed.dir {
+            let mark = run.dir.join(SUPERSEDED_FILENAME);
+            fs::write(&mark, &failed.manifest.run_id).with_context(|| format!("writing '{}'", mark.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The disk and the UEFI variables in an install run's directory. Scenarios boot the disk
+/// through overlays, so it never changes after the install.
+fn install_identity(run_dir: &Path) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let disk = run_dir.join(INSTALL_DISK_FILENAME);
+    let m = fs::metadata(&disk).with_context(|| format!("reading '{}'", disk.display()))?;
+    Ok(format!(
+        "install-disk:{}:{}:{}:{}:{};install-firmware:{}",
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        artifact_digest(&run_dir.join(INSTALL_OVMF_VARS_FILENAME))?
+    ))
 }
 
 /// How `run` runs the scenarios.
@@ -226,11 +339,11 @@ impl Default for RunOptions {
 /// What became of one scenario.
 #[derive(Debug)]
 pub enum Outcome {
-    /// It ran and passed: what it proved.
-    Passed(String),
-    /// A passing run for the same inputs exists.
-    Cached,
-    /// It ran and failed, or could not start.
+    /// It ran and passed: what it proved, and its run directory.
+    Passed { evidence: String, run: PathBuf },
+    /// A passing run for the same inputs exists: its directory.
+    Cached { run: PathBuf },
+    /// It ran and failed, or could not start. The error holds a [`FailedRun`] when it ran.
     Failed(anyhow::Error),
     /// An input it needs does not exist.
     Missing(Missing),
@@ -253,6 +366,19 @@ impl std::fmt::Display for Skipped {
 }
 
 impl std::error::Error for Skipped {}
+
+/// In the error of a scenario that ran and failed: the run it left.
+#[derive(Debug, Clone)]
+pub struct FailedRun {
+    what: String,
+    pub dir: PathBuf,
+}
+
+impl std::fmt::Display for FailedRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.what)
+    }
+}
 
 /// The login screen's program: the login scenario runs only where it exists.
 const RECLOGIND: &str = "/usr/bin/reclogind";
@@ -357,8 +483,7 @@ pub fn run(
             Outcome::NotRun("needs a passing install, and install failed in this run".to_string())
         } else {
             match run_one(&harness, scenario, options.force) {
-                Ok(Some(evidence)) => Outcome::Passed(evidence),
-                Ok(None) => Outcome::Cached,
+                Ok(outcome) => outcome,
                 Err(err) => match (err.downcast_ref::<Missing>(), err.downcast_ref::<Skipped>()) {
                     (Some(missing), _) => Outcome::Missing(missing.clone()),
                     (None, Some(skipped)) => Outcome::Skipped(skipped.0.clone()),
@@ -367,7 +492,7 @@ pub fn run(
             }
         };
         if scenario == ScenarioId::Install
-            && !matches!(outcome, Outcome::Passed(_) | Outcome::Cached)
+            && !matches!(outcome, Outcome::Passed { .. } | Outcome::Cached { .. })
         {
             install_failed = true;
         }
@@ -376,9 +501,9 @@ pub fn run(
     Ok(outcomes)
 }
 
-/// Run one scenario; `None` when a passing run for the same inputs exists
-/// and `force` is not set. A failure is the error, with its cause.
-fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<String>> {
+/// Run one scenario, unless a passing run for the same inputs exists
+/// ([`reusable_run`]) and `force` is not set. A failure is the error, with its cause.
+fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Outcome> {
     let variant = &h.variant;
     let repo = variant.repo_root.as_path();
     let distro_id = variant.id.as_str();
@@ -418,22 +543,19 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
     }
     let fingerprint = scenario_input_fingerprint(variant, scenario, &inputs, h.install_mode)?;
 
-    // The public servers change without the checkout changing: a pass of cold-fetch says
-    // nothing about the next day.
-    let force = force || scenario == ScenarioId::ColdFetch;
+    // The public servers change without the checkout changing: a pass of cold-fetch, or of
+    // group-mirror-fallback, says nothing about the next day.
+    let force = force || matches!(scenario, ScenarioId::ColdFetch | ScenarioId::GroupMirrorFallback);
     if force {
         eprintln!("Forcing {} rerun.", scenario.title());
-    } else if let Some(Ok(last)) = latest_result(variant, scenario)? {
-        if last.status == RunStatus::Success
-            && last.fingerprint.as_deref() == Some(fingerprint.as_str())
-        {
-            eprintln!(
-                "{} {} already passed (rerun with --force).",
-                "[SKIP]".green(),
-                scenario.title()
-            );
-            return Ok(None);
-        }
+    } else if let Some(run) = reusable_run(h, scenario, &inputs, &fingerprint)? {
+        eprintln!(
+            "{} {} already passed in {} (rerun with --force).",
+            "[SKIP]".green(),
+            scenario.title(),
+            run.display()
+        );
+        return Ok(Outcome::Cached { run });
     }
 
     eprintln!("{} {}", ">>".cyan(), scenario.title());
@@ -449,6 +571,9 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
         .as_ref()
         .map(|r| r.disk_path.parent().unwrap().to_path_buf());
     run.manifest.install_mode = Some(h.install_mode.to_string());
+    if scenario == ScenarioId::Install {
+        run.manifest.driver = Some(inputs.driver);
+    }
     run.manifest.fingerprint = Some(fingerprint);
     run.save()?;
 
@@ -567,12 +692,26 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
                     .context("input fingerprint missing")?,
             "scenario inputs changed while it was running"
         );
+        if scenario == ScenarioId::Install {
+            // The VM's flushes stop at the host's page cache (`DiskCache::Throwaway`): write the
+            // disk out, or a host crash could leave other content with the same size and time.
+            let disk = run.dir.join(INSTALL_DISK_FILENAME);
+            fs::File::open(&disk)
+                .and_then(|file| file.sync_all())
+                .with_context(|| format!("writing '{}' out", disk.display()))?;
+            fs::write(run.dir.join(INSTALL_IDENTITY_FILENAME), install_identity(&run.dir)?)?;
+        }
         Ok(evidence)
     });
+    let superseded = match &result {
+        Ok(_) => Ok(()),
+        Err(_) => supersede_passes(h, scenario, &inputs, &run),
+    };
     run.manifest.evidence = Some(match &result {
         Ok(evidence) => evidence.clone(),
         Err(err) => format!("FAIL: {err:#}"),
     });
+    let run_dir = run.dir.clone();
     let recorded = run
         .finish(result.is_ok())
         .with_context(|| format!("recording the {scenario} run for {distro_id}"))
@@ -584,7 +723,8 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
                 &dir,
                 runs::SCENARIO_RETENTION,
             )?)
-        });
+        })
+        .and(superseded);
     match result {
         Ok(evidence) => {
             recorded?;
@@ -594,11 +734,14 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
                 scenario.title(),
                 evidence
             );
-            Ok(Some(evidence))
+            Ok(Outcome::Passed { evidence, run: run_dir })
         }
         Err(e) => {
             print_failure(scenario, &e);
-            let e = e.context(format!("scenario {scenario} failed for {distro_id}"));
+            let e = e.context(FailedRun {
+                what: format!("scenario {scenario} failed for {distro_id}"),
+                dir: run_dir,
+            });
             Err(match recorded {
                 Ok(()) => e,
                 Err(record) => e.context(format!("and its run record failed: {record:#}")),
@@ -953,8 +1096,6 @@ fn run_installation(h: &Harness, iso: &Path, run: &mut Run) -> Result<String> {
         before_setup: None,
     };
     let driver = h.selection.driver;
-    run.manifest.driver = Some(driver);
-    run.save()?;
     let (target, steps) = match driver {
         InstallDriver::Tools => install::install(&mut live.remote, variant, &system)?,
         InstallDriver::Ui => install::install_ui(&mut live.remote, variant, &system, &run.dir)?,
@@ -1396,8 +1537,9 @@ pub(crate) fn resolve_install_selected(
 
 /// What a passing run depends on: the runs its inputs come from, the
 /// variant's contract, and the harness's own sources (its derived
-/// expectations, guest-side scripts, and the VM and SSH crates it drives),
-/// so a change to any of them reruns it.
+/// expectations, guest-side scripts, and the VM and SSH crates it drives)
+/// but for the files only another scenario runs, so a change to any of them
+/// reruns it.
 fn scenario_input_fingerprint(
     variant: &Variant,
     scenario: ScenarioId,
@@ -1413,10 +1555,17 @@ fn scenario_input_fingerprint(
         .iter()
         .map(|dir| variant.repo_root.join(dir))
         .collect();
-    parts.push(format!("harness:{:016x}", content_hash(&sources)?));
+    // Private to a scenario that is not this one: this one cannot reach the file.
+    let name = format!("{scenario:?}");
+    let others: BTreeSet<PathBuf> = private_files(&variant.repo_root)?
+        .into_iter()
+        .filter(|(_, owners)| !owners.contains(&name))
+        .map(|(path, _)| path)
+        .collect();
+    parts.push(format!("harness:{:016x}", content_hash(&sources, &others)?));
     parts.push(format!(
         "contract:{:016x}",
-        content_hash(std::slice::from_ref(&variant.manifest))?
+        content_hash(std::slice::from_ref(&variant.manifest), &BTreeSet::new())?
     ));
     parts.push(format!("mode:{mode}"));
     if scenario == ScenarioId::Install && inputs.driver == InstallDriver::Ui {
@@ -1424,7 +1573,10 @@ fn scenario_input_fingerprint(
     }
     parts.push(format!("scenario:{scenario};flavour:{}", inputs.flavour));
     if scenario == ScenarioId::Update {
-        parts.push(format!("from-release:{:?}", inputs.from_release));
+        parts.push(format!("from-release:{:?};channel:{:?}", inputs.from_release, inputs.channel_serial));
+    }
+    if !inputs.injection.is_empty() {
+        parts.push(format!("injection:{:?}", inputs.injection));
     }
     if scenario.installs_published_1_0() && inputs.install.is_none() {
         // The signed manifest names the SHA-256 of every file the scenario installs from; the
@@ -1444,7 +1596,7 @@ fn scenario_input_fingerprint(
         let recupdate = variant.repo_root.join("tools/recupdate");
         parts.push(format!(
             "recupdate-source:{:016x}",
-            content_hash(&[recupdate.join("src"), recupdate.join("Cargo.toml")])?
+            content_hash(&[recupdate.join("src"), recupdate.join("Cargo.toml")], &BTreeSet::new())?
         ));
         let binary = channel_recupdate_bin(&variant.repo_root);
         if binary.is_file() {
@@ -1474,29 +1626,11 @@ fn scenario_input_fingerprint(
         parts.push(format!("iso:{}", artifact_digest(&iso.iso)?));
     }
     if let Some(install) = &inputs.install {
-        use std::os::unix::fs::MetadataExt;
-        let m = fs::metadata(&install.disk_path)?;
-        parts.push(format!(
-            "install-disk:{}:{}:{}:{}:{}",
-            m.dev(),
-            m.ino(),
-            m.len(),
-            m.mtime(),
-            m.mtime_nsec()
-        ));
+        let run_dir = install.disk_path.parent().unwrap();
+        parts.push(install_identity(run_dir)?);
         parts.push(format!(
             "install-manifest:{}",
-            artifact_digest(
-                &install
-                    .disk_path
-                    .parent()
-                    .unwrap()
-                    .join("run-manifest.json")
-            )?
-        ));
-        parts.push(format!(
-            "install-firmware:{}",
-            artifact_digest(&install.ovmf_vars_path)?
+            artifact_digest(&run_dir.join("run-manifest.json"))?
         ));
     }
     Ok(parts.join(";"))
@@ -1539,8 +1673,8 @@ fn artifact_digest(path: &Path) -> Result<String> {
     Ok(digest)
 }
 
-/// A hash of the names and contents of the files at or under `paths`.
-fn content_hash(paths: &[PathBuf]) -> Result<u64> {
+/// A hash of the names and contents of the files at or under `paths`, but for those in `skip`.
+fn content_hash(paths: &[PathBuf], skip: &BTreeSet<PathBuf>) -> Result<u64> {
     use std::hash::{Hash, Hasher};
     let mut files = Vec::new();
     let mut pending = paths.to_vec();
@@ -1551,7 +1685,7 @@ fn content_hash(paths: &[PathBuf]) -> Result<u64> {
             {
                 pending.push(entry?.path());
             }
-        } else {
+        } else if !skip.contains(&path) {
             files.push(path);
         }
     }
