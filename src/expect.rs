@@ -129,6 +129,7 @@ impl Evidence {
             | ScenarioId::SettingsFallback
             | ScenarioId::OtherRootGuard
             | ScenarioId::MachineStateMutable
+            | ScenarioId::MutableUpdate
             | ScenarioId::InterruptedChange
             | ScenarioId::ReleaseMedia
             | ScenarioId::BusyboxReproducible

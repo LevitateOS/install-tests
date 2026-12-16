@@ -22,6 +22,7 @@ mod late_update;
 mod machine_state;
 mod machine_state_1_0;
 mod machine_state_update;
+mod mutable_update;
 mod other_root;
 mod other_root_guard;
 mod release_1_0;
@@ -499,6 +500,9 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Option<Stri
             }
             ScenarioId::MachineStateMutable => {
                 settings_mutable::run(h, inputs.install(scenario)?, &run.dir)
+            }
+            ScenarioId::MutableUpdate => {
+                mutable_update::run(h, inputs.install(scenario)?, inputs.iso(scenario)?, &run.dir)
             }
             ScenarioId::InterruptedChange => {
                 interrupted_change::run(h, inputs.install(scenario)?, inputs.iso(scenario)?, &run.dir)
@@ -1753,6 +1757,12 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "Recipe did not add the release's system account to the running /etc and the root's own files",
             "recab update did not save before-<serial>, or printed no hidden_settings event",
             "the initramfs did not apply the restore or reset line in /var/lib/recab/etc/requests",
+        ],
+        ScenarioId::MutableUpdate => &[
+            "recupdate apply failed or printed a failed event: its own output is in the error; the channel is the run's throwaway key and local address",
+            "the ESP is mounted read-only at /boot or the EFI variables cannot be written, so the new entry could not become the default",
+            "Recipe did not keep the user's edited /etc file or did not write the release's version beside it as <file>.recipe-new",
+            "the new entry is not the one systemd-boot started (LoaderEntrySelected), or loader.conf and LoaderEntryDefault disagree",
         ],
         ScenarioId::MachineState10 => &[
             "the published 1.0 could not be downloaded from GitHub, or its installer failed on this host (the from-1.0 folder of the run)",

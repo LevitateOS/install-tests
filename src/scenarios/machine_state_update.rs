@@ -90,11 +90,11 @@ const BASE_RELEASE_RECORD: &str = "usr/lib/levitate/release.json";
 /// The shipped `/etc` files the next release may change, in order of choice.
 const CHANGEABLE: [&str; 5] = ["etc/protocols", "etc/services", "etc/inputrc", "etc/motd", "etc/shells"];
 /// The system account the next release adds.
-const ACCOUNT: &str = "msacct";
+pub(super) const ACCOUNT: &str = "msacct";
 /// The file the next release ships owned by that account.
-const OWNED: &str = "usr/share/machine-state/owned";
+pub(super) const OWNED: &str = "usr/share/machine-state/owned";
 /// The setting saved between `recab update` and the restart.
-const LATE: &str = "/etc/machine-state-late";
+pub(super) const LATE: &str = "/etc/machine-state-late";
 
 /// The account race's files in the guest (step 2).
 const RACE_DIR: &str = "/run/ms-race";
@@ -360,13 +360,13 @@ pub(super) fn json_lines(output: &str) -> Vec<Value> {
 }
 
 /// The next release, made from the build as the module comment says.
-struct NextRelease {
-    serial: u64,
-    served: ServedRelease,
-    untouched: String,
-    edited: String,
-    account_id: u32,
-    marker: String,
+pub(super) struct NextRelease {
+    pub serial: u64,
+    pub served: ServedRelease,
+    pub untouched: String,
+    pub edited: String,
+    pub account_id: u32,
+    pub marker: String,
 }
 
 /// The ids a passwd or group text uses.
@@ -376,7 +376,7 @@ fn ids(text: &str) -> BTreeSet<u32> {
         .collect()
 }
 
-fn prepare_next(h: &Harness, iso: &Path, run_dir: &Path, serial: u64) -> Result<NextRelease> {
+pub(super) fn prepare_next(h: &Harness, iso: &Path, run_dir: &Path, serial: u64) -> Result<NextRelease> {
     let (dir, mut manifest) = read_build(h, iso)?;
     manifest["serial"] = json!(serial);
     let mut files = build_files(&dir, &manifest)?;
