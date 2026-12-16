@@ -79,8 +79,8 @@ use crate::release_channel::{PreparedRelease, ReleaseChannel, Variation};
 /// Catalog programs a person may add, per OS; the first one not in the default set that
 /// installs is used. Each package's program has the package's name.
 const CATALOG_CANDIDATES: &[(&str, &[&str])] = &[
-    ("levitate", &["kcalc", "kwrite"]),
-    ("acorn", &["qps", "screengrab", "qalculate-qt", "mousepad", "lximage-qt"]),
+    ("levitate", &["jq", "bat"]),
+    ("acorn", &["qps", "screengrab", "qalculate-qt", "mousepad", "lximage-qt", "jq", "bat"]),
     ("ember", &["jq", "bat"]),
 ];
 /// The system receipt schema the release under test writes (`SCHEMA_VERSION` in
