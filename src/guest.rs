@@ -34,7 +34,7 @@ pub fn run(guest: &mut dyn Guest, what: &str, command: &str, budget: Budget) -> 
 /// transport carries. A chunk is measured quoted twice (once for `printf`,
 /// once more by the serial protocol's `eval` wrapper, where a `'` becomes 13
 /// characters), so a command never exceeds `max_command_len`.
-fn write_file(guest: &mut dyn Guest, content: &str, dest: &str) -> Result<()> {
+pub(crate) fn write_file(guest: &mut dyn Guest, content: &str, dest: &str) -> Result<()> {
     let dest_q = shell_quote(dest);
     run(guest, "preparing a guest file", &format!("mkdir -p \"$(dirname {dest_q})\" && : > {dest_q}"), Budget::Command)?;
     let room = guest.max_command_len().saturating_sub(4 * dest_q.len() + 64);

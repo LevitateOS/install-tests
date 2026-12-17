@@ -237,6 +237,25 @@ cargo xtask test release-1.0-cache-workaround acorn --flavour desktop --mode ab 
 cargo xtask test late-update-from-1.0 acorn --flavour desktop --mode ab --install-run <that install run>
 ```
 
+## The MCP server's scenarios
+
+Five scenarios play the owner's morning with recmcp: an agent program is
+installed, knows the system by itself, changes it, and that holds after a
+restart. Each file says its steps at the top.
+
+- `recmcp-morning`, `recmcp-one-root`, `recmcp-limits` and `recmcp-events`
+  speak MCP themselves (`src/scenarios/mcp.rs`), over the command line the agent
+  program, or the image, has on record. What recmcp answers is never enough: it
+  is laid beside files, `recab status`, units and the journal, and a refusal
+  beside a picture of the system before and after. The whole exchange is
+  `mcp.log` in the run folder.
+- `recmcp-agent` asks the real OpenCode with a real model and reads the recorded
+  session: the first tool it called, and whether the answer is right. The key is
+  the one line of `~/.config/levitate-test/opencode.key` on the host (mode 600). It
+  goes into the VM over the standard input of the one command that starts
+  OpenCode; the disk is thrown away, and a run that left the key anywhere fails.
+  Without the file the scenario is not run, which is no pass.
+
 ## The busybox scenario
 
 `busybox-reproducible` (`src/scenarios/busybox_reproducible.rs`) boots no VM.

@@ -22,9 +22,15 @@ mod late_update;
 mod machine_state;
 mod machine_state_1_0;
 mod machine_state_update;
+mod mcp;
 mod mutable_update;
 mod other_root;
 mod other_root_guard;
+mod recmcp_agent;
+mod recmcp_events;
+mod recmcp_limits;
+mod recmcp_morning;
+mod recmcp_one_root;
 mod release_1_0;
 mod release_media;
 mod settings_fallback;
@@ -347,7 +353,8 @@ pub enum Outcome {
     Failed(anyhow::Error),
     /// An input it needs does not exist.
     Missing(Missing),
-    /// It did not run because a scenario it consumes failed in this run.
+    /// It did not run because a scenario it consumes failed in this run, or
+    /// because the host lacks what it needs ([`NotRunHere`]). Never a pass.
     NotRun(String),
     /// It does not apply to its input (login on a system without reclogin):
     /// why. Not a pass and not a failure; no run is recorded.
@@ -366,6 +373,20 @@ impl std::fmt::Display for Skipped {
 }
 
 impl std::error::Error for Skipped {}
+
+/// The error a scenario returns when the host lacks something a person must
+/// bring (recmcp-agent without its key): what. `run` turns it into
+/// [`Outcome::NotRun`], which fails the call and the gate; no run is recorded.
+#[derive(Debug, Clone)]
+pub struct NotRunHere(pub String);
+
+impl std::fmt::Display for NotRunHere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotRunHere {}
 
 /// In the error of a scenario that ran and failed: the run it left.
 #[derive(Debug, Clone)]
@@ -484,11 +505,17 @@ pub fn run(
         } else {
             match run_one(&harness, scenario, options.force) {
                 Ok(outcome) => outcome,
-                Err(err) => match (err.downcast_ref::<Missing>(), err.downcast_ref::<Skipped>()) {
-                    (Some(missing), _) => Outcome::Missing(missing.clone()),
-                    (None, Some(skipped)) => Outcome::Skipped(skipped.0.clone()),
-                    (None, None) => Outcome::Failed(err),
-                },
+                Err(err) => {
+                    if let Some(missing) = err.downcast_ref::<Missing>() {
+                        Outcome::Missing(missing.clone())
+                    } else if let Some(skipped) = err.downcast_ref::<Skipped>() {
+                        Outcome::Skipped(skipped.0.clone())
+                    } else if let Some(not_run) = err.downcast_ref::<NotRunHere>() {
+                        Outcome::NotRun(not_run.0.clone())
+                    } else {
+                        Outcome::Failed(err)
+                    }
+                }
             }
         };
         if scenario == ScenarioId::Install
@@ -526,7 +553,16 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Outcome> {
     // release medium's default set is server groups, installed through
     // Recipe exactly like a desktop flavour's, but nothing graphical runs.
     if !variant.contract.profile.has_desktop()
-        && matches!(scenario, ScenarioId::Login | ScenarioId::Session | ScenarioId::GuestSession | ScenarioId::SuspendLock)
+        && matches!(
+            scenario,
+            ScenarioId::Login
+                | ScenarioId::Session
+                | ScenarioId::GuestSession
+                | ScenarioId::SuspendLock
+                | ScenarioId::RecmcpMorning
+                | ScenarioId::RecmcpLimits
+                | ScenarioId::RecmcpAgent
+        )
     {
         let why = format!(
             "{} checks a desktop login session; {} is headless (no desktop, no login screen)",
@@ -670,6 +706,11 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Outcome> {
             ScenarioId::GuestSession => guest_session::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::Session => desktop_session::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::SuspendLock => suspend_lock::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::RecmcpMorning => recmcp_morning::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::RecmcpOneRoot => recmcp_one_root::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::RecmcpLimits => recmcp_limits::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::RecmcpEvents => recmcp_events::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::RecmcpAgent => recmcp_agent::run(h, inputs.install(scenario)?, &run.dir),
         }
     })();
 
@@ -680,6 +721,14 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Outcome> {
         fs::remove_dir_all(&dir).with_context(|| format!("removing the skipped run '{}'", dir.display()))?;
         eprintln!("{} {}: {skipped}", "[SKIP]".yellow(), scenario.title());
         return Err(skipped.into());
+    }
+    // The same for one the host cannot run; that it did not run is an error.
+    if let Some(not_run) = result.as_ref().err().and_then(|e| e.downcast_ref::<NotRunHere>()).cloned() {
+        let dir = run.dir.clone();
+        drop(run);
+        fs::remove_dir_all(&dir).with_context(|| format!("removing the run '{}' that did not start", dir.display()))?;
+        eprintln!("{} {}: {not_run}", "[NOT RUN]".red(), scenario.title());
+        return Err(not_run.into());
     }
 
     let result = result.and_then(|evidence| {
@@ -2054,6 +2103,27 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "Recipe did not call recab other-check and other-written around its writes",
             "recab update did not compare the channel's serial before step 1",
             "the guest has no route to the internet for the Recipe installs (its default gateway, DNS)",
+        ],
+        ScenarioId::RecmcpMorning => &[
+            "the user unit recmcp-connect.path is not enabled, or does not watch where the program appeared",
+            "a program's own list command says something else than it did when this was written",
+            "the guest has no route to the internet for the programs' downloads",
+            "mcp.log in the run folder has every request and answer",
+        ],
+        ScenarioId::RecmcpOneRoot | ScenarioId::RecmcpLimits => &[
+            "recmcp allows or refuses something else than docs/full-systems.md in tools/recmcp says",
+            "a refusal names another command than the person needs, or more than one",
+            "mcp.log in the run folder has every request and answer",
+        ],
+        ScenarioId::RecmcpEvents => &[
+            "the account cannot read the system's journal",
+            "recab says what became of a root in other words than recmcp reads",
+            "mcp.log in the run folder has every request and answer",
+        ],
+        ScenarioId::RecmcpAgent => &[
+            "the model looked around by itself first: improve recmcp's instructions or its tool descriptions, never the question",
+            "the key is not valid any more, or the guest has no route to the internet",
+            "the sessions are kept in the run folder",
         ],
     }
 }

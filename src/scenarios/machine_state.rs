@@ -413,6 +413,15 @@ impl Sys {
         self.vm.shutdown_from_guest("poweroff")
     }
 
+    /// Something in the guest restarts it: wait for that.
+    pub fn restarts_by_itself(mut self) -> Result<()> {
+        self.vm.wait_for_exit(Budget::Shutdown.get())
+    }
+
+    pub fn vm(&mut self) -> &mut session::Vm {
+        &mut self.vm
+    }
+
     /// The shutdown check: this boot's initramfs ran `e2fsck -p` on `/var`,
     /// which found it clean and replayed no journal. A system without a
     /// separate `/var` (a mutable install) has nothing to check. When

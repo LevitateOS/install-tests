@@ -146,6 +146,11 @@ impl Evidence {
             | ScenarioId::BootOtherNoEfivars
             | ScenarioId::EspPrivate
             | ScenarioId::GuestSession
+            | ScenarioId::RecmcpMorning
+            | ScenarioId::RecmcpOneRoot
+            | ScenarioId::RecmcpLimits
+            | ScenarioId::RecmcpEvents
+            | ScenarioId::RecmcpAgent
             | ScenarioId::ChannelTrust
             | ScenarioId::ChannelCompat10
             | ScenarioId::UpdateBridge

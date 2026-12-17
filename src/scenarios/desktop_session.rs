@@ -34,7 +34,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     // The password went over the serial console (the sudo check): mask it in the transcript.
     // libvirt writes the serial log itself, so it cannot be masked as it is written; it is
     // masked here, after the run, on success and on failure alike.
-    mask_file(&serial_log)?;
+    mask_file(&serial_log, &[UI_PASSWORD])?;
     result.map_err(|err| anyhow::anyhow!(mask(&format!("{err:#}"), &[UI_PASSWORD])))
 }
 
@@ -135,6 +135,24 @@ fn steps(h: &Harness, install: &InstallRun, run_dir: &Path, vm: &mut session::Vm
     ))
 }
 
+/// The user logs in at the login screen of a system that has just started, and
+/// the session starts. Root is logged in on the serial console.
+pub(super) fn logs_in_at_the_screen(h: &Harness, vm: &mut session::Vm) -> Result<()> {
+    guest::run_evidence(
+        vm.console()?,
+        &h.variant,
+        &scenario_evidence(ScenarioId::Session)?,
+        &[
+            ("SCENARIO_SESSION_PHASE", "greeter"),
+            ("SCENARIO_USER", UI_USER),
+            ("SCENARIO_DESKTOP", h.variant.contract.profile.desktop.as_str()),
+        ],
+    )
+    .context("the login screen")?;
+    log_in(vm, UI_PASSWORD)?;
+    wait_for_session(vm, true)
+}
+
 fn log_in(vm: &session::Vm, password: &str) -> Result<()> {
     let domain = vm.domain();
     domain.send_keys(&["KEY_ENTER"])?;
@@ -172,14 +190,14 @@ fn wait_for_session(vm: &mut session::Vm, present: bool) -> Result<()> {
     )
 }
 
-/// Replace the user's password with `***` in a log file the run wrote.
-fn mask_file(path: &Path) -> Result<()> {
+/// Replace the passwords with `***` in a log file the run wrote.
+pub(super) fn mask_file(path: &Path, secrets: &[&str]) -> Result<()> {
     let Ok(bytes) = std::fs::read(path) else {
         return Ok(());
     };
     let text = String::from_utf8_lossy(&bytes);
-    if text.contains(UI_PASSWORD) {
-        std::fs::write(path, mask(&text, &[UI_PASSWORD]))
+    if secrets.iter().any(|secret| text.contains(secret)) {
+        std::fs::write(path, mask(&text, secrets))
             .with_context(|| format!("masking the password in {}", path.display()))?;
     }
     Ok(())
