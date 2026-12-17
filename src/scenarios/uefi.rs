@@ -584,10 +584,16 @@ impl Prepared {
     /// `recsetup <verb>` for the base system with the boot step, root's
     /// password on stdin, and `extra` flags.
     pub fn recsetup(&self, h: &Harness, verb: &str, extra: &str) -> Result<String> {
+        self.recsetup_with_env(h, verb, extra, "")
+    }
+
+    /// [`Prepared::recsetup`] with `env` (shell assignments) in front of recsetup.
+    pub fn recsetup_with_env(&self, h: &Harness, verb: &str, extra: &str, env: &str) -> Result<String> {
         let variant = &h.variant;
         let t = shell_quote(&self.target);
+        let tool = if env.is_empty() { "recsetup".to_string() } else { format!("env {env} recsetup") };
         let mut setup = format!(
-            "recsetup {verb} --root {t} --hostname {} --root-password --machine-id --boot {} --kernel {} --initrd {} --options {}",
+            "{tool} {verb} --root {t} --hostname {} --root-password --machine-id --boot {} --kernel {} --initrd {} --options {}",
             shell_quote(&variant.contract.identity.default_hostname),
             self.mode,
             shell_quote(&format!("{LIVE_MEDIA_DIR}/{KERNEL_ISO_PATH}")),
@@ -671,6 +677,7 @@ impl<'a> Disk<'a> {
         let injection = self.h.live_injection(&[])?;
         let mut vm = session::spawn(VmSpec {
             iso: Some(iso),
+            flavour: self.flavour,
             disk: Some(&self.disk),
             extra_disks: &extra,
             vars: Vars::Existing(&self.vars),

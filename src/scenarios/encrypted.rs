@@ -28,6 +28,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use distro_contract::profile::Flavour;
 use recab::Slot;
 use recpart::InstallMode;
 use recpart::types::ApplyEncryption;
@@ -47,6 +48,7 @@ use super::install::{SERIAL_CONSOLE, VGA_CONSOLE};
 use super::uefi::{Disk, Prepared, prepare_with, recab_status, step, wait_default};
 use super::{Harness, ScenarioId};
 use crate::budget::Budget;
+use crate::channel::Channel;
 use crate::qemu::{Console, session, wait_unlocked_boot};
 
 /// Where the install screen puts the passphrase for recpart.
@@ -87,10 +89,11 @@ struct Esp {
 pub(super) fn run(h: &Harness, iso: &Path, run_dir: &Path) -> Result<String> {
     let mode = h.install_mode;
     let size = match mode {
-        InstallMode::Ab => "48G",
+        InstallMode::Ab => "32G",
         InstallMode::Mutable => "20G",
     };
     let mut disk = Disk::new(h, ScenarioId::Encrypted, run_dir, size, Vec::new())?;
+    disk.flavour = h.selection.flavour;
     let (secrets, esp) = install(h, &mut disk, iso, mode)?;
     expect_no_secret(&disk.disk, run_dir, &esp, &secrets).context("after the install")?;
 
@@ -111,9 +114,13 @@ pub(super) fn run(h: &Harness, iso: &Path, run_dir: &Path) -> Result<String> {
         Budget::Command,
     )
     .context("the boot entry does not carry the keymap for the prompt")?;
+    super::expect_recorded_software(console, &h.variant, h.selection.flavour)?;
 
     if mode == InstallMode::Ab {
         wait_default(console)?;
+        super::guest_shell::network(console)?;
+        ok(console, "recipe --system install jq 2>&1", Budget::Setup)
+            .context("installing jq through Recipe on the encrypted A/B system")?;
         ok(console, "recab copy 2>&1", Budget::Stage).context("copying the encrypted root A to root B")?;
         expect_open(console, mode, Slot::A, &secrets).context("after recab copy")?;
         ok(console, "recab boot-other 2>&1", Budget::Command)?;
@@ -151,7 +158,7 @@ pub(super) fn run(h: &Harness, iso: &Path, run_dir: &Path) -> Result<String> {
     expect_no_secret(&disk.disk, run_dir, &esp, &secrets).context("after the last boot")?;
 
     let roots = match mode {
-        InstallMode::Ab => "/var and the other root opened with the disk key, recab copy and boot-other worked and root B booted with one prompt; ",
+        InstallMode::Ab => "/var and the other root opened with the disk key, the full desktop's default root on a 32 GB disk installed jq through Recipe and a recab copy succeeded without running out of space, and recab boot-other worked and root B booted with one prompt; ",
         InstallMode::Mutable => "",
     };
     Ok(format!(
@@ -204,8 +211,30 @@ fn install(h: &Harness, disk: &mut Disk, iso: &Path, mode: InstallMode) -> Resul
     if let Some(file) = &encryption.key_file {
         extra.push_str(&format!(" --disk-key {}", shell_quote(file)));
     }
-    let setup = prepared.recsetup(h, "apply", &extra)?;
+    let desktop = h.selection.flavour == Flavour::Desktop;
+    let mut channel = None;
+    let mut env = String::new();
+    if desktop {
+        let release_dir = crate::preflight::update_release_dir(iso, &h.variant)?;
+        let gateway = step(
+            r,
+            "Find the host address the live session reaches (its default gateway)",
+            "ip -4 route show default | awk '{print $3; exit}'",
+            Budget::Command,
+        )?;
+        let started = Channel::start(&release_dir, &gateway)?;
+        step(
+            r,
+            "Trust the run's throwaway release key in the live session",
+            &started.guest_setup(),
+            Budget::Command,
+        )?;
+        env = started.guest_env();
+        channel = Some(started);
+    }
+    let setup = prepared.recsetup_with_env(h, "apply", &extra, &env)?;
     step(r, "Configure the system (recsetup)", &setup, Budget::Setup)?;
+    drop(channel);
     prepared.finish(r, &mut vm)?;
     Ok((secrets, esp))
 }

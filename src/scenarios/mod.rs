@@ -1257,7 +1257,7 @@ fn installed_login(
 /// release's base as the package `base` (the build's `record-base`, so `recab
 /// update` can replace it). The desktop flavour's install got the default
 /// software set through Recipe on top of it; the base install got nothing else.
-fn expect_recorded_software(console: &mut Console, variant: &Variant, flavour: Flavour) -> Result<()> {
+pub(super) fn expect_recorded_software(console: &mut Console, variant: &Variant, flavour: Flavour) -> Result<()> {
     const BASE: &str = "base";
     let command = format!(
         "grep -o '\"name\": *\"[^\"]*\"' /{} | cut -d'\"' -f4 | sort -u",
