@@ -754,7 +754,7 @@ fn trust(args: &[String]) -> Result<()> {
                 }),
             ),
             (
-                "list 404: checked with no floor, fetch refuses with a floor",
+                "list 404: check unchecked, fetch refuses even with a floor",
                 Box::new(move || {
                     w.server.remove("revoked.json");
                     w.server.remove("revoked.json.sig");
@@ -762,11 +762,11 @@ fn trust(args: &[String]) -> Result<()> {
                     let m = w.machine(bin)?;
                     let (out, report) = m.check(&[])?;
                     ok(&out, "check")?;
-                    ensure!(report["revocations"] == "checked", "revocations: {report}");
-                    ok(&m.run(&["fetch"], &[])?, "fetch with no floor")?;
+                    ensure!(report["revocations"] == "unchecked", "revocations: {report}");
+                    refused(&m.run(&["fetch"], &[])?, "fetch with no floor", "published list must exist")?;
                     let m = w.machine(bin)?;
                     w.floor(&m, 1, &[])?;
-                    refused(&m.run(&["fetch"], &[])?, "fetch with a floor", "withdrawn release keys")
+                    refused(&m.run(&["fetch"], &[])?, "fetch with a floor", "published list must exist")
                 }),
             ),
             (
