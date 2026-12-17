@@ -33,7 +33,7 @@ for file in ${SCENARIO_BASE_DESKTOP_FILES-}; do
     test_file_exists "$TARGET/$file" "/$file is in the base"
 done
 
-if [ "${SCENARIO_FLAVOUR:?SCENARIO_FLAVOUR is not set}" = desktop ] && [ "${SCENARIO_HAS_DESKTOP:-1}" = 1 ]; then
+if [ "${SCENARIO_FLAVOUR:?SCENARIO_FLAVOUR is not set}" = desktop ] && [ -n "${SCENARIO_DEFAULT_SET:-}" ]; then
     section_header "Default software set (Recipe)"
     RECEIPT="$TARGET/${SCENARIO_RECIPE_RECEIPT:?SCENARIO_RECIPE_RECEIPT is not set}"
     test_file_exists "$RECEIPT" "Recipe's system receipt"
@@ -43,7 +43,9 @@ if [ "${SCENARIO_FLAVOUR:?SCENARIO_FLAVOUR is not set}" = desktop ] && [ "${SCEN
     test_command "No package cache in the installed system" "test ! -e '$TARGET${SCENARIO_RECIPE_CACHE:?SCENARIO_RECIPE_CACHE is not set}'"
     test_command "No fetched package parts left on the target disk" "test ! -e '$TARGET${SCENARIO_FETCHED_PARTS_DIR:?SCENARIO_FETCHED_PARTS_DIR is not set}'"
     test_command "No default-set medium tree in the installed system" "test ! -e '$TARGET${SCENARIO_DEFAULT_SET_DIR:?SCENARIO_DEFAULT_SET_DIR is not set}'"
+fi
 
+if [ "${SCENARIO_FLAVOUR:?SCENARIO_FLAVOUR is not set}" = desktop ] && [ "${SCENARIO_HAS_DESKTOP:-1}" = 1 ]; then
     # licence-notice-desktop-apps: rec-apps installs the desktop apps' licence
     # and Qt notice, the recipe catalog copy carries its licence, and the app
     # of this install mode carries the notice text that --help prints.
