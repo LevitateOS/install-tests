@@ -166,7 +166,7 @@ fn stop_at(sys: &mut Sys, point: Point) -> Result<bool> {
     let command = format!("exec recipe --system install {PROGRAM}");
     let script = format!(
         "J=/{JOURNAL}; N=/{STAGED_RECEIPT}; sync; \
-         setsid sh -c {command} > {INSTALL_LOG} 2>&1 & pid=$!; \
+         set -m; sh -c {command} > {INSTALL_LOG} 2>&1 < /dev/null & pid=$!; \
          seen=0; line=; hit=0; \
          while kill -0 $pid 2>/dev/null; do \
            if {condition}; then kill -STOP -- -$pid 2>/dev/null || kill -STOP $pid; hit=1; break; fi; \

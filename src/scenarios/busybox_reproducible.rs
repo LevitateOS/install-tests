@@ -161,10 +161,95 @@ fn build(h: &Harness, tree: &Path, run_dir: &Path, name: &str, cache: Option<&Pa
         fs::remove_dir_all(&work).with_context(|| format!("removing {}", work.display()))?;
     }
     let log = run_dir.join(format!("{name}.log"));
-    let built = distro_builder::release::busybox_build(repo, tree, &work, cache, Some(&log))
-        .with_context(|| format!("building busybox-static from {} (its log: {})", tree.display(), log.display()))?;
     let kept = run_dir.join(format!("{name}.busybox"));
-    fs::copy(&built, &kept).with_context(|| format!("copying {} to {}", built.display(), kept.display()))?;
+    if kept.exists() {
+        fs::remove_file(&kept).with_context(|| format!("removing {}", kept.display()))?;
+    }
+    let builder = std::env::var_os("RECIPE_TEST_BUILDER")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("distro-builder")))
+        })
+        .context("locating distro-builder: set RECIPE_TEST_BUILDER")?;
+    ensure!(
+        builder.is_file(),
+        "distro-builder is missing at {}; build it or set RECIPE_TEST_BUILDER",
+        builder.display()
+    );
+    let mut command = if unsafe { libc::geteuid() } == 0 {
+        Command::new(&builder)
+    } else {
+        let mut command = Command::new("sudo");
+        command.args(["-n", "env"]);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let user_dir = |var: &str, default: &str| -> std::ffi::OsString {
+            std::env::var_os(var)
+                .or_else(|| home.as_ref().map(|home| home.join(default).into_os_string()))
+                .unwrap_or_default()
+        };
+        let mut set = |name: &str, value: &std::ffi::OsStr| {
+            let mut pair = std::ffi::OsString::from(format!("{name}="));
+            pair.push(value);
+            command.arg(pair);
+        };
+        set("PATH", &std::env::var_os("PATH").unwrap_or_default());
+        set("CARGO_HOME", &user_dir("CARGO_HOME", ".cargo"));
+        set("RUSTUP_HOME", &user_dir("RUSTUP_HOME", ".rustup"));
+        set("CARGO_NET_OFFLINE", "true".as_ref());
+        set(
+            "CARGO_TARGET_DIR",
+            repo.join(".artifacts/work/iso-runtime-fixes/cargo-host").as_os_str(),
+        );
+        for name in [
+            "RUSTUP_TOOLCHAIN",
+            "RECIPE_IMAGE",
+            "RECIPE_IMAGE_LAYOUT",
+            "RECIPE_MINIMAL_IMAGE",
+            "RECIPE_MINIMAL_IMAGE_LAYOUT",
+            "RECIPE_BIN",
+            "RECIPE_OUTPUT_TIMEOUT_SECS",
+            "RECIPE_GINUX_STATE_ROOT",
+            "RECIPE_GINUX_RUN_ROOT",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                set(name, &value);
+            }
+        }
+        command.arg(&builder);
+        command
+    };
+    command
+        .arg("--repo-root")
+        .arg(repo)
+        .args(["busybox", "build"])
+        .arg(tree)
+        .arg(&work)
+        .arg(&kept);
+    if let Some(cache) = cache {
+        command.arg("--cache").arg(cache);
+    }
+    command.arg("--log").arg(&log);
+    let output = command
+        .output()
+        .with_context(|| format!("starting distro-builder {} through sudo -n", builder.display()))?;
+    if !output.status.success() {
+        bail!(
+            "building busybox-static from {} (its log: {}) failed with {}. It printed:\n{}{}",
+            tree.display(),
+            log.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    ensure!(
+        kept.is_file(),
+        "distro-builder built busybox-static but wrote no {}",
+        kept.display()
+    );
     if let Err(err) = fs::remove_dir_all(&work) {
         eprintln!("  note: could not remove the work folder {}: {err}", work.display());
     }

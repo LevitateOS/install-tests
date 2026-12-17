@@ -275,12 +275,27 @@ fn wake(vm: &session::Vm) -> Result<()> {
 /// froze with the guest, so this waits with a probe rather than `exec`: a
 /// timed-out `exec` would leave its done marker pending for the next command.
 fn wait_console_back(vm: &mut session::Vm) -> Result<()> {
-    vm.console()?.wait_shell(CONSOLE_BACK).with_context(|| {
-        format!(
-            "the serial console did not answer within {}s after the wake; see the screenshots in the run folder",
-            CONSOLE_BACK.as_secs()
-        )
-    })
+    let started = Instant::now();
+    let mut last = None;
+    while started.elapsed() < CONSOLE_BACK {
+        let attempt = CONSOLE_BACK
+            .saturating_sub(started.elapsed())
+            .min(Duration::from_secs(10));
+        let console = vm.console()?;
+        // The guest may lose the first bytes of input while resuming from S3; a
+        // partial probe can leave the shell inside a quote. Cancel any half line
+        // before each short attempt.
+        console.send("\x03\n")?;
+        match console.wait_shell(attempt) {
+            Ok(()) => return Ok(()),
+            Err(err) => last = Some(err),
+        }
+    }
+    bail!(
+        "the serial console did not answer within {}s after the wake; see the screenshots in the run folder{}",
+        CONSOLE_BACK.as_secs(),
+        last.map(|err| format!(": {err:#}")).unwrap_or_default()
+    )
 }
 
 /// Whether the session is locked now, by the desktop's own account:

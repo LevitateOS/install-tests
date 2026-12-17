@@ -76,7 +76,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::guest_shell::{host_address, network};
+use super::guest_shell::{host_address, json as parse_json, network};
 use super::machine_state::{BOOTED, Machine, SETTINGS_DIR, Settings, Sys, require_mode, retired_present};
 use super::release_1_0::booted_serial;
 use super::{Harness, InstallMode, InstallRun, ScenarioId};
@@ -803,7 +803,8 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     );
     let shipped = sys.probe(&format!("cat {BOOTED}{edited}"))?;
     ensure!(shipped.contains(&next.marker), "the new root's own {edited} is not the file release {} ships", next.serial);
-    let compared = sys.json("recab --json compare")?;
+    let command = "recab --json compare";
+    let compared = parse_json(command, &sys.ok(command, Budget::Stage)?)?;
     ensure!(
         hidden_paths(&compared["hidden_settings"]).iter().any(|p| p == &edited),
         "recab compare does not list {edited} in hidden_settings: {}",
