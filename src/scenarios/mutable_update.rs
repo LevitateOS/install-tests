@@ -158,7 +158,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     // 1. Release N with the settings; the update.
     let mut sys = machine.boot()?;
     let installed = record_serial(&mut sys)?;
-    let next = prepare_next(h, iso, run_dir, installed + 1)?;
+    let next = prepare_next(h, iso, installed + 1)?;
     let edited = format!("/{}", next.edited);
     let untouched = format!("/{}", next.untouched);
     let applied = settings.apply(&mut sys, init)?;

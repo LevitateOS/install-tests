@@ -376,13 +376,113 @@ fn ids(text: &str) -> BTreeSet<u32> {
         .collect()
 }
 
-pub(super) fn prepare_next(h: &Harness, iso: &Path, run_dir: &Path, serial: u64) -> Result<NextRelease> {
+/// What [`make_next`] decided, kept beside the packed base in the cache.
+struct NextMeta {
+    account_id: u32,
+    untouched: String,
+    edited: String,
+    marker: String,
+    /// The SHA-256 of the packed base next to it.
+    base_sha256: String,
+}
+
+impl NextMeta {
+    fn to_json(&self) -> Value {
+        json!({
+            "account_id": self.account_id,
+            "untouched": self.untouched,
+            "edited": self.edited,
+            "marker": self.marker,
+            "base_sha256": self.base_sha256,
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            account_id: u32::try_from(v["account_id"].as_u64()?).ok()?,
+            untouched: v["untouched"].as_str()?.to_owned(),
+            edited: v["edited"].as_str()?.to_owned(),
+            marker: v["marker"].as_str()?.to_owned(),
+            base_sha256: v["base_sha256"].as_str()?.to_owned(),
+        })
+    }
+}
+
+/// Where the made base is kept, so the tests that need the same next release make it once.
+/// Tests only read from it; [`prepare_next`] alone writes and prunes it.
+const NEXT_CACHE: &str = ".artifacts/work/next-release";
+
+/// The next release for `serial`, made from the build next to `iso`. Its packed base (the
+/// 4.5 minutes of unpacking and packing) is kept in [`NEXT_CACHE`] under a key of the build's
+/// base archive, the serial and this source file, so a change to any of them makes a new one.
+pub(super) fn prepare_next(h: &Harness, iso: &Path, serial: u64) -> Result<NextRelease> {
     let (dir, mut manifest) = read_build(h, iso)?;
     manifest["serial"] = json!(serial);
     let mut files = build_files(&dir, &manifest)?;
-    let served = run_dir.join("served");
-    fs::create_dir_all(&served)?;
-    eprintln!("    -> Make release serial {serial} from the build (unpacks and packs the base once)");
+    let (build_sha, _) = sha256_file(&dir.join("base.tar.zst"))?;
+    let source_sha = format!("{:x}", Sha256::digest(include_bytes!("machine_state_update.rs")));
+    let key = format!("{:x}", Sha256::digest(format!("{build_sha}\0{serial}\0{source_sha}").as_bytes()))[..32].to_owned();
+    let cache = h.variant.repo_root.join(NEXT_CACHE);
+    fs::create_dir_all(&cache).with_context(|| format!("creating {}", cache.display()))?;
+    // One run at a time makes or prunes; the lock goes with the file when this returns.
+    let lock = fs::File::create(cache.join(".lock"))?;
+    ensure!(
+        unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) } == 0,
+        "locking {}: {}",
+        cache.join(".lock").display(),
+        std::io::Error::last_os_error()
+    );
+    let entry = cache.join(&key);
+    let packed = entry.join("base.tar.zst");
+    let reused = fs::read(entry.join("next.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|v| NextMeta::from_json(&v))
+        .filter(|m| sha256_file(&packed).is_ok_and(|(sha, _)| sha == m.base_sha256));
+    let meta = match reused {
+        Some(meta) => {
+            eprintln!("    -> Next release serial {serial}: reused from {}", entry.display());
+            meta
+        }
+        None => {
+            eprintln!("    -> Next release serial {serial}: making it from the build (unpacks and packs the base once)");
+            let _ = fs::remove_dir_all(&entry);
+            let tmp = cache.join(format!(".making-{key}"));
+            let _ = fs::remove_dir_all(&tmp);
+            fs::create_dir_all(&tmp)?;
+            let meta = make_next(&dir, serial, &tmp)?;
+            fs::write(tmp.join("next.json"), serde_json::to_vec_pretty(&meta.to_json())?)?;
+            fs::rename(&tmp, &entry).with_context(|| format!("moving {} into place as {}", tmp.display(), entry.display()))?;
+            eprintln!("    -> Next release serial {serial}: made, kept as {}", entry.display());
+            // Only the newest key stays; nothing else of the cache folder but this folder.
+            for old in fs::read_dir(&cache)?.flatten() {
+                let path = old.path();
+                if path != entry && old.file_name() != ".lock" {
+                    let _ = fs::remove_dir_all(&path);
+                }
+            }
+            meta
+        }
+    };
+    for (name, file) in files.iter_mut() {
+        if name == "base.tar.zst" {
+            *file = packed.clone();
+        }
+    }
+    Ok(NextRelease {
+        serial,
+        served: ServedRelease { manifest, files },
+        untouched: meta.untouched,
+        edited: meta.edited,
+        account_id: meta.account_id,
+        marker: meta.marker,
+    })
+}
+
+/// Unpack the build's base in `tmp`, change it as the module comment says and pack it as
+/// `tmp/base.tar.zst`.
+fn make_next(dir: &Path, serial: u64, tmp: &Path) -> Result<NextMeta> {
+    let served = tmp;
     let base = BaseTar::open(&dir.join("base.tar.zst"), served.join("base.tar"))?;
     let tar = base.tar.display().to_string();
     let passwd = String::from_utf8(base.read("etc/passwd")?)?;
@@ -457,18 +557,13 @@ pub(super) fn prepare_next(h: &Harness, iso: &Path, run_dir: &Path, serial: u64)
     host("zstd", &["-q", "-T0", "-f", &tar, "-o", &out.display().to_string()], None)?;
     base.remove()?;
     fs::remove_dir_all(&work)?;
-    for (name, file) in files.iter_mut() {
-        if name == "base.tar.zst" {
-            *file = out.clone();
-        }
-    }
-    Ok(NextRelease {
-        serial,
-        served: ServedRelease { manifest, files },
+    let (base_sha256, _) = sha256_file(&out)?;
+    Ok(NextMeta {
         untouched: picked[0].to_owned(),
         edited: picked[1].to_owned(),
         account_id,
         marker,
+        base_sha256,
     })
 }
 
@@ -724,7 +819,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     let first = sys.booted()?;
     sys.expect_settings("shared", "before any change")?;
     let installed = booted_serial(sys.console()?)?;
-    let next = prepare_next(h, iso, run_dir, installed + 1)?;
+    let next = prepare_next(h, iso, installed + 1)?;
     let edited = format!("/{}", next.edited);
     let untouched = format!("/{}", next.untouched);
     let edited_rel = next.edited.trim_start_matches("etc/").to_owned();

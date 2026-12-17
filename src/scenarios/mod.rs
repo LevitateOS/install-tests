@@ -988,8 +988,16 @@ fn run_test_install_base(h: &Harness, iso: &Path, run_dir: &Path) -> Result<Stri
         &scenario_evidence(ScenarioId::TestInstallBase)?,
         &[],
     )?;
+    // The live system's services, sshd, route and root filesystem, on this same boot: the
+    // gate runs no test-live-ssh cell, and its script gets the same SCENARIO_SERVICES.
+    let live_ssh = guest::run_evidence(
+        remote,
+        variant,
+        &scenario_evidence(ScenarioId::TestLiveSsh)?,
+        &[],
+    )?;
     Ok(format!(
-        "{tools}; {ux}; actual installer PTY interaction passed (install-pty.log); {evidence}"
+        "{tools}; {ux}; actual installer PTY interaction passed (install-pty.log); {evidence}; live services and SSH checks (the test-live-ssh script) passed on this boot: {live_ssh}"
     ))
 }
 
