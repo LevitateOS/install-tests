@@ -138,6 +138,7 @@ fn write_pub(dir: &Path, key: &Key) -> Result<()> {
 /// A list of withdrawn keys, `entries` named and keyed, signed by `signer`.
 fn revoked(serial: u64, entries: &[&Key], signer: &Key) -> (Vec<u8>, Vec<u8>) {
     let list = json!({
+        "kind": "revoked",
         "schema": 1,
         "serial": serial,
         "date": rfc3339(now())[..10].to_owned(),
