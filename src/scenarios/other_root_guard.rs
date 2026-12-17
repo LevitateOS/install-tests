@@ -73,11 +73,12 @@ fn other_json(sys: &mut Sys) -> Result<Value> {
     sys.json(&format!("cat {OTHER_JSON}"))
 }
 
-/// The other root's entries on the ESP, as `ls` finds them.
+/// The other root's entries on the ESP, printed one path per line by the shell
+/// (uutils `ls` prints several paths on one line).
 fn other_entries(sys: &mut Sys, os_id: &str, other: Slot) -> Result<String> {
     let dir = format!("{}/{}", recpart::policy::ESP_MOUNT, recab::ENTRIES_DIR);
     sys.probe(&format!(
-        "ls {dir}/{} {dir}/{} 2>/dev/null",
+        "for f in {dir}/{} {dir}/{}; do if [ -e \"$f\" ]; then printf '%s\\n' \"$f\"; fi; done 2>/dev/null",
         recab::entry_name(os_id, other),
         shipped_entry(os_id, other)
     ))
