@@ -2,8 +2,8 @@
 //!
 //! The caller is the terminal: it decides the size and `TERM`, writes keys to the
 //! PTY master (the program's stdin) and feeds everything the program prints into a
-//! vt100 screen. Waits are on the screen going quiet, not on fixed timers. The program
-//! is any command: an app under `cargo xtask check tui` and `inspect`, or `ssh -tt` to a
+//! vt100 screen. Waits are on what the program says (`settle_idle`) or on the screen
+//! going quiet (`settle`), not on fixed timers. The program is any command: an app under `cargo xtask check tui` and `inspect`, or `ssh -tt` to a
 //! live system for the install scenario's `--driver ui` (`crate::story`).
 
 use anyhow::{Context, Result, anyhow};
@@ -23,7 +23,15 @@ pub struct PtySession {
     parser: vt100::Parser,
     transcript: Vec<u8>,
     exit: Option<portable_pty::ExitStatus>,
+    /// Output not yet searched for idle marks (a mark may arrive in two reads).
+    unscanned: Vec<u8>,
+    /// The app's latest idle mark: keypresses handled, commands still running.
+    handled: Option<(u64, u64)>,
 }
+
+/// What an app prints, when asked to (`LEVITATE_TUI_IDLE=1`), once it has handled
+/// each time it was quiet for a moment: `ESC ] 7771 ; <keys handled> ; <commands running> BEL`.
+const IDLE_MARK: &[u8] = b"\x1b]7771;";
 
 /// How a wait ended.
 pub enum Settled {
@@ -92,6 +100,8 @@ impl PtySession {
             parser: vt100::Parser::new(rows, columns, 0),
             transcript: Vec::new(),
             exit: None,
+            unscanned: Vec::new(),
+            handled: None,
         })
     }
 
@@ -116,8 +126,7 @@ impl PtySession {
             match self.output.recv_timeout(quiet.min(deadline - now)) {
                 Ok(chunk) => {
                     seen_output = true;
-                    self.parser.process(&chunk);
-                    self.transcript.extend_from_slice(&chunk);
+                    self.take(&chunk);
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if let Some(status) = self.poll_exit()? {
@@ -126,6 +135,77 @@ impl PtySession {
                     if seen_output {
                         return Ok(Settled::Quiet);
                     }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    let status = self
+                        .child
+                        .wait()
+                        .with_context(|| format!("{}: wait for exit", self.label))?;
+                    self.exit = Some(status.clone());
+                    return Ok(Settled::Exited(status));
+                }
+            }
+        }
+    }
+
+    /// Feeds output to the screen and the transcript, and notes idle marks.
+    fn take(&mut self, chunk: &[u8]) {
+        self.parser.process(chunk);
+        self.transcript.extend_from_slice(chunk);
+        self.unscanned.extend_from_slice(chunk);
+        while let Some(at) = self.unscanned.windows(IDLE_MARK.len()).position(|w| w == IDLE_MARK) {
+            let rest = &self.unscanned[at + IDLE_MARK.len()..];
+            let Some(end) = rest.iter().position(|&b| b == 0x07) else {
+                self.unscanned.drain(..at);
+                return;
+            };
+            let mark = std::str::from_utf8(&rest[..end]).ok().and_then(|text| {
+                let (keys, commands) = text.split_once(';')?;
+                Some((keys.parse().ok()?, commands.parse().ok()?))
+            });
+            if mark.is_some() {
+                self.handled = mark;
+            }
+            self.unscanned.drain(..at + IDLE_MARK.len() + end + 1);
+        }
+        // Keep only a possible start of a mark.
+        let keep = IDLE_MARK.len() - 1;
+        let drop = self.unscanned.len().saturating_sub(keep);
+        self.unscanned.drain(..drop);
+    }
+
+    /// Reads output until the app reports it has handled `keys` keypresses and runs no
+    /// command (see [`IDLE_MARK`]), or, when `shows` is given, until it has handled them
+    /// and the screen shows that text (a page that is meant to be seen while its command
+    /// still runs); or until it exits or `timeout` passes. Waits on what the app says,
+    /// never on a pause: a slow machine only makes it take longer.
+    pub fn settle_idle(&mut self, keys: u64, shows: Option<&str>, timeout: Duration) -> Result<Settled> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = &self.exit {
+                return Ok(Settled::Exited(status.clone()));
+            }
+            let idle = self.handled.is_some_and(|(handled, commands)| {
+                handled >= keys
+                    && (commands == 0
+                        || shows.is_some_and(|text| crate::story::shows(&plain_text(self.parser.screen()), text)))
+            });
+            if idle {
+                return Ok(Settled::Quiet);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(anyhow!(
+                    "{}: not idle after {}s; it handled {} of {keys} keys",
+                    self.label,
+                    timeout.as_secs(),
+                    self.handled.map_or("no".to_string(), |(keys, _)| keys.to_string())
+                ));
+            }
+            match self.output.recv_timeout(Duration::from_millis(200).min(deadline - now)) {
+                Ok(chunk) => self.take(&chunk),
+                Err(RecvTimeoutError::Timeout) => {
+                    self.poll_exit()?;
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     let status = self
