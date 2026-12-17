@@ -196,10 +196,11 @@ impl PtySession {
             let now = Instant::now();
             if now >= deadline {
                 return Err(anyhow!(
-                    "{}: not idle after {}s; it handled {} of {keys} keys",
+                    "{}: not idle after {}s; it handled {} of {keys} keys, commands still running: {}",
                     self.label,
                     timeout.as_secs(),
-                    self.handled.map_or("no".to_string(), |(keys, _)| keys.to_string())
+                    self.handled.map_or(0, |(keys, _)| keys),
+                    self.handled.map_or(0, |(_, commands)| commands)
                 ));
             }
             match self.output.recv_timeout(Duration::from_millis(200).min(deadline - now)) {
