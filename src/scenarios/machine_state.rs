@@ -849,6 +849,27 @@ pub(super) fn trees_equal(sys: &mut Sys, a: &str, b: &str, exclude: &[&str]) -> 
     Ok(())
 }
 
+/// On a systemd system the journal survives a restart: `journalctl
+/// --list-boots` lists both starts, and /var/log/journal is the directory
+/// systemd wants (mode 2755, group systemd-journal).
+pub(super) fn check_journal(sys: &mut Sys, init: InitSystem, when: &str) -> Result<()> {
+    if init != InitSystem::Systemd {
+        return Ok(());
+    }
+    let out = sys.sh("journalctl --list-boots --no-pager 2>&1")?;
+    let boots = out.lines().filter(|l| !l.trim().is_empty()).count();
+    ensure!(
+        boots >= 2,
+        "{when}: journalctl --list-boots lists {boots} boot(s); the system journal must survive the restart (at least 2 boots):\n{out}"
+    );
+    let dir = sys.probe("stat -c '%a %U %G' /var/log/journal")?;
+    ensure!(
+        dir == "2755 root systemd-journal",
+        "{when}: /var/log/journal is '{dir}', expected '2755 root systemd-journal'"
+    );
+    Ok(())
+}
+
 /// The machine-state steps 1 to 6 from `sys` (booted, root logged in).
 /// `on_other` runs in the boot of the other root (step 3); `exclude` is left
 /// out of the `/etc` comparison of step 6 besides `fstab`. Returns the first
@@ -875,6 +896,7 @@ pub(super) fn body(
     let mut sys = machine.boot()?;
     sys.expect_booted(first, "after the restart")?;
     settings.check(&mut sys, applied, &root_password, "after a restart")?;
+    check_journal(&mut sys, init, "after a restart")?;
 
     // 3. Copy, the other root, the first root again.
     sys.ok("recab copy 2>&1", Budget::Stage)?;

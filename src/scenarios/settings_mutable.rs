@@ -37,6 +37,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     sys.reboot()?;
     let mut sys = machine.boot()?;
     settings.check(&mut sys, applied, &root_password, "after a restart")?;
+    super::machine_state::check_journal(&mut sys, init, "after a restart")?;
     sys.poweroff()?;
 
     Ok(format!(
