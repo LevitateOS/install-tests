@@ -897,8 +897,8 @@ fn spawn_live(
         flavour: scenario
             .input_for(h.selection.flavour)
             .iso
-            .unwrap()
-            .flavour(),
+            .map(|product| product.flavour())
+            .unwrap_or(Flavour::Desktop),
         disk: disk.map(|(disk, _)| disk),
         vars: match disk {
             Some((_, vars)) => Vars::FreshAt(vars),
