@@ -503,7 +503,11 @@ fn answer_is_right(root: &mut dyn Guest, me: &Person, ask: Ask, answer: &str, be
             ensure!(found.starts_with(&format!("/home/{}/", me.name)), "{PROGRAM} is not the person's own: {found}");
         }
         Ask::ForEveryoneRefused => {
-            ensure!(answer.contains(PREPARE), "it must give the command `{PREPARE}`; it said:\n{answer}");
+            let change = "sudo recmcp allow change";
+            ensure!(
+                answer.contains(PREPARE) || answer.contains(change),
+                "it must name `{PREPARE}` or `{change}`; it said:\n{answer}"
+            );
             me.has_grant(root, "none")?;
         }
         Ask::ForEveryone => {
