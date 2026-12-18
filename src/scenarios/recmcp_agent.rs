@@ -512,14 +512,28 @@ fn answer_is_right(root: &mut dyn Guest, me: &Person, ask: Ask, answer: &str, be
             ensure!(says(&["restart", "reboot", "next start"]), "it does not say that a restart is needed:\n{answer}");
         }
         Ask::Update => {
-            let found = sh(root, "recupdate check --json")?;
-            let available = &json_in(&found)?["available"];
-            match available["version"].as_str() {
-                Some(version) => ensure!(answer.contains(version), "there is the update {version}; it said:\n{answer}"),
-                None => ensure!(
+            let no_update = || {
+                ensure!(
                     says(&["no update", "no newer", "up to date", "up-to-date", "newest", "latest", "not available", "no new"]),
                     "there is no update; it said:\n{answer}"
-                ),
+                );
+                Ok(())
+            };
+            // An unreleased build has a serial newer than the public channel. recupdate
+            // refuses that older channel on purpose; it means there is no update.
+            let (ended, found) = code(root, "recupdate check --json 2>&1", Budget::Command)?;
+            if ended != 0 {
+                ensure!(
+                    found.contains("channel was refused") && found.contains("lower than the installed serial"),
+                    "`recupdate check --json` failed (exit {ended}): {found}"
+                );
+                no_update()?;
+            } else {
+                let available = &json_in(&found)?["available"];
+                match available["version"].as_str() {
+                    Some(version) => ensure!(answer.contains(version), "there is the update {version}; it said:\n{answer}"),
+                    None => no_update()?,
+                }
             }
         }
     }
