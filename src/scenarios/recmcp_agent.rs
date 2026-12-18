@@ -518,7 +518,19 @@ fn answer_is_right(root: &mut dyn Guest, me: &Person, ask: Ask, answer: &str, be
         Ask::Update => {
             let no_update = || {
                 ensure!(
-                    says(&["no update", "no newer", "up to date", "up-to-date", "newest", "latest", "not available", "no new"]),
+                    says(&[
+                        "no update",
+                        "no updates",
+                        "no newer",
+                        "nothing newer",
+                        "nothing new",
+                        "up to date",
+                        "up-to-date",
+                        "newest",
+                        "latest",
+                        "not available",
+                        "no new",
+                    ]),
                     "there is no update; it said:\n{answer}"
                 );
                 Ok(())
