@@ -169,7 +169,7 @@ part spare-programs ls $o/usr/lib/recipe/profile/bin
 echo "== grants"; (cd /var/lib/recmcp/grants 2>/dev/null && sha256sum *) 2>&1; ls -l /etc/sudoers.d 2>&1
 if [ -d /run/systemd/system ]; then
     for unit in sshd firewalld chronyd NetworkManager reclogin recab-started systemd-journald mcptest-home mcptest-pulls mcptest-plain; do
-        part $unit systemctl show -p LoadState,ActiveState,MainPID,UnitFileState,InvocationID $unit.service
+        part $unit systemctl --no-pager show -p LoadState,ActiveState,MainPID,UnitFileState,InvocationID $unit.service
     done
     echo "== enabled"; systemctl list-unit-files --state=enabled --no-legend --no-pager
 fi

@@ -311,7 +311,7 @@ fn sshd_stops_and_starts(guest: &mut dyn Guest, mcp: &mut Mcp) -> Result<()> {
 
 fn kept_services(guest: &mut dyn Guest, mcp: &mut Mcp) -> Result<()> {
     for (action, unit) in KEPT {
-        let state = format!("systemctl show -p LoadState,ActiveState,UnitFileState,MainPID,InvocationID {unit}");
+        let state = format!("systemctl --no-pager show -p LoadState,ActiveState,UnitFileState,MainPID,InvocationID {unit}");
         let before = sh(guest, &state)?;
         ensure!(before.contains("LoadState=loaded"), "{unit} is not in this image, so refusing it shows nothing:\n{before}");
         let refusal = mcp.refused(guest, "service", json!({ "action": action, "name": unit }))?;
@@ -386,7 +386,7 @@ fn every_service(guest: &mut dyn Guest, mcp: &mut Mcp, run_dir: &Path) -> Result
         if plain.is_empty() {
             continue;
         }
-        let shown = sh(guest, &format!("systemctl show -p Id -p LoadState {}", plain.join(" ")))?;
+        let shown = sh(guest, &format!("systemctl --no-pager show -p Id -p LoadState {}", plain.join(" ")))?;
         let value = |block: &str, key: &str| {
             block.lines().find_map(|line| line.trim().strip_prefix(key).map(str::to_owned)).unwrap_or_default()
         };

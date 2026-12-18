@@ -157,7 +157,7 @@ fn fail(guest: &mut dyn Guest, name: &str) -> Result<()> {
         guest,
         &format!("printf '[Service]\\nType=oneshot\\nExecStart=/bin/false\\n' > {file} && systemctl daemon-reload && ! systemctl start {name}.service 2>/dev/null"),
     )?;
-    let result = sh(guest, &format!("systemctl show -p ActiveState -p Result {name}.service"))?;
+    let result = sh(guest, &format!("systemctl --no-pager show -p ActiveState -p Result {name}.service"))?;
     ensure!(result.contains("ActiveState=failed") && result.contains("Result=exit-code"), "{name} did not fail as it should: {result}");
     Ok(())
 }
