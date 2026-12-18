@@ -1681,7 +1681,7 @@ fn scenario_input_fingerprint(
         if release_set.is_file() {
             parts.push(format!("release-set:{}", artifact_digest(&release_set)?));
         }
-        parts.push(format!("iso:{}", artifact_digest(&iso.iso)?));
+        parts.push(format!("iso:{}", release_content_digest(run_dir)?));
     }
     if let Some(install) = &inputs.install {
         let run_dir = install.disk_path.parent().unwrap();
@@ -1692,6 +1692,47 @@ fn scenario_input_fingerprint(
         parts.push(install_identity(run_dir)?);
     }
     Ok(parts.join(";"))
+}
+
+/// Digest of the bytes a product runs, independent of the ISO container's
+/// timestamps: the rootfs/overlay images, live initramfs, microcode, boot
+/// files, test hooks and release set. Rebuilding identical parts gives a
+/// different ISO file (xorriso writes a new volume timestamp) but the same
+/// digest, so cached scenario runs stay valid across identical rebuilds.
+fn release_content_digest(run_dir: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for name in [
+        "release-set.json",
+        "filesystem.erofs",
+        "overlayfs.erofs",
+        "initramfs-live.cpio.gz",
+        "initramfs-installed.img",
+        "microcode.img",
+    ] {
+        let path = run_dir.join(name);
+        if path.is_file() {
+            hasher.update(name.as_bytes());
+            hasher.update([0]);
+            hasher.update(artifact_digest(&path)?.as_bytes());
+            hasher.update(b"\n");
+        }
+    }
+    for dir in ["boot", "test-hooks"] {
+        let path = run_dir.join(dir);
+        if path.is_dir() {
+            hasher.update(dir.as_bytes());
+            hasher.update([0]);
+            hasher.update(
+                format!(
+                    "{:016x}\n",
+                    content_hash(std::slice::from_ref(&path), &BTreeSet::new())?
+                )
+                .as_bytes(),
+            );
+        }
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn artifact_digest(path: &Path) -> Result<String> {
