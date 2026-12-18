@@ -1603,11 +1603,10 @@ fn scenario_input_fingerprint(
     inputs: &Inputs,
     mode: InstallMode,
 ) -> Result<String> {
-    let mut parts: Vec<String> = inputs
-        .refs()
-        .iter()
-        .map(|run| format!("{}:{}", run.target_name, run.run_id))
-        .collect();
+    // Content-addressed cache keys. Run IDs and run manifest timestamps differ
+    // on every rebuild even when the artifacts are byte-identical, so they must
+    // not take part in the fingerprint: only what a scenario actually runs on.
+    let mut parts: Vec<String> = Vec::new();
     let sources: Vec<PathBuf> = HARNESS_SOURCES
         .iter()
         .map(|dir| variant.repo_root.join(dir))
@@ -1676,19 +1675,21 @@ fn scenario_input_fingerprint(
         ));
     }
     if let Some(iso) = &inputs.iso {
-        parts.push(format!(
-            "release-manifest:{}",
-            artifact_digest(&iso.iso.parent().unwrap().join("run-manifest.json"))?
-        ));
+        parts.push(format!("release-product:{}", iso.product.name()));
+        let run_dir = iso.iso.parent().unwrap();
+        let release_set = run_dir.join("release-set.json");
+        if release_set.is_file() {
+            parts.push(format!("release-set:{}", artifact_digest(&release_set)?));
+        }
         parts.push(format!("iso:{}", artifact_digest(&iso.iso)?));
     }
     if let Some(install) = &inputs.install {
         let run_dir = install.disk_path.parent().unwrap();
-        parts.push(install_identity(run_dir)?);
         parts.push(format!(
-            "install-manifest:{}",
-            artifact_digest(&run_dir.join("run-manifest.json"))?
+            "install-driver:{};install-flavour:{};install-mode:{}",
+            install.driver, install.flavour, install.mode
         ));
+        parts.push(install_identity(run_dir)?);
     }
     Ok(parts.join(";"))
 }
