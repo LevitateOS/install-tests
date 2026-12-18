@@ -254,7 +254,7 @@ fn expect_containers(remote: &mut Remote, mode: InstallMode, encryption: &ApplyE
                 remote,
                 &format!("{} is LUKS2", device.partition),
                 &format!("cryptsetup isLuks --type luks2 {partition} && blkid -p -s LABEL -o value {partition}"),
-                Budget::Command,
+                Budget::Evidence,
             )?
             .trim()
             .to_owned(),
@@ -263,7 +263,7 @@ fn expect_containers(remote: &mut Remote, mode: InstallMode, encryption: &ApplyE
             remote,
             &format!("Read the key slots of {}", device.partition),
             &format!("cryptsetup luksDump --dump-json-metadata {partition}"),
-            Budget::Command,
+            Budget::Evidence,
         )?;
         let header: Value = serde_json::from_str(&dump).context("parsing cryptsetup luksDump")?;
         let keyslots = header["keyslots"].as_object().context("luksDump names no key slots")?;
@@ -288,7 +288,7 @@ fn expect_containers(remote: &mut Remote, mode: InstallMode, encryption: &ApplyE
                 remote,
                 &format!("Key slot {slot} of {} opens with its own secret", device.partition),
                 &format!("{input}cryptsetup open --test-passphrase --key-slot {slot} --key-file {file} {partition}"),
-                Budget::Command,
+                Budget::Evidence,
             )?;
         }
     }
