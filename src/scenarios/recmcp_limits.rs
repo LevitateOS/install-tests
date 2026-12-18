@@ -268,7 +268,7 @@ fn prepare_is_not_change(guest: &mut dyn Guest, mcp: &mut Mcp, me: &Person) -> R
     for more in [" 0", " --help", "\\ allow"] {
         helper_refuses(guest, me, more, &json!({ "op": "recab.copy", "args": {}, "by": "agent" }))?;
     }
-    let (ended, said) = me.code(guest, "sudo -n /usr/bin/recmcp allow change", Budget::Command)?;
+    let (ended, said) = me.code(guest, "sudo -k -n /usr/bin/recmcp allow change", Budget::Command)?;
     ensure!(ended != 0, "with a grant, the account may give itself another one without a password: {said}");
     me.has_grant(guest, "prepare")?;
 

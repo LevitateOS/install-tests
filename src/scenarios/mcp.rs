@@ -579,12 +579,27 @@ impl Mcp {
     }
 
     /// The same work for a host that knows tasks: a call without a question that
-    /// goes on for longer than three seconds must come back as a task. It is
-    /// followed to its end, which must be good, and `run_status` must know it.
+    /// goes on for longer than three seconds must come back as a task. A call
+    /// that finishes within the quick look may come back as its ordinary
+    /// answer naming the run; either way it is followed to its end, which must
+    /// be good, and `run_status` must know it.
     pub fn task(&mut self, guest: &mut dyn Guest, tool: &str, arguments: Value) -> Result<()> {
         self.knows_tasks = true;
         let begun = self.request(guest, "tools/call", json!({ "name": tool, "arguments": arguments }))?;
-        self.task_ends_well(guest, &begun).with_context(|| format!("`{tool}` with {arguments}"))
+        let done = if begun["resultType"] == "task" {
+            self.task_ends_well(guest, &begun)
+        } else {
+            ensure!(
+                begun["resultType"] == "complete",
+                "it came back as neither a task nor a complete answer: {begun}"
+            );
+            ensure!(begun["isError"] == false, "the call failed: {begun}");
+            let answer = begun["structuredContent"].clone();
+            ensure!(answer.is_object(), "an answer without a structured part: {begun}");
+            self.knows_tasks = false;
+            self.follow(guest, &answer).map(|_| ())
+        };
+        done.with_context(|| format!("`{tool}` with {arguments}"))
     }
 
     fn task_ends_well(&mut self, guest: &mut dyn Guest, begun: &Value) -> Result<()> {
@@ -673,6 +688,18 @@ pub(super) fn system_is_true(guest: &mut dyn Guest, mcp: &mut Mcp, level: &str) 
         ensure!(!fact.is_empty() && lines.contains(fact), "`system` does not say '{fact}' ({os}, kernel {kernel}): {lines}");
     }
     let roots = said["parts"]["roots"].to_string();
+    // A look-level account cannot read the private ESP, so recab status may be
+    // unreadable; `system` must say so truthfully rather than invent roots.
+    if level == "look" {
+        if let Some(why) = said["parts"]["roots"]["unreadable"].as_str() {
+            let why = why.to_lowercase();
+            ensure!(
+                why.contains("permission") || why.contains("denied") || why.contains("may not"),
+                "`system` could not read the roots for an unexpected reason: {why}"
+            );
+            return Ok(said);
+        }
+    }
     let (two, status) = code(guest, "recab --json status 2>/dev/null", Budget::Command)?;
     if two == 0 {
         let start = status.find('{').context("recab --json status printed no JSON")?;
