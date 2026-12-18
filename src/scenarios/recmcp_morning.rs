@@ -109,7 +109,7 @@ fn morning(machine: &mut Machine) -> Result<String> {
     let other = Person::new("zoe", MAKERS_PASSWORD);
     other.add(sys.console()?, false)?;
     sys.login_user(&other.name, &other.password)?;
-    sys.ok(&format!("{MAKERS_WAY} </dev/null 2>&1"), Budget::Stage)
+    sys.ok(&format!("{MAKERS_WAY} 2>&1"), Budget::Stage)
         .context("installing Claude Code the way its maker says")?;
     let list = "timeout 120 ~/.local/bin/claude mcp list </dev/null 2>&1";
     wait_for(sys.console()?, "Claude Code from its maker being connected", &format!("{list} | grep -E '{}'", AGENTS[0].connected), 180)?;
