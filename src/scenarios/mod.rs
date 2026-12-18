@@ -1704,6 +1704,9 @@ fn release_content_digest(run_dir: &Path) -> Result<String> {
     let mut hasher = Sha256::new();
     for name in [
         "release-set.json",
+        "release.json",
+        "sources.json",
+        "SOURCES.txt",
         "filesystem.erofs",
         "overlayfs.erofs",
         "initramfs-live.cpio.gz",
@@ -1717,6 +1720,25 @@ fn release_content_digest(run_dir: &Path) -> Result<String> {
             hasher.update(artifact_digest(&path)?.as_bytes());
             hasher.update(b"\n");
         }
+    }
+    let mut tarballs: Vec<_> = fs::read_dir(run_dir)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().and_then(|ext| ext.to_str()) == Some("zst")
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".tar.zst"))
+        })
+        .collect();
+    tarballs.sort();
+    for path in tarballs {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update(artifact_digest(&path)?.as_bytes());
+        hasher.update(b"\n");
     }
     for dir in ["boot", "test-hooks"] {
         let path = run_dir.join(dir);
