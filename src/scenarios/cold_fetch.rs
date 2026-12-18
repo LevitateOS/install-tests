@@ -3,7 +3,7 @@
 //! a broken public URL (a part missing, a wrong hash, an address that moved) would be found
 //! first by a user; this scenario finds it after `release publish`.
 //!
-//! Written, not yet run (2026-12-14).
+//! Passed for 1.2 serial 3 on 2026-12-17 (after the harness fix `c34964cb`).
 //!
 //! ```sh
 //! cargo xtask test cold-fetch levitate --mode ab

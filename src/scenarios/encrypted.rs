@@ -158,7 +158,7 @@ pub(super) fn run(h: &Harness, iso: &Path, run_dir: &Path) -> Result<String> {
     expect_no_secret(&disk.disk, run_dir, &esp, &secrets).context("after the last boot")?;
 
     let roots = match mode {
-        InstallMode::Ab => "/var and the other root opened with the disk key, the full desktop's default root on a 32 GB disk installed jq through Recipe and a recab copy succeeded without running out of space, and recab boot-other worked and root B booted with one prompt; ",
+        InstallMode::Ab => "/var and the other root opened with the disk key, the selected flavour's default root on a 32 GB disk installed jq through Recipe and a recab copy succeeded without running out of space, and recab boot-other worked and root B booted with one prompt; ",
         InstallMode::Mutable => "",
     };
     Ok(format!(

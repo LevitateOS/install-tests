@@ -240,11 +240,12 @@ fn recorded(guest: &mut dyn Guest, me: &Person, agent: &Agent) -> Result<String>
     let read = match agent.recipe {
         "claude-code" => "cat ~/.claude.json",
         "codex" => "codex mcp get levitate --json",
-        _ => "cat ~/.config/opencode/opencode.json*",
+        _ => "if [ -e ~/.config/opencode/opencode.jsonc ]; then cat ~/.config/opencode/opencode.jsonc; else cat ~/.config/opencode/opencode.json; fi",
     };
     let text = me.ok(guest, read, Budget::Command)?;
-    let start = text.find('{').with_context(|| format!("`{read}` printed no JSON:\n{text}"))?;
-    let record: Value = serde_json::from_str(&text[start..]).with_context(|| format!("`{read}` printed no plain JSON:\n{text}"))?;
+    let json = if agent.recipe == "opencode" { plain_json(&text) } else { text.clone() };
+    let start = json.find('{').with_context(|| format!("`{read}` printed no JSON:\n{text}"))?;
+    let record: Value = serde_json::from_str(&json[start..]).with_context(|| format!("`{read}` printed no plain JSON:\n{text}"))?;
     let entry = match agent.recipe {
         "claude-code" => &record["mcpServers"][SERVER],
         "codex" => &record["transport"],
@@ -266,6 +267,81 @@ fn recorded(guest: &mut dyn Guest, me: &Person, agent: &Agent) -> Result<String>
         _ => bail!("{} has no command for {SERVER} on record: {text}", agent.recipe),
     };
     Ok(words.iter().map(|word| shell_quote(word)).collect::<Vec<_>>().join(" "))
+}
+
+/// JSONC as plain JSON: comments and a comma before `}` or `]` go, strings stay.
+fn plain_json(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut without_comments = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let (mut in_string, mut escaped) = (false, false);
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if in_string {
+            without_comments.push(byte);
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            i += 1;
+        } else if byte == b'"' {
+            in_string = true;
+            without_comments.push(byte);
+            i += 1;
+        } else if byte == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            without_comments.push(byte);
+            i += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(without_comments.len());
+    let mut i = 0;
+    let (mut in_string, mut escaped) = (false, false);
+    while i < without_comments.len() {
+        let byte = without_comments[i];
+        if in_string {
+            out.push(byte);
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            i += 1;
+        } else if byte == b'"' {
+            in_string = true;
+            out.push(byte);
+            i += 1;
+        } else if byte == b',' {
+            let mut j = i + 1;
+            while j < without_comments.len() && without_comments[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if without_comments.get(j).is_some_and(|b| *b == b'}' || *b == b']') {
+                i += 1;
+            } else {
+                out.push(byte);
+                i += 1;
+            }
+        } else {
+            out.push(byte);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn my_program_runs(guest: &mut dyn Guest, me: &Person) -> Result<()> {

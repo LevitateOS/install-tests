@@ -57,6 +57,8 @@ fn events(machine: &mut Machine) -> Result<String> {
     clean_listing(sys.console()?, "the first start")?;
     let guest = sys.console()?;
     me.add(guest, true)?;
+    // The events are read from the system journal, which only its group may read.
+    sh(guest, "usermod -aG systemd-journal morning")?;
     let command = shipped_command(guest)?;
     services_fail(guest, &me, &command, &log)?;
 

@@ -191,6 +191,10 @@ fn drive(h: &Harness, install: &InstallRun, disk: &Throwaway, key: &Path, run_di
     crate::qemu::login(console, "root", crate::expect::root_password(&h.variant))?;
     clean_listing(console, "the first start")?;
     guest_shell::network(console)?;
+    // `system` answers the update question from the file the daily check writes;
+    // make that answer exist before the interview, as it does on a used system.
+    sh(console, "recupdate notice && test -s /var/lib/recupdate/available.json")
+        .context("the daily update check writes the answer `system` reads")?;
     sh(
         console,
         &format!(
