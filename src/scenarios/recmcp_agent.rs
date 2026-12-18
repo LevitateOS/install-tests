@@ -265,8 +265,15 @@ fn interview(
     key: &Path,
     run_dir: &Path,
 ) -> Result<String> {
-    let folder = format!("/home/{}/new", me.name);
-    login_shell(mine, &format!("mkdir {folder}")).context("making the empty folder")?;
+    let wanted = format!("/home/{}/new", me.name);
+    login_shell(mine, &format!("mkdir -p {wanted}")).context("making the empty folder")?;
+    // OpenCode keys its locations by the working directory it sees: `process.cwd()`
+    // resolves the `/home` symlink to `/var/home`, so poll the same physical path.
+    let folder = login_shell(mine, &format!("cd {wanted} && pwd -P"))?;
+    ensure!(
+        folder.starts_with('/') && !folder.is_empty(),
+        "could not resolve the physical path of {wanted}: '{folder}'"
+    );
     ensure!(
         login_shell(mine, "opencode service status || true")?.lines().all(|line| !line.contains("http://")),
         "a server of OpenCode runs already, without the key"
@@ -342,11 +349,13 @@ fn ask_once(mine: &mut dyn Guest, folder: &str, ask: Ask, name: &str, run_dir: &
         if code(mine, &format!("test -s {base}.ended"), Budget::Command)?.0 == 0 {
             break;
         }
-        ensure!(
-            Instant::now() < end,
-            "{name}: OpenCode gave no answer within {}s; its list of open questions was last:\n{api}",
-            ONE_QUESTION.as_secs()
-        );
+        if Instant::now() >= end {
+            keep_ask_files(mine, &base, name, run_dir);
+            bail!(
+                "{name}: OpenCode gave no answer within {}s; its list of open questions was last:\n{api}",
+                ONE_QUESTION.as_secs()
+            );
+        }
         // A look that fails is repeated; the next one shows the same question.
         let look = in_login_shell(&format!("timeout 60 opencode api get {} </dev/null 2>&1", shell_quote(&forms)));
         let (ended, said) = code(mine, &look, Budget::Evidence)?;
@@ -361,11 +370,26 @@ fn ask_once(mine: &mut dyn Guest, folder: &str, ask: Ask, name: &str, run_dir: &
     let ended = sh(mine, &format!("cat {base}.ended"))?;
     let errors = sh(mine, &format!("tail -n 20 {base}.err"))?;
     let id = sh(mine, &format!("grep -o 'ses_[A-Za-z0-9]*' {base}.jsonl | head -n 1"))?;
-    ensure!(ended == "0" && !id.is_empty(), "{name}: `opencode run` ended with {ended} and session '{id}':\n{errors}");
+    if ended != "0" || id.is_empty() {
+        keep_ask_files(mine, &base, name, run_dir);
+        bail!("{name}: `opencode run` ended with {ended} and session '{id}':\n{errors}");
+    }
     let record = json_in(&login_shell(mine, &format!("opencode session export {id} </dev/null"))?)?;
     let file = run_dir.join(format!("session-{name}.json"));
     fs::write(&file, serde_json::to_vec_pretty(&record)?).with_context(|| format!("writing '{}'", file.display()))?;
     Ok(record)
+}
+
+/// Keep what the failed or timed-out ask printed, for diagnosis.
+fn keep_ask_files(mine: &mut dyn Guest, base: &str, name: &str, run_dir: &Path) {
+    for (suffix, extension) in [("jsonl", "jsonl"), ("err", "err")] {
+        let read = format!("tail -c 400000 {base}.{suffix} 2>/dev/null");
+        if let Ok((_, text)) = code(mine, &read, Budget::Evidence) {
+            if !text.is_empty() {
+                let _ = fs::write(run_dir.join(format!("session-{name}.{extension}")), text);
+            }
+        }
+    }
 }
 
 /// The person's yes to a question of the system's server: its first choice.
@@ -405,6 +429,14 @@ fn first_tool(session: &Value) -> Result<Option<String>> {
     );
     for part in parts(session).filter(|part| part["type"] == "tool") {
         let name = part["name"].as_str().with_context(|| format!("a tool without a name: {part}"))?;
+        if name == "skill" {
+            // OpenCode exposes this server's skills through its own skill tool.
+            let id = part["state"]["input"]["id"].as_str().unwrap_or_default();
+            if id.starts_with(&format!("{SERVER}:")) {
+                return Ok(Some(format!("{SERVER}.skill")));
+            }
+            return Ok(Some("skill".to_owned()));
+        }
         if name != "execute" {
             return Ok(Some(name.replacen(&format!("{SERVER}_"), &format!("{SERVER}."), 1)));
         }
@@ -412,11 +444,19 @@ fn first_tool(session: &Value) -> Result<Option<String>> {
         if script.contains("fetch(") {
             return Ok(Some("execute with fetch".to_owned()));
         }
-        match part["state"]["metadata"]["toolCalls"][0]["tool"].as_str() {
-            Some(tool) => return Ok(Some(tool.to_owned())),
-            None if script.contains("search(") => {}
-            None => return Ok(Some("execute without a tool".to_owned())),
+        let mut searched = false;
+        for call in part["state"]["metadata"]["toolCalls"].as_array().into_iter().flatten() {
+            match call["tool"].as_str() {
+                // Code Mode's own tool-list search asks nobody and reads nothing of the computer.
+                Some("search") => searched = true,
+                Some(tool) => return Ok(Some(tool.to_owned())),
+                None => {}
+            }
         }
+        if searched || script.contains("search(") {
+            continue;
+        }
+        return Ok(Some("execute without a tool".to_owned()));
     }
     Ok(None)
 }
