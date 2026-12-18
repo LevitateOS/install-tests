@@ -866,7 +866,12 @@ pub(super) fn check_journal(sys: &mut Sys, init: InitSystem, when: &str) -> Resu
         return Ok(());
     }
     let out = sys.sh("journalctl --list-boots --no-pager 2>&1")?;
-    let boots = out.lines().filter(|l| !l.trim().is_empty()).count();
+    // The header row ("IDX BOOT ID ...") is not a boot; only rows whose first
+    // field is a boot index count.
+    let boots = out
+        .lines()
+        .filter(|line| line.split_whitespace().next().is_some_and(|index| index.parse::<i32>().is_ok()))
+        .count();
     ensure!(
         boots >= 2,
         "{when}: journalctl --list-boots lists {boots} boot(s); the system journal must survive the restart (at least 2 boots):\n{out}"

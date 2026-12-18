@@ -337,7 +337,10 @@ pub fn install_ui(
         );
 
         let mut command = String::from("stty cols 120 rows 40 2>/dev/null; ");
-        command.push_str(&format!("export TERM={}; exec env ", distro_contract::install_ux::PANE_TERM));
+        command.push_str(&format!(
+            "export TERM={}; export LEVITATE_TUI_IDLE=1; exec env ",
+            distro_contract::install_ux::PANE_TERM
+        ));
         command.push_str(&env);
         for (key, value) in &story_spec.env {
             command.push_str(&format!("{key}={} ", shell_quote(&story::fill(value, &values)?)));

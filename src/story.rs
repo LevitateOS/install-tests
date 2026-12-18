@@ -172,28 +172,45 @@ pub fn replay(
         .filter_map(|name| values.get(name).map(String::as_str))
         .collect();
     let mut replayed = Vec::new();
+    let mut keys_typed: u64 = 0;
     // The first screen: the app has drawn once.
     session.settle(waits.key_quiet, waits.step, true)?;
     for (index, step) in story.steps.iter().enumerate() {
         let keys = fill(&step.keys, values)?;
         let parsed = parse_keys(&keys)?;
+        let wait = if step.long { waits.long } else { waits.step };
+        // The app says when it has handled every key so far and runs no command
+        // (`LEVITATE_TUI_IDLE=1` in the install scenario's UI driver). A key goes in
+        // only then, unless the story means to type while a command runs.
         for key in &parsed {
-            session.send_key(key)?;
-            if let Settled::Exited(status) = session.settle(waits.key_quiet, waits.step, false)? {
-                let screen = mask(&plain_text(session.screen()), &secrets);
-                bail!(
-                    "step {} of '{}': the app exited ({status:?}) while its keys were typed; screen:\n{screen}",
-                    index + 1,
-                    story.name
-                );
+            match session.settle_idle(keys_typed, step.while_running.then_some(""), wait) {
+                Ok(Settled::Quiet) => {}
+                Ok(Settled::Exited(status)) => {
+                    let screen = mask(&plain_text(session.screen()), &secrets);
+                    bail!(
+                        "step {} of '{}': the app exited ({status:?}) before its keys could be typed; screen:\n{screen}",
+                        index + 1,
+                        story.name
+                    );
+                }
+                Err(err) => {
+                    let screen = mask(&plain_text(session.screen()), &secrets);
+                    bail!(
+                        "step {} of '{}' (keys '{}'): the app did not become ready for the keys: {err:#}; screen:\n{screen}",
+                        index + 1,
+                        story.name,
+                        mask(&step.keys, &typed)
+                    );
+                }
             }
+            session.send_key(key)?;
+            keys_typed += 1;
         }
         let expect = step
             .expect
             .as_deref()
             .map(|e| fill(e, values))
             .transpose()?;
-        let wait = if step.long { waits.long } else { waits.step };
         let deadline = Instant::now() + wait;
         // A lone Enter the app refused as busy is typed again, as a person would; never text
         // or a toggle. An accepted key clears the notice, so it is not repeated.
@@ -218,6 +235,7 @@ pub fn replay(
             }
             if lone_enter && shows(&plain, BUSY_NOTICE) && Instant::now() >= retry_at {
                 session.send_key(b"\r")?;
+                keys_typed += 1;
                 retry_at = Instant::now() + RETRY_PAUSE;
             }
             let left = deadline.saturating_duration_since(Instant::now());
