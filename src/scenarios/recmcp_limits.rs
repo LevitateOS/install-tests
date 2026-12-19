@@ -104,12 +104,36 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     masked(result, run_dir, machine.boots, &[UI_PASSWORD, OTHERS_PASSWORD])
 }
 
+/// The shared system picture lists enabled units with a table whose wrapping
+/// and column widths can differ between two reads of the same state on the
+/// serial console. Collapse that table to one whitespace-normalized line in
+/// the picture script before any before/after comparison.
+fn normalize_picture(guest: &mut dyn Guest) -> Result<()> {
+    const ENABLED: &str = r#"echo "== enabled"; systemctl list-unit-files --state=enabled --no-legend --no-pager"#;
+    const STABLE: &str = r#"echo "== enabled"; systemctl list-unit-files --state=enabled --no-legend --no-pager | tr '\n' ' ' | tr -s ' '; echo"#;
+    let _ = picture(guest)?;
+    let script = crate::guest::run(
+        guest,
+        "reading the picture script",
+        "cat /run/mcp-picture.sh",
+        Budget::Command,
+    )?;
+    let patched = script.replace(ENABLED, STABLE);
+    ensure!(
+        patched != script,
+        "the picture script no longer has the enabled-unit listing this scenario normalizes"
+    );
+    write_file(guest, &patched, "/run/mcp-picture.sh")?;
+    Ok(())
+}
+
 fn limits(machine: &mut Machine) -> Result<String> {
     let log = machine.run_dir.join("mcp.log");
     let me = Person::new(UI_USER, UI_PASSWORD);
 
     let mut sys = machine.boot()?;
     let guest = sys.console()?;
+    normalize_picture(guest)?;
     let command = shipped_command(guest)?;
     let mut mcp = Mcp::open(guest, &me, &command, &log)?;
     let start = too_early(guest, &mut mcp, &me)?;
