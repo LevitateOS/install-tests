@@ -236,10 +236,10 @@ pub(super) fn run(h: &Harness, input: &ContainerRun, run_dir: &Path) -> Result<S
     };
     let identity = &variant.contract.identity;
     ensure!(
-        field("NAME").as_deref() == Some(identity.os_name.as_str()),
+        field("NAME").as_deref() == Some(distro_builder::container::NAME),
         "/etc/os-release NAME is {:?}, expected {:?}\n{os_release}",
         field("NAME"),
-        identity.os_name
+        distro_builder::container::NAME
     );
     ensure!(
         field("ID").as_deref() == Some(identity.os_id.as_str()),
@@ -294,7 +294,7 @@ pub(super) fn run(h: &Harness, input: &ContainerRun, run_dir: &Path) -> Result<S
          acorn can write /work and /var/home/acorn, and recmcp answers initialize and tools/list ({tool_count} tools)",
         identity.os_version,
         crate::release_cache::sha256_file(tar)?,
-        identity.os_name,
+        distro_builder::container::NAME,
         identity.os_id,
         identity.os_version,
     );
