@@ -12,6 +12,7 @@ mod ab_trial;
 mod ab_unhealthy_other;
 mod busybox_reproducible;
 mod cold_fetch;
+mod container;
 mod group_mirror_fallback;
 mod guest_session;
 mod guest_shell;
@@ -57,7 +58,7 @@ use crate::private_sources::private_files;
 use crate::qemu::session::{self, Ssh, Vars, VmSpec};
 use crate::release_cache;
 use crate::qemu::{Console, wait_installed_boot, wait_live_boot};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use colored::Colorize;
 use distro_builder::install_ux::{LAUNCHER, PROBE_PREFIX, SMOKE_ENV, SPLIT, SPLIT_SMOKE_OK};
 use distro_contract::runs::{self, InstallDriver, Run, RunManifest, RunRef, RunStatus};
@@ -116,11 +117,19 @@ pub(crate) struct ReleaseIso {
     run: RunRef,
 }
 
+/// The AcornOCI container product run and its archive.
+pub(crate) struct ContainerRun {
+    pub(crate) tar: PathBuf,
+    run: RunRef,
+}
+
 /// A scenario's inputs (`ScenarioId::input`), resolved to what exists on disk.
 struct Inputs {
     iso: Option<ReleaseIso>,
     /// The install run it boots; `None` also for a scenario that makes its own.
     install: Option<InstallRun>,
+    /// The container product run the container scenario checks.
+    container: Option<ContainerRun>,
     flavour: Flavour,
     /// `--from-release`, which decides what `update` installs.
     from_release: Option<u64>,
@@ -154,6 +163,9 @@ impl Inputs {
         // A scenario that installs the published 1.0 itself takes one only when it is named.
         let takes_install = input.install_run
             || (scenario.installs_published_1_0() && options.install_run.is_some());
+        let container = (scenario == ScenarioId::Container)
+            .then(|| resolve_container(repo, distro_id))
+            .transpose()?;
         let channel_serial = (scenario == ScenarioId::Update && options.from_release.is_none())
             .then(|| {
                 let os_id = load_variant(repo, distro_id)?.contract.identity.os_id;
@@ -171,6 +183,7 @@ impl Inputs {
             install: takes_install
                 .then(|| resolve_install_selected(repo, distro_id, options, scenario.needs_ui_driver()))
                 .transpose()?,
+            container,
         })
     }
 
@@ -187,14 +200,37 @@ impl Inputs {
             .with_context(|| format!("the registry gives {scenario} no install-run input"))
     }
 
+    fn container(&self, scenario: ScenarioId) -> Result<&ContainerRun> {
+        self.container
+            .as_ref()
+            .with_context(|| format!("the registry gives {scenario} no container input"))
+    }
+
     /// The runs these inputs come from, for the run record.
     fn refs(&self) -> Vec<RunRef> {
         self.iso
             .iter()
             .map(|release| release.run.clone())
             .chain(self.install.iter().map(|install| install.run.clone()))
+            .chain(self.container.iter().map(|container| container.run.clone()))
             .collect()
     }
+}
+
+/// The newest successful container product run and its archive.
+fn resolve_container(repo: &Path, distro_id: &str) -> Result<ContainerRun> {
+    let (dir, manifest) = runs::latest_success(&runs::release_dir(repo, distro_id, ProductId::Container))?
+        .ok_or_else(|| Missing::Container { distro: distro_id.to_string() })?;
+    let tar = dir.join("acornoci.oci.tar");
+    ensure!(
+        tar.is_file(),
+        "the container run {} has no acornoci.oci.tar; rebuild the container product",
+        dir.display()
+    );
+    Ok(ContainerRun {
+        tar,
+        run: manifest.reference(),
+    })
 }
 
 /// The variant `distro_id` of the checkout at `repo`, loaded once for the run.
@@ -491,6 +527,7 @@ pub fn run(
                 | ScenarioId::BusyboxReproducible
                 | ScenarioId::ChannelTrust
                 | ScenarioId::ChannelCompat10
+                | ScenarioId::Container
         )
     });
     let harness = Harness::new(repo, distro_id, options, boots)?;
@@ -711,6 +748,7 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Outcome> {
             ScenarioId::RecmcpLimits => recmcp_limits::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::RecmcpEvents => recmcp_events::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::RecmcpAgent => recmcp_agent::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::Container => container::run(h, inputs.container(scenario)?, &run.dir),
         }
     })();
 
@@ -1691,6 +1729,12 @@ fn scenario_input_fingerprint(
         ));
         parts.push(install_identity(run_dir)?);
     }
+    if let Some(container) = &inputs.container {
+        parts.push(format!("container-tar:{}", artifact_digest(&container.tar)?));
+        let digest = fs::read_to_string(container.tar.with_file_name("acornoci.oci.tar.digest"))
+            .with_context(|| format!("reading the container digest beside {}", container.tar.display()))?;
+        parts.push(format!("container-digest:{}", digest.trim()));
+    }
     Ok(parts.join(";"))
 }
 
@@ -2062,6 +2106,12 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "the published <os>-1 base could not be downloaded from LevitateOS/releases",
             "the 1.0 recupdate is static musl, so a glibc host is not the problem: if it cannot execute here, the error from `--version` names the reason (wrong architecture or a damaged binary); pass --os for the other OS or run it where it executes",
             "a channel written the new way is refused: keep every new field optional and the stable channel's .sig one line until the cut-off (distro/keys/release/README.md)",
+        ],
+        ScenarioId::Container => &[
+            "the container product was not built: cargo xtask build container acorn",
+            "the archive's sidecar digest does not match the OCI manifest inside acornoci.oci.tar (distro/builder/src/container.rs, pack_oci)",
+            "Podman is missing or cannot load/run the image on this host: check `podman --version` and the run log",
+            "the container's /etc/os-release differs from the AcornOS contract, or recmcp/Recipe/the acorn account are missing from the image (distro/builder/src/container.rs, installed-system.rhai)",
         ],
         ScenarioId::ReleaseMedia => &[
             "the release initramfs has test hooks: recinit rendered test_hooks.fragment for a release /init (the combiner passes test_hooks only to test products)",

@@ -155,6 +155,7 @@ impl Evidence {
             | ScenarioId::ChannelCompat10
             | ScenarioId::UpdateBridge
             | ScenarioId::ColdFetch
+            | ScenarioId::Container
             | ScenarioId::Update => None,
             ScenarioId::TestLiveSsh
             | ScenarioId::TestInstallBase

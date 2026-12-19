@@ -1,0 +1,304 @@
+//! AcornOCI: the `container` product archive, verified and run on the host.
+//!
+//! No VM: the OCI layout tar must match its recorded manifest digest, load in
+//! Podman to that digest, and run the container system the AcornOS contract
+//! describes (os-release, recmcp, Recipe, the acorn account).
+
+use super::{ContainerRun, Harness, NotRunHere};
+use anyhow::{Context, Result, bail, ensure};
+use colored::Colorize;
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+const DIGEST_FILE: &str = "acornoci.oci.tar.digest";
+
+/// Run podman with `args`, returning its standard output; on failure the error
+/// has both streams.
+fn podman(args: &[&str], what: &str) -> Result<String> {
+    let output = Command::new("podman")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("running podman {what}"))?;
+    if !output.status.success() {
+        bail!(
+            "podman {what} failed ({}):\n{}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+struct RemoveContainer(String);
+
+impl Drop for RemoveContainer {
+    fn drop(&mut self) {
+        let _ = Command::new("podman")
+            .args(["rm", "-f", &self.0])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn send(stdin: &mut impl Write, message: &Value) -> Result<()> {
+    writeln!(stdin, "{}", serde_json::to_string(message)?)?;
+    stdin.flush()?;
+    Ok(())
+}
+
+fn answer(rx: &Receiver<String>, id: u64, timeout: Duration) -> Result<Value> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .with_context(|| format!("recmcp did not answer request {id} within {timeout:?}"))?;
+        let line = rx
+            .recv_timeout(left)
+            .map_err(|_| anyhow::anyhow!("recmcp did not answer request {id} within {timeout:?}"))?;
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if message.get("id").and_then(Value::as_u64) == Some(id) {
+            return Ok(message);
+        }
+    }
+}
+
+/// Speak MCP to the container's recmcp: initialize, then list tools.
+fn probe_recmcp(container: &str) -> Result<usize> {
+    let mut child: Child = Command::new("podman")
+        .args(["exec", "-i", container, "recmcp", "--host-asks"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("starting recmcp in the AcornOCI container")?;
+    let stdout = child.stdout.take().context("recmcp has no stdout")?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let result = (|| -> Result<usize> {
+        let mut stdin = child.stdin.take().context("recmcp has no stdin")?;
+        send(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "acornoci-container-scenario", "version": "1"}
+                }
+            }),
+        )?;
+        let init = answer(&rx, 1, Duration::from_secs(20))?;
+        ensure!(
+            init.get("error").is_none(),
+            "recmcp initialize failed: {init}"
+        );
+        ensure!(
+            init["result"]["protocolVersion"].as_str().is_some_and(|v| !v.is_empty()),
+            "recmcp initialize returned no protocolVersion: {init}"
+        );
+        send(
+            &mut stdin,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+        )?;
+        send(
+            &mut stdin,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        )?;
+        let list = answer(&rx, 2, Duration::from_secs(20))?;
+        ensure!(
+            list.get("error").is_none(),
+            "recmcp tools/list failed: {list}"
+        );
+        let tools = list["result"]["tools"]
+            .as_array()
+            .context("recmcp tools/list returned no tools array")?;
+        ensure!(
+            tools.iter().any(|t| t["name"] == "container"),
+            "recmcp tools/list has no `container` tool: {list}"
+        );
+        ensure!(
+            tools.len() >= 5,
+            "recmcp tools/list returned only {} tools",
+            tools.len()
+        );
+        Ok(tools.len())
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+pub(super) fn run(h: &Harness, input: &ContainerRun, run_dir: &Path) -> Result<String> {
+    let variant = &h.variant;
+    ensure!(
+        variant.id == "acorn",
+        "the container product is built from acorn, not {}",
+        variant.id
+    );
+    let tar = &input.tar;
+    let digest = distro_builder::container::oci_manifest_digest(tar)
+        .with_context(|| format!("verifying {}", tar.display()))?;
+    let sidecar_path = tar
+        .parent()
+        .context("the container archive has no parent folder")?
+        .join(DIGEST_FILE);
+    let sidecar = fs::read_to_string(&sidecar_path)
+        .with_context(|| format!("reading {}", sidecar_path.display()))?
+        .trim()
+        .trim_start_matches("sha256:")
+        .to_ascii_lowercase();
+    let computed = digest
+        .strip_prefix("sha256:")
+        .context("the OCI manifest digest has no sha256: prefix")?;
+    ensure!(
+        sidecar == computed,
+        "{} says sha256:{sidecar}, but the archive manifest hashes to {digest}",
+        sidecar_path.display()
+    );
+
+    let podman_version = match Command::new("podman").arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+        Ok(out) => bail!(
+            "podman --version failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(NotRunHere(
+                "the container scenario needs Podman on the host".to_string(),
+            )
+            .into());
+        }
+        Err(e) => return Err(e).context("running podman --version"),
+    };
+
+    eprintln!("{} loading {} into Podman", ">>".cyan(), tar.display());
+    let tar_arg = tar.to_string_lossy().into_owned();
+    let loaded_output = podman(&["load", "-i", &tar_arg], "loading the AcornOCI archive")?;
+    let loaded = loaded_output
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("Loaded image:").map(str::trim))
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("podman load printed no 'Loaded image:' line:\n{loaded_output}"))?
+        .to_string();
+    let inspected = podman(
+        &["inspect", "--format", "{{.Digest}}", &loaded],
+        "inspecting the loaded AcornOCI image",
+    )?
+    .trim()
+    .to_string();
+    ensure!(
+        inspected == digest,
+        "Podman loaded image digest {inspected}, but the archive's manifest is {digest}"
+    );
+
+    let name = format!("acornoci-scenario-{}", std::process::id());
+    let _ = Command::new("podman")
+        .args(["rm", "-f", &name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    podman(
+        &["run", "-d", "--init", "--name", &name, &loaded, "sleep", "infinity"],
+        "starting the AcornOCI container",
+    )?;
+    let _guard = RemoveContainer(name.clone());
+
+    let os_release = podman(&["exec", &name, "cat", "/etc/os-release"], "reading /etc/os-release")?;
+    let field = |key: &str| -> Option<String> {
+        os_release.lines().find_map(|line| {
+            line.strip_prefix(&format!("{key}="))
+                .map(|v| v.trim().trim_matches('"').to_string())
+        })
+    };
+    let identity = &variant.contract.identity;
+    ensure!(
+        field("NAME").as_deref() == Some(identity.os_name.as_str()),
+        "/etc/os-release NAME is {:?}, expected {:?}\n{os_release}",
+        field("NAME"),
+        identity.os_name
+    );
+    ensure!(
+        field("ID").as_deref() == Some(identity.os_id.as_str()),
+        "/etc/os-release ID is {:?}, expected {:?}\n{os_release}",
+        field("ID"),
+        identity.os_id
+    );
+    ensure!(
+        field("VERSION_ID").as_deref() == Some(identity.os_version.as_str()),
+        "/etc/os-release VERSION_ID is {:?}, expected {:?}\n{os_release}",
+        field("VERSION_ID"),
+        identity.os_version
+    );
+
+    let tools = podman(
+        &[
+            "exec",
+            &name,
+            "sh",
+            "-c",
+            "test -x /usr/bin/recipe && test -x /usr/bin/recmcp && recipe --version | head -1 && recmcp --version | head -1",
+        ],
+        "checking recipe and recmcp in the container",
+    )?;
+    ensure!(
+        tools.lines().any(|l| l.contains("recipe")) && tools.lines().any(|l| l.starts_with("recmcp ")),
+        "the container's recipe/recmcp versions are unexpected:\n{tools}"
+    );
+
+    let account = podman(
+        &[
+            "exec",
+            "-u",
+            "acorn",
+            &name,
+            "sh",
+            "-c",
+            "id -un; test -w /work && echo work-writable; test -w /var/home/acorn && echo home-writable",
+        ],
+        "checking the acorn account in the container",
+    )?;
+    let lines: Vec<&str> = account.lines().map(str::trim).collect();
+    ensure!(
+        lines.contains(&"acorn") && lines.contains(&"work-writable") && lines.contains(&"home-writable"),
+        "the acorn account or its writable folders are wrong:\n{account}"
+    );
+
+    let tool_count = probe_recmcp(&name)?;
+    let evidence = format!(
+        "AcornOCI {} manifest {digest} (tar SHA-256 {}), loaded by {podman_version} with the same digest; \
+         /etc/os-release is NAME={} ID={} VERSION_ID={}, the image carries recipe and recmcp, \
+         acorn can write /work and /var/home/acorn, and recmcp answers initialize and tools/list ({tool_count} tools)",
+        identity.os_version,
+        crate::release_cache::sha256_file(tar)?,
+        identity.os_name,
+        identity.os_id,
+        identity.os_version,
+    );
+    fs::write(run_dir.join("evidence.txt"), format!("{evidence}\n"))
+        .with_context(|| format!("writing {}/evidence.txt", run_dir.display()))?;
+    Ok(evidence)
+}
