@@ -8,7 +8,20 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 scenario_header "Test Installed Boot"
 
 section_header "Boot"
-test_command "Start-up finished" "svc_boot_done"
+# The serial getty can accept the login before multi-user.target has finished;
+# give systemd up to two minutes to settle before judging the boot.
+boot_done() {
+    i=0
+    while [ "$i" -lt 120 ]; do
+        svc_boot_done && return 0
+        sleep 1
+        i=$((i + 1))
+    done
+    echo "systemctl is-system-running: $(systemctl is-system-running 2>&1 || true)"
+    svc_failed
+    return 1
+}
+test_command "Start-up finished" "boot_done"
 test_command "No service failed" "[ -z \"\$(svc_failed)\" ] || { svc_failed; false; }"
 test_command "PID 1 is the init system" "[ \"\$(cat /proc/1/comm)\" = \"$(svc_pid1)\" ]"
 test_file_exists /etc/fstab "fstab present"
