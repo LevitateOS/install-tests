@@ -2175,7 +2175,7 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "the login screen's focus order changed: the harness presses Enter on the user list, types the password, presses Enter (tools/reclogin/README.md)",
             "the session started but its desktop, PipeWire or WirePlumber did not: see 2-session.png and the user's journal",
             "AcornOS: XLibre does not drive the VM's display (virtio-gpu): see 2-session.png and /var/log/Xorg.0.log",
-            "the privilege tool lets the user in without a password (sudo NOPASSWD, doas nopass) or not at all (not in wheel)",
+            "the privilege tool lets the user in without a password (a general sudo NOPASSWD or doas nopass rule; Recipe's command-scoped guard rule is expected) or not at all (not in wheel)",
         ],
         ScenarioId::SuspendLock => &[
             "the install run was made by the tools, not through the install screen: install with --driver ui (only that makes the user scenario)",

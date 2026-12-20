@@ -408,7 +408,8 @@ X and lxqt-session and lxqt-panel), PipeWire and WirePlumber with their sockets
 tool must ask for the password and take it. sudo is asked live, with the password
 piped to `sudo -S`. doas reads a password only from a terminal, so on AcornOS
 this is shown by its rule, not by a live prompt: read as root, `/etc/doas.conf`
-has `permit persist :wheel` and no `nopass`, and the user is in `wheel`. After
+has `permit persist :wheel` and no general `nopass` rule (Recipe's restricted
+guard has its own command-scoped `nopass` rule), and the user is in `wheel`. After
 `loginctl terminate-user` and a wrong password no session starts and
 the login screen is still up. Screenshots `1-greeter.png` to `4-refused.png` go
 into the run folder.

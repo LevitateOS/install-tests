@@ -90,13 +90,18 @@ in_wheel() {
 }
 
 # doas, read as root (/etc/doas.conf is 0440 root): the rule for the admin group
-# asks for a password (`permit persist :wheel`) and no rule says nopass. doas
-# reads a password only from a terminal, so the rule, not a live prompt, shows
-# that it asks for and takes the user's password.
+# asks for a password (`permit persist :wheel`) and no general rule says nopass.
+# Recipe installs one command-scoped nopass rule for its restricted guard
+# (cmd /usr/libexec/recipe/recipe-ginux-guard); it grants only that program, not
+# root. doas reads a password only from a terminal, so the rule, not a live
+# prompt, shows that it asks for and takes the user's password.
 doas_rule_asks() {
     conf=${SCENARIO_PRIVILEGE_CONFIG:-/etc/doas.conf}
-    grep -Eq '^[[:space:]]*permit[[:space:]]+persist[[:space:]]+:wheel([[:space:]]|$)' "$conf" &&
-        ! grep -Eq '^[[:space:]]*permit[[:space:]].*nopass' "$conf"
+    grep -Eq '^[[:space:]]*permit[[:space:]]+persist[[:space:]]+:wheel([[:space:]]|$)' "$conf" || return 1
+    ! grep -Ev '^[[:space:]]*(#|$)' "$conf" |
+        grep -E '^[[:space:]]*permit[[:space:]].*[[:space:]]nopass([[:space:]]|$)' |
+        grep -Ev 'cmd[[:space:]]+/usr/libexec/recipe/recipe-ginux-guard([[:space:]]|$)' |
+        grep -q .
 }
 
 # A password is needed to become root.
