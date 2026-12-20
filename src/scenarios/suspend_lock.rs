@@ -2,25 +2,30 @@
 //! install screen (`install --driver ui`) locks across a suspend and wake.
 //! Over the serial console, as root, `suspend-lock.sh` checks each phase; the
 //! login and lock screens are typed through the VM's keyboard the way a
-//! person does (`recqemu::libvirt::Domain::send_keys`); the suspend is
-//! `systemctl suspend` on systemd (loginctl dropped the verb) or `loginctl
-//! suspend` on elogind, on the serial console, the wake `virsh dompmwakeup`.
-//! The domain advertises S3 to the guest (`<pm><suspend-to-mem
-//! enabled='yes'/>`, this scenario's `VmSpec` only). The password is masked
-//! in every log the run leaves. Design:
+//! person does (`virsh send-key`); the suspend is `systemctl suspend` on
+//! systemd (loginctl dropped the verb) or `loginctl suspend` on elogind, on
+//! the serial console, the wake `virsh dompmwakeup`. The domain advertises S3
+//! to the guest (`<pm><suspend-to-mem enabled='yes'/>`, this scenario only)
+//! and uses a PCIe virtio-gpu-pci with QEMU's `x-pcie-pm-no-soft-reset=on`,
+//! because QEMU's default conventional-PCI virtio-vga is soft-reset on S3 and
+//! leaves Xorg waiting in the virtio-gpu queue after wake. The password is
+//! masked in every log the run leaves. Design:
 //! docs/production-readiness-designs/18-hardware-enablement.md, lines 285-300.
 
 use super::install::{UI_PASSWORD, UI_USER};
 use super::{Harness, InstallRun, overlay_install, scenario_evidence};
 use crate::budget::Budget;
 use crate::guest;
-use crate::qemu::session::{self, Vars, VmSpec};
+use crate::qemu::Console;
 use crate::qemu::wait_installed_boot;
 use crate::story::mask;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use distro_contract::ScenarioId;
+use distro_contract::Variant;
 use distro_contract::profile::Flavour;
 use recqemu::Guest;
+use recqemu::libvirt::{DiskCache, DomainSpec, SerialTarget, URI, UefiVars, runtime_dir, virsh};
+use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -56,14 +61,7 @@ fn drive(h: &Harness, install: &InstallRun, run_dir: &Path, serial_log: &Path) -
         );
     }
     let (disk, vars) = overlay_install(install, run_dir)?;
-    let mut vm = session::spawn(VmSpec {
-        disk: Some(&disk),
-        flavour: install.flavour,
-        vars: Vars::Existing(&vars),
-        serial_log: Some(serial_log),
-        suspend_to_mem: true,
-        ..VmSpec::new(variant, ScenarioId::SuspendLock)
-    })?;
+    let mut vm = spawn_suspend_vm(variant, &disk, &vars, serial_log)?;
     let result = steps(h, install, run_dir, &mut vm);
     if result.is_err() {
         let shot = run_dir.join("error.png");
@@ -75,11 +73,250 @@ fn drive(h: &Harness, install: &InstallRun, run_dir: &Path, serial_log: &Path) -
     result
 }
 
+struct SuspendVm {
+    name: String,
+    console: Option<Console>,
+}
+
+impl SuspendVm {
+    fn console(&mut self) -> Result<&mut Console> {
+        self.console
+            .as_mut()
+            .context("this VM's serial port goes to a terminal, not the harness")
+    }
+
+    fn domain(&self) -> SuspendDomain<'_> {
+        SuspendDomain(self)
+    }
+}
+
+struct SuspendDomain<'a>(&'a SuspendVm);
+
+impl SuspendDomain<'_> {
+    fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    fn uri(&self) -> &str {
+        URI
+    }
+
+    fn send_keys(&self, keys: &[&str]) -> Result<()> {
+        ensure!(!keys.is_empty(), "send_keys needs at least one key");
+        let mut args = vec!["send-key", self.name(), "--codeset", "linux"];
+        args.extend_from_slice(keys);
+        virsh(URI, &args)
+            .map(|_| ())
+            .with_context(|| format!("send-key {} (a key)", self.name()))
+    }
+
+    fn type_text(&self, text: &str) -> Result<()> {
+        for (i, c) in text.chars().enumerate() {
+            let chord = key_chord(c).with_context(|| {
+                format!(
+                    "no key of the US layout types a character of the text (character {})",
+                    i + 1
+                )
+            })?;
+            let keys: Vec<&str> = chord.iter().map(String::as_str).collect();
+            self.send_keys(&keys)?;
+        }
+        Ok(())
+    }
+
+    fn screenshot(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating '{}'", parent.display()))?;
+        }
+        let file = path.to_string_lossy();
+        virsh(URI, &["screenshot", self.name(), &file, "--screen", "0"]).map(|_| ())
+    }
+}
+
+impl Drop for SuspendVm {
+    fn drop(&mut self) {
+        let Ok(state) = virsh(URI, &["domstate", &self.name]) else {
+            return;
+        };
+        if state.trim().is_empty() {
+            return;
+        }
+        if let Err(err) = virsh(URI, &["destroy", &self.name]) {
+            eprintln!(
+                "warning: could not stop libvirt domain '{}' ({err:#}); stop it with: virsh -c {URI} destroy {}",
+                self.name, self.name
+            );
+        }
+    }
+}
+
+fn spawn_suspend_vm(
+    variant: &Variant,
+    disk: &Path,
+    vars: &Path,
+    serial_log: &Path,
+) -> Result<SuspendVm> {
+    let name = format!("{}-{}", variant.id, ScenarioId::SuspendLock.key());
+    let dir = runtime_dir();
+    let socket = dir.join(format!("{name}.serial"));
+    ensure!(
+        !serial_log.try_exists()?,
+        "boot transcript already exists: {}",
+        serial_log.display()
+    );
+    let absolute = |path: &Path| -> Result<std::path::PathBuf> {
+        fs::canonicalize(path).with_context(|| format!("resolving '{}'", path.display()))
+    };
+    let spec = DomainSpec {
+        name: name.clone(),
+        title: format!("Scenario VM {name}"),
+        memory_mib: DomainSpec::DESKTOP_MEMORY_MIB,
+        vcpus: DomainSpec::DEFAULT_VCPUS,
+        uefi_code: recqemu::find_ovmf()?,
+        uefi_vars: UefiVars::Existing(absolute(vars)?),
+        disk: Some(absolute(disk)?),
+        extra_disks: Vec::new(),
+        disk_cache: DiskCache::Throwaway,
+        boot_iso: None,
+        extra_cdroms: Vec::new(),
+        ssh_forward: None,
+        serial: SerialTarget::Socket(socket.clone()),
+        serial_log: serial_log.to_path_buf(),
+        suspend_to_mem: true,
+    };
+    if let Some(parent) = socket.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating '{}'", parent.display()))?;
+    }
+    match fs::remove_file(&socket) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            return Err(err).with_context(|| format!("removing '{}'", socket.display()));
+        }
+        _ => {}
+    }
+    if let Some(parent) = serial_log.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating '{}'", parent.display()))?;
+    }
+    let xml = suspend_domain_xml(&spec.xml()?)?;
+    let xml_file = tempfile::Builder::new()
+        .prefix(&format!("{name}-"))
+        .suffix(".xml")
+        .tempfile()
+        .context("writing the domain XML")?;
+    fs::write(xml_file.path(), xml)?;
+    virsh(URI, &["create", "--paused", &xml_file.path().to_string_lossy()])
+        .with_context(|| format!("starting libvirt domain '{name}' on {URI}"))?;
+    let console = match Console::connect(&socket, Budget::SerialConnect.get()) {
+        Ok(console) => console,
+        Err(err) => {
+            let _ = virsh(URI, &["destroy", &name]);
+            return Err(err).context("connecting to the serial console");
+        }
+    };
+    if let Err(err) = virsh(URI, &["resume", &name]) {
+        let _ = virsh(URI, &["destroy", &name]);
+        return Err(err).with_context(|| format!("resuming domain '{name}'"));
+    }
+    Ok(SuspendVm {
+        name,
+        console: Some(console),
+    })
+}
+
+/// The scenario's libvirt domain XML with S3-safe virtio-gpu-pci: QEMU's
+/// default virtio-vga is conventional PCI, so `x-pcie-pm-no-soft-reset` has
+/// no effect and S3 soft-resets the GPU, hanging Xorg's first dirtyfb after
+/// wake. A PCIe root port at a free slot carries virtio-gpu-pci with the
+/// option enabled.
+fn suspend_domain_xml(xml: &str) -> Result<String> {
+    let tag_end = xml.find('>').context("domain XML has no root tag")?;
+    let mut head = xml[..tag_end].to_owned();
+    if !head.contains("xmlns:qemu=") {
+        head.push_str(" xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'");
+    }
+    let mut xml = format!("{head}{}", &xml[tag_end..]);
+    let video = "<video><model type='virtio'><resolution x='1920' y='1080'/></model></video>";
+    ensure!(
+        xml.contains(video),
+        "the scenario's domain XML has no virtio video to replace"
+    );
+    xml = xml.replacen(video, "<video><model type='none'/></video>", 1);
+    let commandline = r#"  <qemu:commandline>
+    <qemu:arg value='-vga'/>
+    <qemu:arg value='none'/>
+    <qemu:arg value='-device'/>
+    <qemu:arg value='pcie-root-port,id=pci.7,bus=pcie.0,addr=0x10,port=31,chassis=7'/>
+    <qemu:arg value='-device'/>
+    <qemu:arg value='virtio-gpu-pci,bus=pci.7,id=video0,xres=1920,yres=1080,x-pcie-pm-no-soft-reset=on'/>
+  </qemu:commandline>
+</domain>"#;
+    let body = xml
+        .trim_end()
+        .strip_suffix("</domain>")
+        .context("domain XML has no closing </domain>")?;
+    Ok(format!("{body}{commandline}\n"))
+}
+
+fn key_chord(c: char) -> Option<Vec<String>> {
+    const PLAIN: &[(char, &str)] = &[
+        (' ', "KEY_SPACE"),
+        ('\n', "KEY_ENTER"),
+        ('\t', "KEY_TAB"),
+        ('-', "KEY_MINUS"),
+        ('=', "KEY_EQUAL"),
+        ('[', "KEY_LEFTBRACE"),
+        (']', "KEY_RIGHTBRACE"),
+        (';', "KEY_SEMICOLON"),
+        ('\'', "KEY_APOSTROPHE"),
+        ('`', "KEY_GRAVE"),
+        ('\\', "KEY_BACKSLASH"),
+        (',', "KEY_COMMA"),
+        ('.', "KEY_DOT"),
+        ('/', "KEY_SLASH"),
+    ];
+    const SHIFTED: &[(char, &str)] = &[
+        ('_', "KEY_MINUS"),
+        ('+', "KEY_EQUAL"),
+        ('{', "KEY_LEFTBRACE"),
+        ('}', "KEY_RIGHTBRACE"),
+        (':', "KEY_SEMICOLON"),
+        ('"', "KEY_APOSTROPHE"),
+        ('~', "KEY_GRAVE"),
+        ('|', "KEY_BACKSLASH"),
+        ('<', "KEY_COMMA"),
+        ('>', "KEY_DOT"),
+        ('?', "KEY_SLASH"),
+        ('!', "KEY_1"),
+        ('@', "KEY_2"),
+        ('#', "KEY_3"),
+        ('$', "KEY_4"),
+        ('%', "KEY_5"),
+        ('^', "KEY_6"),
+        ('&', "KEY_7"),
+        ('*', "KEY_8"),
+        ('(', "KEY_9"),
+        (')', "KEY_0"),
+    ];
+    let shift = || "KEY_LEFTSHIFT".to_string();
+    if c.is_ascii_lowercase() || c.is_ascii_digit() {
+        return Some(vec![format!("KEY_{}", c.to_ascii_uppercase())]);
+    }
+    if c.is_ascii_uppercase() {
+        return Some(vec![shift(), format!("KEY_{c}")]);
+    }
+    if let Some((_, key)) = PLAIN.iter().find(|(k, _)| *k == c) {
+        return Some(vec![key.to_string()]);
+    }
+    SHIFTED
+        .iter()
+        .find(|(k, _)| *k == c)
+        .map(|(_, key)| vec![shift(), key.to_string()])
+}
+
 fn steps(
     h: &Harness,
     install: &InstallRun,
     run_dir: &Path,
-    vm: &mut session::Vm,
+    vm: &mut SuspendVm,
 ) -> Result<String> {
     let variant = &h.variant;
     {
@@ -96,7 +333,7 @@ fn steps(
         }
     }
     let desktop = variant.contract.profile.desktop.as_str().to_string();
-    let phase = |vm: &mut session::Vm, phase: &str| -> Result<String> {
+    let phase = |vm: &mut SuspendVm, phase: &str| -> Result<String> {
         guest::run_evidence(
             vm.console()?,
             variant,
@@ -191,7 +428,7 @@ fn steps(
     ))
 }
 
-fn log_in(vm: &session::Vm, password: &str) -> Result<()> {
+fn log_in(vm: &SuspendVm, password: &str) -> Result<()> {
     let domain = vm.domain();
     domain.send_keys(&["KEY_ENTER"])?;
     std::thread::sleep(Duration::from_secs(2));
@@ -202,7 +439,7 @@ fn log_in(vm: &session::Vm, password: &str) -> Result<()> {
 /// A password typed at a lock screen (kscreenlocker, xscreensaver): no
 /// leading Enter, which at a locker submits an empty password first and its
 /// refusal delay can swallow the real one. A harmless key wakes the display.
-fn unlock(vm: &session::Vm, password: &str) -> Result<()> {
+fn unlock(vm: &SuspendVm, password: &str) -> Result<()> {
     let domain = vm.domain();
     domain.send_keys(&["KEY_LEFTSHIFT"])?;
     std::thread::sleep(Duration::from_secs(2));
@@ -211,14 +448,14 @@ fn unlock(vm: &session::Vm, password: &str) -> Result<()> {
 }
 
 /// A screenshot with the display woken first: a harmless key, then the shot.
-fn shot(vm: &session::Vm, run_dir: &Path, name: &str) -> Result<()> {
+fn shot(vm: &SuspendVm, run_dir: &Path, name: &str) -> Result<()> {
     vm.domain().send_keys(&["KEY_LEFTSHIFT"])?;
     std::thread::sleep(Duration::from_secs(2));
     vm.domain().screenshot(&run_dir.join(name))
 }
 
 /// The domain's libvirt state (`running`, `pmsuspended`, ...).
-fn domstate(vm: &session::Vm) -> Result<String> {
+fn domstate(vm: &SuspendVm) -> Result<String> {
     let uri = vm.domain().uri().to_owned();
     let name = vm.domain().name().to_owned();
     Ok(recqemu::libvirt::virsh(&uri, &["domstate", &name])?
@@ -227,7 +464,7 @@ fn domstate(vm: &session::Vm) -> Result<String> {
 }
 
 /// Wait until the domain reports `want`, polling with a time limit.
-fn wait_domstate(vm: &mut session::Vm, want: &str, timeout: Duration) -> Result<()> {
+fn wait_domstate(vm: &mut SuspendVm, want: &str, timeout: Duration) -> Result<()> {
     let started = Instant::now();
     loop {
         let state = domstate(vm)?;
@@ -248,7 +485,7 @@ fn wait_domstate(vm: &mut session::Vm, want: &str, timeout: Duration) -> Result<
 /// a foreground suspend freezes the shell before the command's done marker
 /// comes back, and the marker protocol gets out of step. The `pmsuspended`
 /// poll after it is the check.
-fn suspend(vm: &mut session::Vm) -> Result<()> {
+fn suspend(vm: &mut SuspendVm) -> Result<()> {
     let outcome = vm.console()?.exec(
         "(sleep 3; if command -v systemctl >/dev/null 2>&1; then systemctl suspend; else loginctl suspend; fi) >/dev/null 2>&1 &",
         Budget::Command.get(),
@@ -263,7 +500,7 @@ fn suspend(vm: &mut session::Vm) -> Result<()> {
 }
 
 /// Wake the suspended domain.
-fn wake(vm: &session::Vm) -> Result<()> {
+fn wake(vm: &SuspendVm) -> Result<()> {
     let uri = vm.domain().uri().to_owned();
     let name = vm.domain().name().to_owned();
     recqemu::libvirt::virsh(&uri, &["dompmwakeup", &name])
@@ -274,7 +511,7 @@ fn wake(vm: &session::Vm) -> Result<()> {
 /// Wait until the serial console answers again after the wake. The shell
 /// froze with the guest, so this waits with a probe rather than `exec`: a
 /// timed-out `exec` would leave its done marker pending for the next command.
-fn wait_console_back(vm: &mut session::Vm) -> Result<()> {
+fn wait_console_back(vm: &mut SuspendVm) -> Result<()> {
     let started = Instant::now();
     let mut last = None;
     while started.elapsed() < CONSOLE_BACK {
@@ -304,7 +541,7 @@ fn wait_console_back(vm: &mut session::Vm) -> Result<()> {
 /// DISPLAY and XAUTHORITY of the user's lxqt-session (the authority file is
 /// per session, tools/reclogin/src/bin/reclogind/xserver.rs). Mirrors the
 /// `locked` phase of `suspend-lock.sh`, which stays the oracle.
-fn locked_now(vm: &mut session::Vm, desktop: &str) -> Result<bool> {
+fn locked_now(vm: &mut SuspendVm, desktop: &str) -> Result<bool> {
     let user = recqemu::shell_quote(UI_USER);
     let check = match desktop {
         // Wrapped in a subshell: `exit` reports the lock state without
@@ -329,7 +566,7 @@ fn locked_now(vm: &mut session::Vm, desktop: &str) -> Result<bool> {
 }
 
 /// DISPLAY and XAUTHORITY from the environment of the user's lxqt-session.
-fn acorn_display(vm: &mut session::Vm) -> Result<(String, String)> {
+fn acorn_display(vm: &mut SuspendVm) -> Result<(String, String)> {
     let user = recqemu::shell_quote(UI_USER);
     let probe = format!(
         "uid=$(id -u {user}) && pid='' && \
@@ -362,7 +599,7 @@ fn acorn_display(vm: &mut session::Vm) -> Result<(String, String)> {
 }
 
 /// Wait until the lock state is `locked` (or not), polling with a limit.
-fn wait_locked(vm: &mut session::Vm, desktop: &str, locked: bool) -> Result<()> {
+fn wait_locked(vm: &mut SuspendVm, desktop: &str, locked: bool) -> Result<()> {
     let started = Instant::now();
     loop {
         if locked_now(vm, desktop)? == locked {
@@ -382,7 +619,7 @@ fn wait_locked(vm: &mut session::Vm, desktop: &str, locked: bool) -> Result<()> 
 
 /// A wrong password must leave the session locked for a while, not just at
 /// one instant: poll that it stays locked, and fail as soon as it does not.
-fn hold_locked(vm: &mut session::Vm, desktop: &str) -> Result<()> {
+fn hold_locked(vm: &mut SuspendVm, desktop: &str) -> Result<()> {
     let started = Instant::now();
     while started.elapsed() < WRONG_HOLD {
         if !locked_now(vm, desktop)? {
@@ -394,7 +631,7 @@ fn hold_locked(vm: &mut session::Vm, desktop: &str) -> Result<()> {
 }
 
 /// The user's logind session id.
-fn session_id(vm: &mut session::Vm) -> Result<String> {
+fn session_id(vm: &mut SuspendVm) -> Result<String> {
     let user = recqemu::shell_quote(UI_USER);
     let outcome = vm.console()?.exec(
         &format!("loginctl list-sessions --no-legend 2>/dev/null | awk -v user={user} '$3 == user {{ print $1; exit }}'"),
@@ -409,7 +646,7 @@ fn session_id(vm: &mut session::Vm) -> Result<String> {
 
 /// The desktop's processes as the user (`name pid`, sorted): the same pids
 /// must run after the sleep as before it.
-fn desktop_pids(vm: &mut session::Vm, desktop: &str) -> Result<Vec<String>> {
+fn desktop_pids(vm: &mut SuspendVm, desktop: &str) -> Result<Vec<String>> {
     let names = match desktop {
         "plasma" => "kwin_wayland kwin_x11 plasmashell pipewire wireplumber",
         "lxqt" => "X Xorg Xlibre lxqt-session lxqt-panel pipewire wireplumber",
@@ -437,7 +674,7 @@ fn desktop_pids(vm: &mut session::Vm, desktop: &str) -> Result<Vec<String>> {
 /// with its DISPLAY and XAUTHORITY (liblxqt's default is `xdg-screensaver
 /// lock`, which is `xscreensaver-command -lock` with XScreenSaver running;
 /// `lxqt.rhai` configures that command in place).
-fn lock_by_person(vm: &mut session::Vm, desktop: &str) -> Result<()> {
+fn lock_by_person(vm: &mut SuspendVm, desktop: &str) -> Result<()> {
     match desktop {
         "plasma" => {
             // Named by session id: without one `loginctl` locks the
@@ -476,7 +713,7 @@ fn lock_by_person(vm: &mut session::Vm, desktop: &str) -> Result<()> {
 
 /// Wait until a session of the user exists (`present`) or none does, polling
 /// `loginctl` over the serial console.
-fn wait_for_session(vm: &mut session::Vm, present: bool) -> Result<()> {
+fn wait_for_session(vm: &mut SuspendVm, present: bool) -> Result<()> {
     let started = Instant::now();
     let check = format!(
         "loginctl list-sessions --no-legend 2>/dev/null | awk '{{print $3}}' | grep -qx {UI_USER}"
