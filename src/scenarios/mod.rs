@@ -1839,12 +1839,19 @@ fn artifact_digest(path: &Path) -> Result<String> {
 }
 
 /// A hash of the names and contents of the files at or under `paths`, but for those in `skip`.
+///
+/// Symbolic links are hashed by their target path and never followed: a
+/// product's test-hooks tree carries links into the guest root (such as
+/// OpenRC's `/etc/runlevels/default/sshd -> /etc/init.d/sshd`), which do not
+/// exist at that absolute path on the host.
 fn content_hash(paths: &[PathBuf], skip: &BTreeSet<PathBuf>) -> Result<u64> {
     use std::hash::{Hash, Hasher};
     let mut files = Vec::new();
     let mut pending = paths.to_vec();
     while let Some(path) = pending.pop() {
-        if path.is_dir() {
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("reading '{}'", path.display()))?;
+        if meta.is_dir() {
             for entry in
                 fs::read_dir(&path).with_context(|| format!("reading '{}'", path.display()))?
             {
@@ -1864,7 +1871,7 @@ fn content_hash(paths: &[PathBuf], skip: &BTreeSet<PathBuf>) -> Result<u64> {
         static MEMO: OnceLock<Mutex<std::collections::HashMap<String, u64>>> = OnceLock::new();
         let mut key = String::new();
         for file in &files {
-            let meta = fs::metadata(file)
+            let meta = fs::symlink_metadata(file)
                 .with_context(|| format!("reading '{}'", file.display()))?;
             key.push_str(&format!(
                 "{}:{}:{}:{}:{}:{};",
@@ -1875,6 +1882,11 @@ fn content_hash(paths: &[PathBuf], skip: &BTreeSet<PathBuf>) -> Result<u64> {
                 meta.ctime(),
                 meta.ctime_nsec()
             ));
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(file)
+                    .with_context(|| format!("reading link '{}'", file.display()))?;
+                key.push_str(&format!("->{};", target.display()));
+            }
         }
         if let Some(hit) = MEMO
             .get()
@@ -1886,14 +1898,22 @@ fn content_hash(paths: &[PathBuf], skip: &BTreeSet<PathBuf>) -> Result<u64> {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         for file in &files {
             file.hash(&mut hasher);
-            fs::read(file)
-                .with_context(|| format!("reading '{}'", file.display()))?
-                .hash(&mut hasher);
+            let meta = fs::symlink_metadata(file)
+                .with_context(|| format!("reading '{}'", file.display()))?;
+            if meta.file_type().is_symlink() {
+                fs::read_link(file)
+                    .with_context(|| format!("reading link '{}'", file.display()))?
+                    .hash(&mut hasher);
+            } else {
+                fs::read(file)
+                    .with_context(|| format!("reading '{}'", file.display()))?
+                    .hash(&mut hasher);
+            }
         }
         let finish = hasher.finish();
         let memo = MEMO.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-        if let Ok(mut known) = memo.lock() {
-            known.insert(key, finish);
+        if let Ok(mut memo) = memo.lock() {
+            memo.insert(key, finish);
         }
         Ok(finish)
     }
