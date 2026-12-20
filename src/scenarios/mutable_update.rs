@@ -302,8 +302,12 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     // The init system reports nothing failed.
     match init {
         InitSystem::Openrc => {
-            let crashed = sys.sh("rc-status --crashed 2>&1")?;
-            ensure!(crashed.is_empty(), "OpenRC reports crashed services on the updated system:\n{crashed}");
+            // rc-status --crashed exits 1 when it lists none, 0 when it lists some.
+            let (code, crashed) = sys.code("rc-status --crashed 2>&1", Budget::Command)?;
+            ensure!(
+                code == 1 && crashed.trim().is_empty(),
+                "OpenRC reports crashed services on the updated system (rc-status exited {code}):\n{crashed}"
+            );
         }
         InitSystem::Systemd => {
             let (_, state) = sys.code("systemctl is-system-running --wait 2>&1", Budget::Started)?;

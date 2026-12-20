@@ -863,8 +863,12 @@ fn update_from(
     // The init system reports nothing failed.
     match init {
         InitSystem::Openrc => {
-            let crashed = ok(console, "rc-status --crashed 2>&1", Budget::Command)?;
-            ensure!(crashed.is_empty(), "OpenRC reports crashed services on the updated system:\n{crashed}");
+            // rc-status --crashed exits 1 when it lists none, 0 when it lists some.
+            let (code, crashed) = run_code(console, "rc-status --crashed 2>&1", Budget::Command)?;
+            ensure!(
+                code == 1 && crashed.trim().is_empty(),
+                "OpenRC reports crashed services on the updated system (rc-status exited {code}):\n{crashed}"
+            );
         }
         InitSystem::Systemd => {
             let (_, state) = run_code(console, "systemctl is-system-running --wait 2>&1", Budget::Started)?;

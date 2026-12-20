@@ -288,8 +288,12 @@ fn recover_after(sys: &mut Sys, point: Point, before: &str, after: &str) -> Resu
 fn services_clean(sys: &mut Sys, init: InitSystem, when: &str) -> Result<()> {
     match init {
         InitSystem::Openrc => {
-            let crashed = sys.ok("rc-status --crashed 2>&1", Budget::Command)?;
-            ensure!(crashed.is_empty(), "{when}: OpenRC reports crashed services:\n{crashed}");
+            // rc-status --crashed exits 1 when it lists none, 0 when it lists some.
+            let (code, crashed) = sys.code("rc-status --crashed 2>&1", Budget::Command)?;
+            ensure!(
+                code == 1 && crashed.trim().is_empty(),
+                "{when}: OpenRC reports crashed services (rc-status exited {code}):\n{crashed}"
+            );
         }
         InitSystem::Systemd => {
             let (_, state) = sys.code("systemctl is-system-running --wait 2>&1", Budget::Started)?;

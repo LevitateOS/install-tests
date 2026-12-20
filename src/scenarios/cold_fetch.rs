@@ -180,8 +180,12 @@ pub(super) fn run(h: &Harness, run_dir: &Path) -> Result<String> {
     ensure!(missing.trim().is_empty(), "the booted system's Recipe receipt lacks default recipes: {}", missing.trim());
     match variant.contract.profile.init {
         InitSystem::Openrc => {
-            let crashed = ok(console, "rc-status --crashed 2>&1", Budget::Command)?;
-            ensure!(crashed.is_empty(), "OpenRC reports crashed services on the installed system:\n{crashed}");
+            // rc-status --crashed exits 1 when it lists none, 0 when it lists some.
+            let (code, crashed) = run_code(console, "rc-status --crashed 2>&1", Budget::Command)?;
+            ensure!(
+                code == 1 && crashed.trim().is_empty(),
+                "OpenRC reports crashed services on the installed system (rc-status exited {code}):\n{crashed}"
+            );
         }
         InitSystem::Systemd => {
             let (_, state) = run_code(console, "systemctl is-system-running --wait 2>&1", Budget::Started)?;
