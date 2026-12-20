@@ -20,9 +20,10 @@ pub enum Budget {
     SerialConnect,
     /// For SSH to accept a login once the live system is up.
     SshReady,
-    /// For a getty login to reach a shell.
+    /// For a getty login to reach a shell. Above a host NVMe stall (~30 s).
     Login,
-    /// A short guest command (a probe, a tool's `--version`).
+    /// A short guest command (a probe, a tool's `--version`). Above the
+    /// ~30 s host NVMe stalls seen under a guest's write bursts.
     Command,
     /// Copying and running an evidence script.
     Evidence,
@@ -47,8 +48,8 @@ impl Budget {
             Self::BootSilence => 180,
             Self::SerialConnect => 20,
             Self::SshReady => 90,
-            Self::Login => 30,
-            Self::Command => 30,
+            Self::Login => 90,
+            Self::Command => 120,
             Self::Evidence => 120,
             // A release's recipe install (for example printing with its desktop-libs
             // dependencies fetching from the mirror) can run longer than fifteen minutes on
