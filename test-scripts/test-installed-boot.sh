@@ -56,10 +56,41 @@ test_command "sshd stops again" "svc_stop sshd && ! svc_running sshd"
 if [ -f /etc/pam.d/system-auth ]; then
     section_header "Security baseline"
     test_command "Kernel auditing is enabled from boot" "tr ' ' '\\n' < /proc/cmdline | grep -qx audit=1"
+    test_command "auditd is running" "systemctl is-active --quiet auditd.service"
     test_command "PAM faillock is configured" "grep -q 'pam_faillock.so' /etc/pam.d/system-auth"
     test_command "PAM password quality is configured" "grep -q 'pam_pwquality.so' /etc/pam.d/system-auth"
     test_command "Baseline audit rules are installed" "grep -q '/etc/passwd' /etc/audit/audit.rules"
     test_command "SSH hardening drop-in is installed" "grep -q '^PermitRootLogin prohibit-password' /etc/ssh/sshd_config.d/90-hardening.conf"
+    test_command "sshd accepts the hardening drop-in" "sshd -T | grep -Eq '^permitrootlogin prohibit-password$' && sshd -T | grep -Eq '^maxauthtries 4$' && sshd -T | grep -Eq '^permitemptypasswords no$'"
+    test_command "Kernel module signatures are enforced at boot" "[ \"\$(cat /sys/module/module/parameters/sig_enforce)\" = Y ] || [ \"\$(cat /sys/module/module/parameters/sig_enforce)\" = 1 ]"
+    test_command "kexec is disabled at boot" "[ \"\$(cat /proc/sys/kernel/kexec_load_disabled)\" = 1 ]"
+fi
+
+if grep -q '^ID=emberos$' /etc/os-release; then
+    section_header "EmberOS server"
+    test_command "Kernel lockdown is integrity" "grep -q '\\[integrity\\]' /sys/kernel/security/lockdown"
+    test_command "NetworkManager is enabled and active" "systemctl is-enabled NetworkManager.service && systemctl is-active --quiet NetworkManager.service"
+    test_command "Wired networking is visible to NetworkManager" "command -v nmcli >/dev/null && nmcli -t -f TYPE device | grep -qx ethernet"
+    test_command "firewalld is enabled and active" "systemctl is-enabled firewalld.service && systemctl is-active --quiet firewalld.service"
+    test_command "The public zone allows SSH" "firewall-cmd --zone=public --query-service=ssh"
+    test_command "The public zone leaves port 9090 closed" "! firewall-cmd --zone=public --query-port=9090/tcp"
+    test_command "The web console service definition is installed" "test -f /usr/lib/firewalld/services/recweb.xml"
+    test_command "recweb socket is enabled and recweb is not running yet" "systemctl is-enabled recweb.socket && ! systemctl is-active --quiet recweb.service"
+    test_command "Nothing listens on port 9090 by default" "! ss -ltn | grep -Eq '[:.]9090[[:space:]]'"
+    test_command "recmcp is installed with its agent configuration" "command -v recmcp >/dev/null && recmcp --version >/dev/null 2>&1 && test -f /etc/codex/config.toml"
+    test_command "restic is installed" "command -v restic >/dev/null && restic version >/dev/null"
+    restic_roundtrip() {
+        d=$(mktemp -d /var/tmp/restic-test.XXXXXX) || return 1
+        mkdir -p "$d/src" "$d/restore"
+        printf 'ember-backup-test\n' > "$d/src/file.txt"
+        RESTIC_PASSWORD=test-only restic --no-cache -r "$d/repo" init >/dev/null 2>&1 || { rm -rf "$d"; return 1; }
+        RESTIC_PASSWORD=test-only restic --no-cache -r "$d/repo" backup "$d/src" >/dev/null 2>&1 || { rm -rf "$d"; return 1; }
+        RESTIC_PASSWORD=test-only restic --no-cache -r "$d/repo" restore latest --target "$d/restore" >/dev/null 2>&1 || { rm -rf "$d"; return 1; }
+        got=$(find "$d/restore" -type f -name file.txt -exec cat {} \;)
+        rm -rf "$d"
+        [ "$got" = ember-backup-test ]
+    }
+    test_command "restic backs up and restores a file" "restic_roundtrip"
 fi
 
 if [ -x /usr/bin/reclogind ]; then
