@@ -256,6 +256,13 @@ restart. Each file says its steps at the top.
   OpenCode; the disk is thrown away, and a run that left the key anywhere fails.
   Without the file the scenario is not run, which is no pass.
 
+## The agent mark scenario
+
+`agent-mark` (`src/scenarios/agent_mark.rs`, `test-scripts/agent-mark.sh`)
+measures whether the mark of `docs/ai-accounts.md` would work: on an A/B base
+install it puts a test stand-in in place and probes it. The report with every
+probe is `agent-mark-report.txt` in the run folder. It is not in the gate.
+
 ## The busybox scenario
 
 `busybox-reproducible` (`src/scenarios/busybox_reproducible.rs`) boots no VM.

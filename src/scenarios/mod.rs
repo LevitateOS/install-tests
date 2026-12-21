@@ -10,6 +10,7 @@ mod ab_held_back;
 mod ab_lock;
 mod ab_trial;
 mod ab_unhealthy_other;
+mod agent_mark;
 mod app_update;
 mod busybox_reproducible;
 mod cold_fetch;
@@ -750,6 +751,7 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Outcome> {
             ScenarioId::RecmcpLimits => recmcp_limits::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::RecmcpEvents => recmcp_events::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::RecmcpAgent => recmcp_agent::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::AgentMark => agent_mark::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::Container => container::run(h, inputs.container(scenario)?, &run.dir),
         }
     })();
@@ -2256,6 +2258,11 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "recmcp allows or refuses something else than docs/full-systems.md in tools/recmcp says",
             "a refusal names another command than the person needs, or more than one",
             "mcp.log in the run folder has every request and answer",
+        ],
+        ScenarioId::AgentMark => &[
+            "agent-mark-report.txt in the run folder has what each probe observed, its control and its reason",
+            "`unknown` is mostly a control that failed: the probe could not tell, and the script may need the fix",
+            "a core probe that is `broken` is a finding about docs/ai-accounts.md on this system",
         ],
         ScenarioId::RecmcpEvents => &[
             "the account cannot read the system's journal",
