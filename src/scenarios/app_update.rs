@@ -148,8 +148,13 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     let before = installed_version(&mut sys)?;
     ensure!(before.as_deref() == Some(&released), "firefox {released} of the release was expected, not {before:?}");
     let program = firefox_version(&mut sys)?;
+    // AcornOS has Alpine's firefox-esr, which prints `153.9.0esr`.
+    let pinned = match program.strip_suffix("esr") {
+        Some(version) => format!("/firefox-esr-{version}-"),
+        None => format!("/firefox-{program}-"),
+    };
     ensure!(
-        pins.contains(&format!("/firefox-{program}-")),
+        pins.contains(&pinned),
         "firefox --version says {program}, which the release's firefox.pins does not pin"
     );
     expect_complete(&mut sys, "before the update")?;
