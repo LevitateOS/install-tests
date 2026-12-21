@@ -60,14 +60,30 @@ if [ -f /etc/pam.d/system-auth ]; then
     test_command "PAM faillock is configured" "grep -q 'pam_faillock.so' /etc/pam.d/system-auth"
     test_command "PAM password quality is configured" "grep -q 'pam_pwquality.so' /etc/pam.d/system-auth"
     test_command "Baseline audit rules are installed" "grep -q '/etc/passwd' /etc/audit/audit.rules"
-    test_command "SSH hardening drop-in is installed" "grep -q '^PermitRootLogin prohibit-password' /etc/ssh/sshd_config.d/90-hardening.conf"
-    test_command "sshd accepts the hardening drop-in" "sshd -T | grep -Eq '^permitrootlogin prohibit-password$' && sshd -T | grep -Eq '^maxauthtries 4$' && sshd -T | grep -Eq '^permitemptypasswords no$'"
+    test_command "SSH hardening drop-in is installed" "grep -q '^PermitRootLogin prohibit-password' /etc/ssh/sshd_config.d/10-hardening.conf"
+    sshd_config_ok() {
+        k=$(mktemp -u /var/tmp/sshd-testkey.XXXXXX) || return 1
+        ssh-keygen -q -t ed25519 -N '' -f "$k" || { rm -f "$k" "$k.pub"; return 1; }
+        out=$(sshd -T -h "$k" 2>&1) || { rm -f "$k" "$k.pub"; printf '%s\n' "$out"; return 1; }
+        rm -f "$k" "$k.pub"
+        printf '%s\n' "$out" | grep -Eq '^permitrootlogin (prohibit-password|without-password)$' &&
+            printf '%s\n' "$out" | grep -Eq '^maxauthtries 4$' &&
+            printf '%s\n' "$out" | grep -Eq '^permitemptypasswords no$' &&
+            printf '%s\n' "$out" | grep -Eq '^passwordauthentication yes$' &&
+            printf '%s\n' "$out" | grep -Eq '^x11forwarding no$' &&
+            printf '%s\n' "$out" | grep -Eq '^kbdinteractiveauthentication no$' &&
+            printf '%s\n' "$out" | grep -Eq '^clientaliveinterval 300$' &&
+            printf '%s\n' "$out" | grep -Eq '^clientalivecountmax 2$' &&
+            printf '%s\n' "$out" | grep -Eq '^logingracetime 30$'
+    }
+    test_command "sshd accepts the hardening drop-in" "sshd_config_ok"
     test_command "Kernel module signatures are enforced at boot" "[ \"\$(cat /sys/module/module/parameters/sig_enforce)\" = Y ] || [ \"\$(cat /sys/module/module/parameters/sig_enforce)\" = 1 ]"
     test_command "kexec is disabled at boot" "[ \"\$(cat /proc/sys/kernel/kexec_load_disabled)\" = 1 ]"
 fi
 
 if grep -q '^ID=emberos$' /etc/os-release; then
     section_header "EmberOS"
+    test_command "The boot entry requests integrity lockdown" "tr ' ' '\\n' < /proc/cmdline | grep -qx lockdown=integrity"
     test_command "Kernel lockdown is integrity" "grep -q '\\[integrity\\]' /sys/kernel/security/lockdown"
     test_command "recmcp is installed with its agent configuration" "command -v recmcp >/dev/null && recmcp --version >/dev/null 2>&1 && test -f /etc/codex/config.toml"
     if [ -x /usr/bin/nmcli ]; then
