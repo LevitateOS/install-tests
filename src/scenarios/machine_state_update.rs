@@ -35,7 +35,11 @@
 //!    restart: the file has the first edit, the late setting is gone (it was
 //!    saved after the copy was made), and the newer upper is in
 //!    `set-aside/<boot id>/upper` with `upper` in `.recab-moved`.
-//! 4. `recab settings reset` of the edited file; restart: `/etc` shows the
+//! 4. `recab --json settings save` names a `saved-<UTC time>` and `recab
+//!    status` lists it in `settings_save_points`. The edited file is edited
+//!    again; `recab settings restore <it> --yes`; restart: the file is as it
+//!    was saved, and `before-<serial>` is still there.
+//! 5. `recab settings reset` of the edited file; restart: `/etc` shows the
 //!    file the root ships.
 //!
 //! The account race (in step 2). On AcornOS, whose `passwd` and `adduser` are
@@ -813,6 +817,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     let root_password = machine.root_password.clone();
     let user_edit = "# machine-state-update: the user's edit";
     let second_edit = "# machine-state-update: the user's second edit";
+    let third_edit = "# machine-state-update: the user's edit after a save point";
 
     // 1. Release N with the settings; the update.
     let mut sys = machine.boot()?;
@@ -950,7 +955,36 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     let moved = sys.probe(&format!("cat {aside}/.recab-moved"))?;
     ensure!(moved.lines().any(|l| l.trim() == "upper"), "{aside}/.recab-moved does not list upper:\n{moved}");
 
-    // 4. Reset the edited file.
+    // 4. A save point, and back to it.
+    let command = "recab --json settings save";
+    let answer = parse_json(command, &sys.ok(command, Budget::Command)?)?;
+    let point = answer["name"]
+        .as_str()
+        .filter(|name| name.starts_with("saved-"))
+        .with_context(|| format!("`{command}` names no saved-<UTC time>: {answer}"))?
+        .to_owned();
+    let status = sys.status()?;
+    ensure!(
+        status["settings_save_points"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["name"] == point.as_str())),
+        "recab status does not name the save point {point}: {}",
+        status["settings_save_points"]
+    );
+    sys.sh(&format!("printf '%s\\n' {} >> {edited}", shell_quote(third_edit)))
+        .with_context(|| format!("editing {edited} after recab settings save"))?;
+    sys.ok(&format!("recab settings restore {point} --yes 2>&1"), Budget::Command)?;
+    sys.reboot()?;
+    let mut sys = machine.boot()?;
+    let text = sys.probe(&format!("cat {edited}"))?;
+    ensure!(
+        text.contains(user_edit) && !text.contains(third_edit),
+        "after recab settings restore {point}, {edited} is not as it was saved:\n{text}"
+    );
+    sys.sh(&format!("test -d {SETTINGS_DIR}/{saved}"))
+        .with_context(|| format!("{SETTINGS_DIR}/{saved} is gone after a settings save and restore"))?;
+
+    // 5. Reset the edited file.
     sys.ok(&format!("recab settings reset {edited} 2>&1"), Budget::Command)?;
     sys.reboot()?;
     let mut sys = machine.boot()?;
@@ -959,7 +993,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     sys.poweroff()?;
 
     Ok(format!(
-        "{} boots, /var clean at each: release {} (from {installed}) kept the settings ({}) and one saved after recab update; {ACCOUNT} has id {running} in the running and the root's own passwd and owns /{OWNED}; untouched {untouched} is the release's, edited {edited} the user's and listed by update and compare; no retired policy in the new root; restoring {saved} brought back the earlier settings and set the newer upper aside; reset showed the shipped file{race_note}",
+        "{} boots, /var clean at each: release {} (from {installed}) kept the settings ({}) and one saved after recab update; {ACCOUNT} has id {running} in the running and the root's own passwd and owns /{OWNED}; untouched {untouched} is the release's, edited {edited} the user's and listed by update and compare; no retired policy in the new root; restoring {saved} brought back the earlier settings and set the newer upper aside; restoring {point} brought back what recab settings save kept; reset showed the shipped file{race_note}",
         machine.boots,
         next.serial,
         settings.describe(applied)
