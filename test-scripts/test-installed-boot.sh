@@ -53,6 +53,15 @@ test_command "sshd is off by default" "! svc_running sshd"
 test_command "sshd starts" "svc_start sshd && svc_running sshd"
 test_command "sshd stops again" "svc_stop sshd && ! svc_running sshd"
 
+if [ -f /etc/pam.d/system-auth ]; then
+    section_header "Security baseline"
+    test_command "Kernel auditing is enabled from boot" "tr ' ' '\\n' < /proc/cmdline | grep -qx audit=1"
+    test_command "PAM faillock is configured" "grep -q 'pam_faillock.so' /etc/pam.d/system-auth"
+    test_command "PAM password quality is configured" "grep -q 'pam_pwquality.so' /etc/pam.d/system-auth"
+    test_command "Baseline audit rules are installed" "grep -q '/etc/passwd' /etc/audit/audit.rules"
+    test_command "SSH hardening drop-in is installed" "grep -q '^PermitRootLogin prohibit-password' /etc/ssh/sshd_config.d/90-hardening.conf"
+fi
+
 if [ -x /usr/bin/reclogind ]; then
     section_header "Login screen: the guest"
     # reclogind logs the setting once at its start, which can come after the
