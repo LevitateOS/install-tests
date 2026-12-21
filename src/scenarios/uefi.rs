@@ -756,12 +756,21 @@ pub(super) fn install_published<'a>(
     // A published ISO from 1.1 on is release media: no test hooks, so no SSH
     // until the harness opens it over the serial console.
     let mut live = super::boot_published_live(h, scenario, &iso, Some((&disk, &vars)))?;
+    // EmberOS 1.0's root effects run glib-compile-schemas on glib2's empty
+    // /usr/share/glib-2.0/schemas directory and fail because no cache is
+    // written (fixed in 1.1's root-effects.rhai), so its published installer
+    // cannot finish the default server set. Give that directory one minimal
+    // schema so the old tool writes a cache; no owned file is touched.
+    let workaround = (from.os == "emberos" && from.serial == 1).then_some(super::install::BeforeSetup {
+        what: "Work around EmberOS 1.0's empty GSettings schemas cache failure",
+        script: r#"mkdir -p "$1/usr/share/glib-2.0/schemas" && printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<schemalist>' '  <schema id="org.levitateos.update-scenario" path="/org/levitateos/update-scenario/">' '    <key name="placeholder" type="b">' '      <default>false</default>' '    </key>' '  </schema>' '</schemalist>' > "$1/usr/share/glib-2.0/schemas/zz-update-scenario.gschema.xml""#,
+    });
     let system = super::install::TestSystem {
         mode,
         root_password: expect::root_password(&h.variant),
         flavour: Flavour::Desktop,
         release_dir: Some(&from.dir),
-        before_setup: None,
+        before_setup: workaround,
     };
     let (target, _) = super::install::install(&mut live.remote, &h.variant, &system)?;
     live.remote.run("flushing installed filesystem writes", "sync", Budget::Stage.get())?;
