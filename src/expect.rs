@@ -130,6 +130,7 @@ impl Evidence {
             | ScenarioId::OtherRootGuard
             | ScenarioId::MachineStateMutable
             | ScenarioId::MutableUpdate
+            | ScenarioId::AppUpdate
             | ScenarioId::InterruptedChange
             | ScenarioId::ReleaseMedia
             | ScenarioId::BusyboxReproducible

@@ -15,8 +15,12 @@
 //! base, downloaded once into `.artifacts/releases-cache/`) and requires the old behaviour:
 //! the channel signed by a withdrawn key is accepted, and `notice` records no channel error.
 //!
+//! After them come the app updates of the channel (docs/release-engineering.md section 4): the
+//! signed Firefox update that is taken, and every one that must be refused without touching
+//! the set kept before.
+//!
 //! `compat-1.0` (scenario `channel-compat-1.0`) runs the 1.0 recupdate of each published `<os>-1`
-//! base against channels written the new way: with `channel`, `keys` and `source`, a
+//! base against channels written the new way: with `channel`, `app_updates`, `keys` and `source`, a
 //! `revoked.json` in its key folder, must report the update; a two-line `.sig` must be refused
 //! (why publish keeps one line until the cut-off); a `bridge.json` address must report the
 //! update. Then, with no throwaway key, the keys of that base must verify the current public
@@ -817,7 +821,262 @@ fn trust(args: &[String]) -> Result<()> {
             ),
         ],
     );
-    before.and(after)
+    let updates = run_cases("app updates", app_update_cases(w, bin));
+    before.and(after).and(updates)
+}
+
+// ------------------------------------------------------------------ app updates
+
+/// The pins file of the scenario's Firefox; only its version line is read here.
+fn pins(version: &str) -> String {
+    format!("# scenario\nversion {version}\n\n[glibc rpm]\n")
+}
+
+/// One app update as `release app-update` writes it.
+fn app(name: &str, app_version: &str, version: &str) -> Value {
+    json!({
+        "name": name, "app_version": app_version, "date": "2026-12-21", "notes": "",
+        "files": [
+            {"path": format!("{name}.rhai"), "text": format!("// {name} {app_version}\n")},
+            {"path": format!("{name}.pins"), "text": pins(version)},
+        ],
+    })
+}
+
+/// `bytes`, a channel file, with `app_updates`.
+fn with_app_updates(bytes: &[u8], section: Value) -> Vec<u8> {
+    let mut m: Value = serde_json::from_slice(bytes).unwrap_or_default();
+    m["app_updates"] = section;
+    serde_json::to_vec_pretty(&m).unwrap_or_default()
+}
+
+impl World {
+    /// Serve the channel of release `serial` (3 is the installed one) with `section`.
+    fn serve_app_updates(&self, serial: u64, section: Value, signer: &Key) {
+        let bytes = manifest(&self.server, &self.os, serial, self.fresh(), &[&self.old, &self.new, &self.root]);
+        let bytes = with_app_updates(&bytes, section);
+        self.server.put("channel/stable.json.sig", sig(&[signer], &bytes));
+        self.server.put("channel/stable.json", bytes);
+    }
+
+    /// A machine whose Recipe says that Firefox of the recipe version `installed` is there.
+    fn machine_with_firefox(&self, bin: &Path, installed: &str) -> Result<Machine> {
+        use std::os::unix::fs::PermissionsExt;
+        let mut m = self.machine(bin)?;
+        let tools = m.dir.join("bin");
+        fs::create_dir_all(&tools)?;
+        let state = json!({"schema_version": 1, "serial": 3, "unfinished": [], "complete": true, "apps": {"firefox": installed}});
+        let recipe = tools.join("recipe");
+        fs::write(&recipe, format!("#!/bin/sh\necho '{state}'\n"))?;
+        fs::set_permissions(&recipe, fs::Permissions::from_mode(0o755))?;
+        let path = std::env::var("PATH").unwrap_or_default();
+        m.set("PATH", &format!("{}:{path}", tools.display()));
+        self.serve_list(1, &[], &self.root);
+        Ok(m)
+    }
+}
+
+/// What the machine keeps for the installed release: every file by name.
+fn kept(m: &Machine) -> HashMap<String, Vec<u8>> {
+    fs::read_dir(m.dir.join("state/app-updates/3"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some((e.file_name().into_string().ok()?, fs::read(e.path()).ok()?)))
+        .collect()
+}
+
+fn listed(report: &Value) -> Vec<String> {
+    report["app_updates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|a| format!("{} {}", a["name"].as_str().unwrap_or(""), a["app_version"].as_str().unwrap_or("")))
+        .collect()
+}
+
+/// `notice` accepts `good`, then must keep exactly that when the channel carries `section`
+/// instead, with `words` in the report's notes.
+fn keeps_good(w: &World, bin: &Path, section: Value, words: &str) -> Result<()> {
+    let m = w.machine_with_firefox(bin, "2026.12.1")?;
+    w.serve_app_updates(3, json!({"number": 2, "apps": [app("firefox", "162.0.2", "2026.12.20")]}), &w.old);
+    ok(&m.run(&["notice"], &[])?, "notice")?;
+    let before = kept(&m);
+    ensure!(before.len() == 3, "the good set was not kept: {:?}", before.keys());
+    w.serve_app_updates(3, section, &w.old);
+    let out = m.run(&["notice"], &[])?;
+    ok(&out, "notice of the bad set")?;
+    ensure!(kept(&m) == before, "the bad set changed what is kept: {:?}", kept(&m).keys());
+    let report = m.available_json().context("no available.json")?;
+    let notes = report["app_update_notes"].to_string();
+    ensure!(notes.contains(words), "the notes do not say `{words}`: {notes}");
+    ensure!(report["channel"]["error"].is_null(), "the release check failed with it: {report}");
+    ensure!(listed(&report) == ["firefox 162.0.2"], "the good update is no longer listed: {report}");
+    Ok(())
+}
+
+fn app_update_cases<'a>(w: &'a World, bin: &'a Path) -> Vec<Case<'a>> {
+    let mut cases: Vec<Case<'a>> = vec![
+        (
+            "signed update of the installed release: check lists it and keeps nothing, notice keeps it",
+            Box::new(move || {
+                let m = w.machine_with_firefox(bin, "2026.12.9")?;
+                w.serve_app_updates(3, json!({"number": 1, "apps": [app("firefox", "162.0.2", "2026.12.21")]}), &w.old);
+                let (out, report) = m.check(&[])?;
+                ok(&out, "check")?;
+                ensure!(listed(&report) == ["firefox 162.0.2"], "not listed: {report}");
+                ensure!(report["available"].is_null(), "a release is offered: {report}");
+                ensure!(kept(&m).is_empty(), "check kept it");
+                ok(&m.run(&["notice"], &[])?, "notice")?;
+                let files = kept(&m);
+                ensure!(files.get("firefox.pins") == Some(&pins("2026.12.21").into_bytes()), "firefox.pins: {files:?}");
+                ensure!(files.contains_key("firefox.rhai") && files.contains_key("update.json"), "files: {files:?}");
+                w.server.remove("channel/stable.json");
+                let _ = m.run(&["notice"], &[])?;
+                ensure!(kept(&m) == files, "an unreachable channel changed what is kept");
+                w.serve_app_updates(3, Value::Null, &w.old);
+                ok(&m.run(&["notice"], &[])?, "notice without app updates")?;
+                ensure!(kept(&m) == files, "a channel without app updates changed what is kept");
+                Ok(())
+            }),
+        ),
+        (
+            "an update that is installed, and one of a program that is not: not listed",
+            Box::new(move || {
+                let m = w.machine_with_firefox(bin, "2026.12.21")?;
+                w.serve_app_updates(3, json!({"number": 1, "apps": [app("firefox", "162.0.2", "2026.12.21")]}), &w.old);
+                let (_, report) = m.check(&[])?;
+                ensure!(listed(&report).is_empty() && report["app_updates"].is_array(), "listed: {report}");
+                Ok(())
+            }),
+        ),
+        (
+            "check = off: nothing is fetched or kept",
+            Box::new(move || {
+                let mut m = w.machine_with_firefox(bin, "2026.12.1")?;
+                let conf = m.dir.join("recupdate.conf");
+                fs::write(&conf, "check = off\n")?;
+                m.set("RECUPDATE_CONFIG", &conf.display().to_string());
+                w.serve_app_updates(3, json!({"number": 1, "apps": [app("firefox", "162.0.2", "2026.12.21")]}), &w.old);
+                ok(&m.run(&["notice"], &[])?, "notice")?;
+                ensure!(kept(&m).is_empty(), "notice kept it");
+                Ok(())
+            }),
+        ),
+        (
+            "channel changed after signing, or signed by another key: refused, what is kept stays",
+            Box::new(move || {
+                let m = w.machine_with_firefox(bin, "2026.12.1")?;
+                let good = json!({"number": 1, "apps": [app("firefox", "162.0.2", "2026.12.20")]});
+                w.serve_app_updates(3, good, &w.old);
+                ok(&m.run(&["notice"], &[])?, "notice")?;
+                let before = kept(&m);
+                w.serve_app_updates(3, json!({"number": 2, "apps": [app("firefox", "162.0.3", "2026.12.21")]}), &w.rogue);
+                let _ = m.run(&["notice"], &[])?;
+                ensure!(kept(&m) == before, "a set signed by another key was kept");
+                w.serve_app_updates(3, json!({"number": 2, "apps": [app("firefox", "162.0.3", "2026.12.21")]}), &w.old);
+                let bytes = w.server.files.lock().unwrap().get("channel/stable.json").cloned().unwrap_or_default();
+                let text = String::from_utf8(bytes)?.replace("// firefox", "// changed");
+                w.server.put("channel/stable.json", text.into_bytes());
+                let _ = m.run(&["notice"], &[])?;
+                ensure!(kept(&m) == before, "a changed set was kept");
+                let report = m.available_json().context("no available.json")?;
+                ensure!(report["channel"]["error"].is_string(), "no channel.error: {report}");
+                Ok(())
+            }),
+        ),
+        (
+            "signing key withdrawn later: what it signed is dropped, and the same number signed anew is taken",
+            Box::new(move || {
+                let m = w.machine_with_firefox(bin, "2026.12.1")?;
+                let set = json!({"number": 5, "apps": [app("firefox", "162.0.2", "2026.12.20")]});
+                w.serve_app_updates(3, set.clone(), &w.old);
+                ok(&m.run(&["notice"], &[])?, "notice")?;
+                ensure!(!kept(&m).is_empty(), "the good set was not kept");
+                w.serve_list(2, &[&w.old], &w.root);
+                let _ = m.run(&["notice"], &[])?;
+                ensure!(kept(&m).is_empty(), "the set of the withdrawn key is still here");
+                w.serve_app_updates(3, set, &w.new);
+                ok(&m.run(&["notice"], &[])?, "notice of the new key's channel")?;
+                ensure!(!kept(&m).is_empty(), "the set signed anew was not kept");
+                Ok(())
+            }),
+        ),
+        (
+            "update of another release: neither listed nor kept",
+            Box::new(move || {
+                let m = w.machine_with_firefox(bin, "2026.12.1")?;
+                w.serve_app_updates(4, json!({"number": 1, "apps": [app("firefox", "162.0.2", "2026.12.20")]}), &w.old);
+                let (_, report) = m.check(&[])?;
+                ensure!(listed(&report).is_empty(), "listed: {report}");
+                ok(&m.run(&["notice"], &[])?, "notice")?;
+                ensure!(!m.dir.join("state/app-updates").exists(), "something was kept");
+                Ok(())
+            }),
+        ),
+        (
+            "another program: ignored and named, Firefox beside it is taken",
+            Box::new(move || {
+                let m = w.machine_with_firefox(bin, "2026.12.1")?;
+                let apps = json!([app("sudo", "9", "2026.12.20"), app("firefox", "162.0.2", "2026.12.20")]);
+                w.serve_app_updates(3, json!({"number": 1, "apps": apps}), &w.old);
+                let out = m.run(&["notice"], &[])?;
+                ok(&out, "notice")?;
+                ensure!(stderr(&out).contains("sudo"), "sudo is not named: {}", stderr(&out));
+                let mut names: Vec<_> = kept(&m).into_keys().collect();
+                names.sort();
+                ensure!(names == ["firefox.pins", "firefox.rhai", "update.json"], "kept: {names:?}");
+                Ok(())
+            }),
+        ),
+    ];
+    let good = || app("firefox", "162.0.3", "2026.12.21");
+    let changed = |edit: &dyn Fn(&mut Value)| {
+        let mut app = good();
+        edit(&mut app);
+        json!({"number": 3, "apps": [app]})
+    };
+    let refused: Vec<(&'static str, Value, &'static str)> = vec![
+        ("lower number", json!({"number": 1, "apps": [good()]}), "lower than 2"),
+        ("same number with other content", json!({"number": 2, "apps": [good()]}), "other content"),
+        ("no number", json!({"apps": [good()]}), "number"),
+        ("Firefox twice", json!({"number": 3, "apps": [good(), good()]}), "twice"),
+        ("file outside the folder", changed(&|a| a["files"][0]["path"] = "../firefox.rhai".into()), "only firefox.rhai"),
+        ("another recipe's file", changed(&|a| {
+            let file = json!({"path": "os-facts.rhai", "text": "x"});
+            a["files"].as_array_mut().unwrap().push(file);
+        }), "os-facts.rhai"),
+        ("a file twice", changed(&|a| a["files"][1] = a["files"][0].clone()), "twice"),
+        ("a file missing", changed(&|a| { a["files"].as_array_mut().unwrap().pop(); }), "no firefox.pins"),
+        ("an empty file", changed(&|a| a["files"][0]["text"] = "\n".into()), "empty"),
+        ("a file that is too large", changed(&|a| a["files"][0]["text"] = "x".repeat(33 * 1024).into()), "larger than"),
+        ("no app_version", changed(&|a| { a.as_object_mut().unwrap().remove("app_version"); }), "app_version"),
+        ("a version with markup", changed(&|a| a["app_version"] = "<b>1</b>".into()), "app_version"),
+        ("no date", changed(&|a| a["date"] = "soon".into()), "date"),
+        ("notes that are no address", changed(&|a| a["notes"] = "javascript:x".into()), "https"),
+        ("pins without a version", changed(&|a| a["files"][1]["text"] = "x\n".into()), "version line"),
+    ];
+    for (name, section, words) in refused {
+        let label: &'static str = Box::leak(format!("refused, what is kept stays: {name}").into_boxed_str());
+        cases.push((label, Box::new(move || keeps_good(w, bin, section.clone(), words))));
+    }
+    cases.push((
+        "channel larger than 64 KiB: refused as before, what is kept stays",
+        Box::new(move || {
+            let m = w.machine_with_firefox(bin, "2026.12.1")?;
+            w.serve_app_updates(3, json!({"number": 1, "apps": [app("firefox", "162.0.2", "2026.12.20")]}), &w.old);
+            ok(&m.run(&["notice"], &[])?, "notice")?;
+            let before = kept(&m);
+            let mut big = app("firefox", "162.0.3", "2026.12.21");
+            big["padding"] = "x".repeat(70 * 1024).into();
+            w.serve_app_updates(3, json!({"number": 2, "apps": [big]}), &w.old);
+            let _ = m.run(&["notice"], &[])?;
+            ensure!(kept(&m) == before, "a channel over the limit changed what is kept");
+            ensure!(!m.check(&[])?.0.status.success(), "check accepted it");
+            Ok(())
+        }),
+    ));
+    cases
 }
 
 // ------------------------------------------------------------------ channel-compat-1.0
@@ -857,6 +1116,7 @@ fn compat(args: &[String]) -> Result<()> {
             Ok(m)
         };
         let bytes = manifest(&w.server, &w.os, 4, w.fresh(), &[&scenario_key]);
+        let bytes = with_app_updates(&bytes, json!({"number": 1, "apps": [app("firefox", "162.0.2", "2026.12.21")]}));
         w.server.put(&format!("{os}/channel/stable.json"), bytes.clone());
         w.server.put(&format!("{os}/bridge/bridge.json"), bytes.clone());
         w.server.put(&format!("{os}/bridge/bridge.json.sig"), sig(&[&scenario_key], &bytes));

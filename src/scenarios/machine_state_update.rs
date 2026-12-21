@@ -249,6 +249,12 @@ pub(super) struct Channel {
 
 impl Channel {
     pub fn start(release: &ServedRelease, gateway: &str) -> Result<Self> {
+        Self::start_changed(release, gateway, None)
+    }
+
+    /// Like [`start`](Self::start), with the first text of `change` replaced by
+    /// the second in the served manifest after it was signed.
+    pub fn start_changed(release: &ServedRelease, gateway: &str, change: Option<(&str, &str)>) -> Result<Self> {
         let gateway: Ipv4Addr = gateway
             .trim()
             .parse()
@@ -283,6 +289,14 @@ impl Channel {
         fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
         let key = SigningKey::from_bytes(&seed);
         let signature = format!("{}\n", STANDARD.encode(key.sign(&bytes).to_bytes()));
+        let bytes = match change {
+            None => bytes,
+            Some((from, to)) => {
+                let text = String::from_utf8(bytes)?;
+                ensure!(text.contains(from), "the channel does not contain the text to change: {from}");
+                text.replace(from, to).into_bytes()
+            }
+        };
         for name in ["stable.json", "release.json"] {
             served.insert(name.into(), Served::Bytes(bytes.clone()));
             served.insert(format!("{name}.sig"), Served::Bytes(signature.clone().into_bytes()));

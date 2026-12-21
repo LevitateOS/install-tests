@@ -10,6 +10,7 @@ mod ab_held_back;
 mod ab_lock;
 mod ab_trial;
 mod ab_unhealthy_other;
+mod app_update;
 mod busybox_reproducible;
 mod cold_fetch;
 mod container;
@@ -702,6 +703,7 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Outcome> {
             ScenarioId::MutableUpdate => {
                 mutable_update::run(h, inputs.install(scenario)?, inputs.iso(scenario)?, &run.dir)
             }
+            ScenarioId::AppUpdate => app_update::run(h, inputs.install(scenario)?, inputs.iso(scenario)?, &run.dir),
             ScenarioId::InterruptedChange => {
                 interrupted_change::run(h, inputs.install(scenario)?, inputs.iso(scenario)?, &run.dir)
             }
@@ -2082,6 +2084,12 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "the ESP is mounted read-only at /boot or the EFI variables cannot be written, so the new entry could not become the default",
             "Recipe did not keep the user's edited /etc file or did not write the release's version beside it as <file>.recipe-new",
             "the new entry is not the one systemd-boot started (LoaderEntrySelected), or loader.conf and LoaderEntryDefault disagree",
+        ],
+        ScenarioId::AppUpdate => &[
+            "the installed release carries no firefox, or a recupdate or Recipe from before app updates",
+            "the guest has no route to the internet: the first install of firefox takes its packages from upstream or the LevitateOS mirror",
+            "recupdate refused the good update: its line is in the error (tools/recupdate/src/app_updates.rs)",
+            "Recipe ignored the kept update: /var/lib/recupdate/app-updates or a folder above it is not root's alone (tools/recipe/src/sources.rs)",
         ],
         ScenarioId::MachineState10 => &[
             "the published 1.0 could not be downloaded from GitHub, or its installer failed on this host (the from-1.0 folder of the run)",
