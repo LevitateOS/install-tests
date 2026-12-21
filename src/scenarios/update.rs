@@ -342,7 +342,7 @@ fn boot_state(console: &mut Console, mode: InstallMode) -> Result<String> {
         }
         InstallMode::Mutable => ok(
             console,
-            &format!("cat {}/loader/loader.conf; ls {}/loader/entries", recpart::policy::ESP_MOUNT, recpart::policy::ESP_MOUNT),
+            &format!("cat {}/loader/loader.conf; ls -1 {}/loader/entries", recpart::policy::ESP_MOUNT, recpart::policy::ESP_MOUNT),
             Budget::Command,
         )?,
     };
@@ -771,7 +771,7 @@ fn update_from(
                 loader.lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["default", entry.as_str()]),
                 "{esp}/loader/loader.conf does not make {entry} the default:\n{loader}"
             );
-            let entries = ok(console, &format!("ls {esp}/loader/entries"), Budget::Command)?;
+            let entries = ok(console, &format!("ls -1 {esp}/loader/entries"), Budget::Command)?;
             ensure!(
                 entries.lines().any(|l| l.trim() == entry) && entries.lines().any(|l| l.trim().ends_with(".conf") && l.trim() != entry),
                 "{esp}/loader/entries must hold {entry} and the entry that booted before it; it holds:\n{entries}"
