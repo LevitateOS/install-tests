@@ -791,6 +791,7 @@ pub(super) fn install_published<'a>(
 
 /// The loader a base archive ships.
 pub(super) fn base_loader(base: &Path, work: &Path) -> Result<Vec<u8>> {
+    fs::create_dir_all(work)?;
     let tar = BaseTar::open(base, work.join("loader-base.tar"))?;
     let bytes = tar.read(ROOT_LOADER)?;
     tar.remove()?;
