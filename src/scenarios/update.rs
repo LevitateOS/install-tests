@@ -296,7 +296,10 @@ fn install_published(h: &Harness, from: &Published, mode: InstallMode, dir: &Pat
     live.remote.run("flushing installed filesystem writes", "sync", Budget::Stage.get())?;
     live.remote.run(
         "unmounting the install target",
-        &format!("umount -R {}", shell_quote(&target)),
+        &format!(
+            "for i in 1 2 3 4 5 6 7 8 9 10; do umount -R {t} && exit 0; sync; sleep 1; done; umount -R {t}",
+            t = shell_quote(&target)
+        ),
         Budget::Unmount.get(),
     )?;
     live.vm.shutdown_from_guest("poweroff")?;
