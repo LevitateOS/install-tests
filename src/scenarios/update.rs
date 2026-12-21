@@ -673,7 +673,9 @@ fn update_from(
         machine.boot()?
     };
 
-    // 6. From 1.0: the new system finishes the update itself.
+    // 6. From 1.0: the new system finishes the update itself when the 1.0
+    // Recipe wrote the base alone. EmberOS 1.0's Recipe already installs the
+    // release's groups in the same step, so its update is complete at once.
     if from.serial == 1 {
         let console = vm.console()?;
         let gateway = host_address(console)?;
@@ -685,14 +687,22 @@ fn update_from(
         }
         let receipt = guest_receipt(console, &channel, &uploads)?;
         set_id_files(console, &receipt, variant.contract.profile.privilege.as_str())?;
-        daily_notice(console, init, &env, to.serial)?;
-        let output = super::finish_update::finish(console, &env, mode, to.serial)?;
-        fs::write(dir.join("finish.log"), &output)?;
-        other = (mode == InstallMode::Ab).then(|| recab_status(console)).transpose()?.map(|s| s["other"].clone());
-        vm.shutdown_from_guest("reboot")?;
-        drop(vm);
-        drop(channel);
-        vm = machine.boot()?;
+        let state_cmd = "recipe --system release-state --json";
+        let state = parse_json(state_cmd, &ok(console, state_cmd, Budget::Command)?)?;
+        let needs_finish = state["complete"] == false
+            || state["unfinished"].as_array().is_some_and(|names| !names.is_empty());
+        if needs_finish {
+            daily_notice(console, init, &env, to.serial)?;
+            let output = super::finish_update::finish(console, &env, mode, to.serial)?;
+            fs::write(dir.join("finish.log"), &output)?;
+            other = (mode == InstallMode::Ab).then(|| recab_status(console)).transpose()?.map(|s| s["other"].clone());
+            vm.shutdown_from_guest("reboot")?;
+            drop(vm);
+            drop(channel);
+            vm = machine.boot()?;
+        } else {
+            drop(channel);
+        }
     }
 
     // 7. The updated system.
