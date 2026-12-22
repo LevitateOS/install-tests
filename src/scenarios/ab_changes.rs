@@ -21,12 +21,16 @@
 //!
 //! ab-combine:
 //!
-//! 1. A file by hand into the second root, jq into it too, and it is started.
-//!    The first root gets micro, a file made by hand, and other content for
-//!    the second root's file.
-//! 2. `recab combine` refuses the clash; `--take` keeps the first root's file.
-//!    Before the restart into the first root it gets two files by hand. After
-//!    it, it has jq, micro and every file.
+//! 1. A program of the scenario's own, `ab-program` 0.1, goes into both roots:
+//!    installed, started, and copied to the root that is the first one from
+//!    here on. jq goes into the second root, with a file by hand, and the
+//!    program's file under `/usr` is changed by hand there; it is started. The
+//!    first root gets micro, `ab-program` 0.2, a file made by hand, and other
+//!    content for the second root's file.
+//! 2. `recab combine` refuses the two clashes, one of them `package:ab-program`;
+//!    `--take` keeps the first root's side of both. Before the restart into the
+//!    first root it gets two files by hand. After it, it has jq, micro, the
+//!    program's 0.2 without the change by hand, and every file.
 //! 3. The second root gets ripgrep and files by hand, one of them a clash.
 //!    `recab combine`, taking the running root's side, is killed while
 //!    `recipe replay` waits for Recipe's change lock. The half-made root
@@ -38,6 +42,7 @@
 
 use anyhow::{Context, Result, ensure};
 use recab::Slot;
+use recqemu::shell_quote;
 use serde_json::Value;
 use std::path::Path;
 
@@ -54,6 +59,19 @@ const RECAB_LOCK: &str = "/run/lock/recab.lock";
 const LOG: &str = "/run/ab-combine.log";
 const PID: &str = "/run/ab-combine.pid";
 const RELEASE: &str = "/run/ab-combine.release";
+/// ab-combine's own program: a system output, so that its file is one of the
+/// root's `/usr` and not of Recipe's profile.
+const PROGRAM: &str = "ab-program";
+const PROGRAM_FILE: &str = "/usr/share/ab-program/version";
+const PROGRAM_RECIPE: &str = r#"const RECIPE_API = 1;
+const NEEDS = #{ outputs: #{ system: "directory" }, network: [], timeout_secs: 300 };
+const PACKAGE = #{ name: "ab-program", version: "@VERSION@", description: "ab-combine: a program with one file under /usr" };
+
+fn build(src, out) {
+    mkdir(join_path(out, "usr/share/ab-program"));
+    write_file(join_path(out, "usr/share/ab-program/version"), "@VERSION@\n");
+}
+"#;
 
 /// Restart and wait until the root that came up is the boot default, which
 /// recab needs before it writes the other one.
@@ -69,6 +87,14 @@ fn restart(machine: &mut Machine, sys: Sys, expected: Slot) -> Result<Sys> {
 fn install(sys: &mut Sys, name: &str) -> Result<()> {
     sys.ok(&format!("recipe --system install {name} 2>&1"), Budget::Setup)?;
     Ok(())
+}
+
+/// ab-combine's program at `version`, into the other root.
+fn install_program(sys: &mut Sys, version: &str) -> Result<()> {
+    let path = format!("/run/{PROGRAM}.rhai");
+    let recipe = PROGRAM_RECIPE.replace("@VERSION@", version);
+    sys.sh(&format!("printf '%s' {} > {path}", shell_quote(&recipe)))?;
+    install(sys, &path)
 }
 
 /// Whether the root at `root` ("" for the running one) has the program.
@@ -195,39 +221,58 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
     require_mode(run, InstallMode::Ab, ScenarioId::AbCombine)?;
     let mut machine = Machine::new(h, run, ScenarioId::AbCombine, run_dir)?;
     let mut sys = machine.boot()?;
-    let first = sys.booted()?;
-    let second = first.other();
+    let second = sys.booted()?;
+    let first = second.other();
     let mount = recab::OTHER_MOUNT;
 
-    // 1. Booted: first. After the copy both are the base. Into second: jq (no
-    // copy before it, the roots are the same) and a file by hand. First has
-    // nothing of its own, so second may be started.
+    // 1. The program's 0.1 goes into the root that is not running, which is
+    // started and is first from here on.
     network(sys.console()?)?;
+    install_program(&mut sys, "0.1")?;
+    sys.sh("recab boot-other 2>&1")?;
+    let mut sys = restart(&mut machine, sys, first)?;
+
+    // Booted: first. After the copy both are the base, each with the program.
+    // Into second: jq (no copy before it, the roots are the same), a file by
+    // hand and a change by hand to the program's file. First has nothing of its
+    // own, so second may be started.
     sys.ok("recab copy 2>&1", Budget::Stage)?;
     install(&mut sys, "jq")?;
     write(&mut sys, &format!("{mount}/usr/share/ab-clash"), "of the second root")?;
+    write(&mut sys, &format!("{mount}{PROGRAM_FILE}"), "changed by hand")?;
     sys.sh("recab boot-other 2>&1")?;
     let mut sys = restart(&mut machine, sys, second)?;
 
-    // Booted: second, which has jq and ab-clash of its own. First is only
-    // behind, and a root that is only behind is copied over before an install:
-    // the files by hand go in first. Then each root has changes and micro goes
-    // into first as it is.
+    // Booted: second, which has jq, ab-clash and the program's file of its
+    // own. First is only behind, and a root that is only behind is copied over before an install:
+    // the files by hand go in first. Then each root has changes, and micro and
+    // the program's 0.2 go into first as it is.
     write(&mut sys, &format!("{mount}/usr/share/ab-hand"), "made by hand")?;
     write(&mut sys, &format!("{mount}/usr/share/ab-clash"), "of the first root")?;
     install(&mut sys, "micro")?;
-    ensure!(!has(&mut sys, mount, "jq")?, "root {first} was copied over before the install of micro");
+    install_program(&mut sys, "0.2")?;
+    ensure!(!has(&mut sys, mount, "jq")?, "root {first} was copied over before the installs into it");
 
-    // 2. Combine into first, with the clash answered. The new base is second
-    // as it is; first has micro, ab-hand and its ab-clash of its own.
+    // 2. Combine into first, with the clashes answered. The new base is second
+    // as it is; first has micro, the program's 0.2, ab-hand and its ab-clash of
+    // its own.
     let clash = "file:/usr/share/ab-clash";
-    refused(&mut sys, "recab combine", &[clash])?;
+    let package = format!("package:{PROGRAM}");
+    refused(&mut sys, "recab combine", &[clash, &package])?;
     let plan = recab_json(&mut sys, "combine --dry-run")?;
+    let clashes = plan["clashes"].as_array().context("the plan has no clashes")?;
+    let of_program = clashes.iter().find(|c| c["id"] == package.as_str());
     ensure!(
-        plan["clashes"].as_array().is_some_and(|c| c.len() == 1 && c[0]["id"] == clash),
-        "`recab combine --dry-run` should name the one clash {clash}: {plan}"
+        clashes.len() == 2 && clashes.iter().any(|c| c["id"] == clash) && of_program.is_some(),
+        "`recab combine --dry-run` should name the two clashes {clash} and {package}: {plan}"
     );
-    sys.ok(&format!("recab combine --take {first} {clash} 2>&1"), Budget::Setup)?;
+    let side = |root: Slot| of_program.map(|c| c[root.to_string().as_str()].clone()).unwrap_or_default();
+    let by_hand = format!("0.1, with {PROGRAM_FILE} changed by hand");
+    ensure!(
+        side(second)["description"] == by_hand.as_str() && side(first)["version"] == "0.2",
+        "the clash {package} should read '{by_hand}' for root {second} and 0.2 for root {first}: {plan}"
+    );
+    sys.ok(&format!("recab combine --take {first} {clash} --take {first} {package} 2>&1"), Budget::Setup)?;
     // First is still the other root: what it is to have by hand once it runs.
     write(&mut sys, &format!("{mount}/usr/share/ab-cut-first"), "of the first root")?;
     write(&mut sys, &format!("{mount}/usr/share/ab-cut-clash"), "of the first root")?;
@@ -239,6 +284,7 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
     }
     reads(&mut sys, "/usr/share/ab-hand", "made by hand")?;
     reads(&mut sys, "/usr/share/ab-clash", "of the first root")?;
+    reads(&mut sys, PROGRAM_FILE, "0.2")?;
 
     // 3. Booted: first, with micro and its files of its own. Second has
     // nothing of its own, so it is only behind: the files by hand go in first,
@@ -268,10 +314,11 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
     reads(&mut sys, "/usr/share/ab-cut-first", "of the first root")?;
     reads(&mut sys, "/usr/share/ab-cut-second", "of the second root")?;
     reads(&mut sys, "/usr/share/ab-cut-clash", "of the first root")?;
+    reads(&mut sys, PROGRAM_FILE, "0.2")?;
     sys.poweroff()?;
 
     Ok(format!(
-        "{} boots: recab combine refused the clash until --take answered it, and root {first} then held jq, micro, the hand-made file and the chosen one; a combine killed during recipe replay left root {second} refused by boot-other and copy, and the next combine finished it with every change of both roots",
+        "{} boots: recab combine refused a file clash and a program changed by hand in one root and updated in the other until --take answered both, and root {first} then held jq, micro, the program's 0.2, the hand-made file and the chosen one; a combine killed during recipe replay left root {second} refused by boot-other and copy, and the next combine finished it with every change of both roots",
         machine.boots
     ))
 }

@@ -2266,6 +2266,7 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
         ],
         ScenarioId::AbCombine => &[
             "recab combine did not compare both roots with the base, or merged a clash without --take (tools/recab src/combine.rs)",
+            "a program's file changed by hand did not make its update in the other root a clash, or the answer did not put the update back (tools/recab src/combine.rs in_the_way)",
             "recipe replay did not wait on the change lock, so the kill did not land in it",
             "the second recab combine did not finish from the saved plan in /var/lib/recab/combine",
             "the guest has no route to the internet for the Recipe installs (its default gateway, DNS)",
