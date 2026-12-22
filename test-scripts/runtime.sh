@@ -18,6 +18,9 @@ esac
 if [ "$SCENARIO_PRIVILEGE" = sudo ] && [ "$SCENARIO_INIT" = systemd ]; then
     test_command "The AI mark's check is in sudo's PAM stack and sudoers" \
         "test -x /usr/libexec/recagent/recagent-check && grep -q 'recagent-check auth' /etc/pam.d/sudo && test -f /etc/pam.d/sudo-session && test -f /etc/sudoers.d/agent-mark && getent group agentmark"
+    # What `recagent run` asks for a mark. The launcher's own probes are in agent-mark.
+    test_command "The AI launcher's socket is there and listens" \
+        "systemctl is-active recagent.socket && test -S /run/recagent/launcher.sock && test -x /usr/bin/recagent && test -x /usr/libexec/recagent/recagent-launcher && test -x /usr/libexec/recagent/recagent-start"
 fi
 
 section_header "Recipe and Ginux runtime"

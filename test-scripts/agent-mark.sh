@@ -12,12 +12,14 @@
 #   unknown  the probe could not tell, mostly because its control failed
 #
 # The marks are made by hand and the files it writes are the test's. With systemd the check is
-# the real program, behind a wrapper that logs each call.
+# the real program, behind a wrapper that logs each call. Last, the launcher makes the marks
+# and nothing is wrapped (lib/agent-mark/launcher.sh).
 #
 # Environment: SCENARIO_INIT, MARK_PERSON (an administrator), MARK_OTHER (not one),
 # MARK_PASSWORD (of MARK_PERSON). The harness made both accounts. With systemd also
-# MARK_CHECK, the recagent-check the harness found in the image or copied in, and
-# MARK_SUDOERS, the repository's sudoers file of marked processes.
+# MARK_CHECK, the recagent-check the harness found in the image or copied in,
+# MARK_SUDOERS, the repository's sudoers file of marked processes, and MARK_LAUNCHER, the
+# folder of the launcher the harness copied in, or nothing when the image has it.
 
 : "${SCENARIO_INIT:?}" "${MARK_PERSON:?}" "${MARK_OTHER:?}" "${MARK_PASSWORD:?}"
 

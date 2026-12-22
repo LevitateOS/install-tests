@@ -264,9 +264,15 @@ install it makes marks by hand and probes them. With systemd sudo asks the real
 `recagent-check`, behind a wrapper that logs each call: the image's own, or else
 the static musl build of `tools/recagent` that the run makes on the host and
 copies into the guest. The sudoers settings of marked processes are the image's
-file, or else `distro/builder/os-recipes/sudo-rs/agent-mark.sudoers`. The
-report with every probe is `agent-mark-report.txt`
-in the run folder. It is not in the gate.
+file, or else `distro/builder/os-recipes/sudo-rs/agent-mark.sudoers`.
+
+The last probes (`test-scripts/lib/agent-mark/launcher.sh`) start programs with
+`recagent run`, with the PAM lines and the sudoers file as the release ships
+them and nothing wrapped. Where the image has no launcher, its programs and the
+files of `tools/recagent/dist` are copied in too, over the read-only root.
+
+The report with every probe is `agent-mark-report.txt` in the run folder. It is
+not in the gate.
 
 ## The busybox scenario
 

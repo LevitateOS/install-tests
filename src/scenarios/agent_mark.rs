@@ -9,7 +9,9 @@
 //! (`tools/recagent`), behind a wrapper that logs each call: the image's own,
 //! or else this checkout's static musl build, copied into the guest. The sudoers
 //! settings of marked processes are the image's too, or else the repository's
-//! file. The marks are made by hand, as there is no launcher yet.
+//! file. These marks are made by hand. The last probes go through the launcher,
+//! `recagent run`, with nothing wrapped: the image's, or else this checkout's
+//! programs and units, copied in the same way.
 //!
 //! 1. With systemd: `sudo` inside and outside a mark and in its other forms,
 //!    the group, who can get into a mark, where a sudo from a mark lands and
@@ -18,7 +20,9 @@
 //!    polkit and the journal, with the design's fixes apart and together; a
 //!    sudo inside the sudo of a mark, what the program answers when it is run
 //!    outside sudo, a mark without its group, `ptrace_scope` 0, and the person's
-//!    own sudo memory.
+//!    own sudo memory. Then the launcher (`lib/agent-mark/launcher.sh`): what it
+//!    gives a program and what it keeps from others, the record, how a mark
+//!    ends, whom it refuses, and clients that mean harm.
 //! 2. With OpenRC: a mark made by hand, who can get into it, reaching a marked
 //!    process, what doas does in it and what `cgroup.kill` ends. Facts only,
 //!    but for the person not getting in.
@@ -29,9 +33,9 @@
 //! `broken`, `unknown` or missing, when the report has no end, or when it has a
 //! probe that is not listed here or has one twice. Everything else is reported.
 //!
-//! Not covered: the launcher and its ledger (not built), desktop notices,
-//! desktop apps, Plasma and LXQt, bubblewrap and container callers, event units
-//! over a restart and recmcp runs.
+//! Not covered: the launcher's ledger and kill switch (not built), desktop
+//! notices, desktop apps, Plasma and LXQt, container callers, event units over a
+//! restart and recmcp runs.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -53,12 +57,18 @@ use crate::guest::write_file;
 use crate::story::mask;
 
 const PASSWORD: &str = "agent-mark-test-only";
-const SCRIPTS: [&str; 3] = ["agent-mark.sh", "lib/agent-mark/systemd.sh", "lib/agent-mark/openrc.sh"];
+const SCRIPTS: [&str; 4] =
+    ["agent-mark.sh", "lib/agent-mark/systemd.sh", "lib/agent-mark/launcher.sh", "lib/agent-mark/openrc.sh"];
 /// Where they go in the guest. The script's own folder is /run/agent-mark, which it empties.
 const GUEST_DIR: &str = "/run/scenario-tests";
 /// The check as the images of the systems with systemd carry it, and what it is built for
 /// where they do not.
 const SHIPPED_CHECK: &str = "/usr/libexec/recagent/recagent-check";
+/// The launcher as the images of those systems carry it, and what is copied in where they do
+/// not: the other programs of recagent and the files of `tools/recagent/dist`.
+const SHIPPED_LAUNCHER: &str = "/usr/libexec/recagent/recagent-launcher";
+const LAUNCHER_PROGRAMS: [&str; 3] = ["recagent", "recagent-launcher", "recagent-start"];
+const LAUNCHER_FILES: [&str; 3] = ["recagent.socket", "recagent@.service", "recagent.conf"];
 /// The sudoers file of marked processes, as the images of those systems carry it.
 pub(super) const SUDOERS: &str = "distro/builder/os-recipes/sudo-rs/agent-mark.sudoers";
 const TARGET: &str = "x86_64-unknown-linux-musl";
@@ -137,6 +147,29 @@ const SYSTEMD: &[(&str, Need)] = &[
     ("journal-sealed", Told),
     ("journal-delete", Told),
     ("journal-can-seal", Told),
+    ("launch-sudo", Holds),
+    ("launch-mark", Holds),
+    ("launch-session", Holds),
+    ("launch-status", Holds),
+    ("launch-streams", Holds),
+    ("launch-exact", Holds),
+    ("launch-size", Holds),
+    ("launch-private", Holds),
+    ("launch-record", Holds),
+    ("launch-daemon", Holds),
+    ("launch-client-killed", Holds),
+    ("launch-parent", Holds),
+    ("refuse-root", Holds),
+    ("refuse-not-wheel", Holds),
+    ("refuse-no-new-privs", Holds),
+    ("refuse-userns", Holds),
+    // Neither system ships bubblewrap.
+    ("refuse-bubblewrap", Told),
+    ("refuse-bounding-set", Holds),
+    ("refuse-ptrace-scope", Holds),
+    ("refuse-in-mark", Holds),
+    ("launch-bad-clients", Holds),
+    ("launch-changed-file", Holds),
 ];
 
 /// AcornOS comes later (section 12, step 7).
@@ -153,23 +186,29 @@ const OPENRC: &[(&str, Need)] = &[
     ("doas-child-killed", Told),
 ];
 
-/// This checkout's static musl build of the check.
-pub(super) fn check_binary(repo: &Path) -> PathBuf {
+/// This checkout's static musl build of recagent's `program`.
+fn binary(repo: &Path, program: &str) -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| repo.join("target"))
         .join(TARGET)
-        .join("release/recagent-check")
+        .join("release")
+        .join(program)
 }
 
-/// Builds [`check_binary`].
-pub(super) fn build_check(repo: &Path) -> Result<()> {
+/// All of them, as [`build_programs`] makes them.
+pub(super) fn binaries(repo: &Path) -> Vec<PathBuf> {
+    ["recagent-check"].iter().chain(&LAUNCHER_PROGRAMS).map(|program| binary(repo, program)).collect()
+}
+
+/// Builds [`binaries`].
+pub(super) fn build_programs(repo: &Path) -> Result<()> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let build = Command::new(&cargo)
         .args(["build", "--release", "-p", "recagent", "--target", TARGET])
         .current_dir(repo)
         .output()
-        .context("running `cargo build -p recagent` (the agent-mark scenario needs the check this checkout builds)")?;
+        .context("running `cargo build -p recagent` (the agent-mark scenario needs the programs this checkout builds)")?;
     ensure!(
         build.status.success(),
         "`cargo build --release -p recagent --target {TARGET}` failed ({}); the target comes from `rustup target add {TARGET}`:\n{}",
@@ -179,25 +218,47 @@ pub(super) fn build_check(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The path of the check in the guest: the image's own, else [`check_binary`] copied in.
+/// Copies this checkout's `program` to `path` in the guest.
+fn copy_program(guest: &mut dyn Guest, repo: &Path, program: &str, path: &str) -> Result<()> {
+    let binary = binary(repo, program);
+    let content = fs::read(&binary).with_context(|| format!("reading {}", binary.display()))?;
+    write_file(guest, &STANDARD.encode(&content), &format!("{path}.b64"))?;
+    let copied = sh(guest, &format!("base64 -d {path}.b64 > {path} && rm {path}.b64 && chmod 755 {path} && sha256sum {path}"))?;
+    let wanted = format!("{:x}", Sha256::digest(&content));
+    ensure!(
+        copied.split_whitespace().next() == Some(wanted.as_str()),
+        "the copy of {program} in the guest differs from {}: {copied}",
+        binary.display()
+    );
+    Ok(())
+}
+
+/// The folder with the launcher in the guest, or nothing when the image has its own.
+fn guest_launcher(guest: &mut dyn Guest, repo: &Path) -> Result<String> {
+    if code(guest, &format!("test -x {SHIPPED_LAUNCHER}"), Budget::Command)?.0 == 0 {
+        return Ok(String::new());
+    }
+    let folder = format!("{GUEST_DIR}/launcher");
+    for name in LAUNCHER_FILES {
+        let source = repo.join("tools/recagent/dist").join(name);
+        let content = fs::read_to_string(&source).with_context(|| format!("reading {}", source.display()))?;
+        write_file(guest, &content, &format!("{folder}/{name}"))?;
+    }
+    for program in LAUNCHER_PROGRAMS {
+        copy_program(guest, repo, program, &format!("{folder}/{program}"))?;
+    }
+    sh(guest, &format!("chmod 755 {GUEST_DIR} {folder}"))?;
+    Ok(folder)
+}
+
+/// The path of the check in the guest: the image's own, else this checkout's copied in.
 fn guest_check(guest: &mut dyn Guest, repo: &Path) -> Result<String> {
     if code(guest, &format!("test -x {SHIPPED_CHECK}"), Budget::Command)?.0 == 0 {
         return Ok(SHIPPED_CHECK.to_owned());
     }
-    let binary = check_binary(repo);
-    let content = fs::read(&binary).with_context(|| format!("reading {}", binary.display()))?;
     let path = format!("{GUEST_DIR}/recagent-check");
-    write_file(guest, &STANDARD.encode(&content), &format!("{path}.b64"))?;
-    let copied = sh(
-        guest,
-        &format!("base64 -d {path}.b64 > {path} && rm {path}.b64 && chmod 755 {GUEST_DIR} {path} && sha256sum {path}"),
-    )?;
-    let wanted = format!("{:x}", Sha256::digest(&content));
-    ensure!(
-        copied.split_whitespace().next() == Some(wanted.as_str()),
-        "the copy of the check in the guest differs from {}: {copied}",
-        binary.display()
-    );
+    copy_program(guest, repo, "recagent-check", &path)?;
+    sh(guest, &format!("chmod 755 {GUEST_DIR}"))?;
     Ok(path)
 }
 
@@ -225,20 +286,20 @@ fn measure(machine: &mut Machine) -> Result<String> {
     }
 
     // The OpenRC script tries doas, which has no such check yet.
-    let (check, sudoers) = match init {
+    let (check, sudoers, launcher) = match init {
         InitSystem::Systemd => {
             let repo = &machine.h.variant.repo_root;
             let source = repo.join(SUDOERS);
             let content = fs::read_to_string(&source).with_context(|| format!("reading {}", source.display()))?;
             let sudoers = format!("{GUEST_DIR}/agent-mark.sudoers");
             write_file(guest, &content, &sudoers)?;
-            (guest_check(guest, repo)?, sudoers)
+            (guest_check(guest, repo)?, sudoers, guest_launcher(guest, repo)?)
         }
-        InitSystem::Openrc => (String::new(), String::new()),
+        InitSystem::Openrc => (String::new(), String::new(), String::new()),
     };
 
     let command = format!(
-        "env SCENARIO_INIT={} MARK_CHECK={check} MARK_SUDOERS={sudoers} MARK_PERSON={} MARK_OTHER={} MARK_PASSWORD={PASSWORD} timeout -k 30 {LIMIT} sh {GUEST_DIR}/{} 2>&1",
+        "env SCENARIO_INIT={} MARK_CHECK={check} MARK_SUDOERS={sudoers} MARK_LAUNCHER={launcher} MARK_PERSON={} MARK_OTHER={} MARK_PASSWORD={PASSWORD} timeout -k 30 {LIMIT} sh {GUEST_DIR}/{} 2>&1",
         init.as_str(),
         me.name,
         other.name,

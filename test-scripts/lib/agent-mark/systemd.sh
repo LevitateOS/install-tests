@@ -1229,6 +1229,7 @@ for one in sudo_in_mark sudo_outside variants variant_n not_in_wheel wheel_remov
     confined_callers outlive polkit_mark journal_names journal_seal; do
     probe $one
 done
+. "$HERE/lib/agent-mark/launcher.sh"
 cat "$W/sudo.pam" >"$PAM"
 rm -f "$SESSION" "$SUDOERS"
 [ ! -f "$W/sudoers.shipped" ] || mv "$W/sudoers.shipped" "$SHIPPED_SUDOERS"
