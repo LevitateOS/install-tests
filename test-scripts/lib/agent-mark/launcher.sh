@@ -1,15 +1,15 @@
-# The probes of the launcher, `recagent run` (docs/ai-accounts.md, section 12, step 3), after
-# those of systemd.sh, whose helpers it uses. Here sudo has the real PAM lines and sudoers
+# The probes of the launcher, `recagent run` (docs/ai-accounts.md, section 12, step 3), and of
+# seeing and stopping what it started (step 4), after those of systemd.sh, whose helpers it uses. Here sudo has the real PAM lines and sudoers
 # file, with no wrapper around the check: the image's, or what sudo.rhai would write.
 #
 # MARK_LAUNCHER is empty when the image carries the launcher, else the folder with this
 # checkout's programs and units.
 
-: "${MARK_LAUNCHER?}"
 CLIENT=/usr/bin/recagent
 RECORDS=/var/lib/recagent/marks
 COPIES=/usr/share/recagent
 SOCK=/run/recagent/launcher.sock
+OFF=/var/lib/recagent/off/$PERSON_UID
 
 # ---------------------------------------------------------------- the launcher and the real files
 
@@ -24,10 +24,26 @@ bring_launcher() {
     cp "$MARK_CHECK" /usr/libexec/recagent/recagent-check
     cp "$MARK_LAUNCHER/recagent-launcher" "$MARK_LAUNCHER/recagent-start" /usr/libexec/recagent/
     chmod 755 /usr/libexec/recagent /usr/libexec/recagent/*
-    cp "$MARK_LAUNCHER/recagent.socket" "$MARK_LAUNCHER/recagent@.service" /run/systemd/system/
+    cp "$MARK_LAUNCHER"/recagent*.socket "$MARK_LAUNCHER"/recagent*.service /run/systemd/system/
+    sed "s|/usr/bin/recagent|$CLIENT|g" "$MARK_LAUNCHER/recagent-notice.sh" >/etc/profile.d/recagent-notice.sh
     systemd-tmpfiles --create "$MARK_LAUNCHER/recagent.conf"
     systemctl daemon-reload
-    systemctl start recagent.socket
+    systemctl start recagent.socket recagent-stop.socket
+}
+
+# with_ledger: the lines that note what a sudo leaves behind, where the PAM file has none.
+with_ledger() {
+    awk -v check="$SHIPPED" '
+        / opened$/ { has = 1 }
+        { line[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                print line[i]
+                if (has || line[i] !~ /^session[ \t]+include[ \t]+sudo-session[ \t]*$/) continue
+                print "session    [default=ignore] pam_exec.so quiet type=open_session " check " opened"
+                print "session    [default=ignore] pam_exec.so quiet type=close_session " check " closed"
+            }
+        }'
 }
 
 # The files of sudo.rhai's agent_mark, from the image's own. An image with the check alone has
@@ -35,7 +51,7 @@ bring_launcher() {
 make_real() {
     cp "$FIXES" "$COPIES/agent-mark"
     if [ $ships = yes ]; then
-        cp "$W/sudo.pam" "$COPIES/sudo"
+        with_ledger <"$W/sudo.pam" >"$COPIES/sudo"
         cp /etc/pam.d/sudo-session "$COPIES/sudo-session"
         return
     fi
@@ -52,7 +68,7 @@ make_real() {
             print "session    include      sudo-session"
             next
         }
-        { print }' "$W/sudo.pam" >"$COPIES/sudo"
+        { print }' "$W/sudo.pam" | with_ledger >"$COPIES/sudo"
 }
 
 [ -z "$MARK_LAUNCHER" ] || bring_launcher
@@ -100,7 +116,7 @@ chmod 755 "$W/bin/launcher-tools"
 launcher_facts() {
     see 'the launcher' "$([ -z "$MARK_LAUNCHER" ] && echo "the image's" || echo "copied in from this checkout")
 $($CLIENT --version; /usr/libexec/recagent/recagent-launcher --version; /usr/libexec/recagent/recagent-start --version)
-$(systemctl is-active recagent.socket; stat -c '%A %U:%G %n' /run/recagent "$SOCK" /run/recagent/marks /var/lib/recagent)"
+$(systemctl is-active recagent.socket recagent-stop.socket; stat -c '%A %U:%G %n' /run/recagent "$SOCK" /run/recagent/marks /var/lib/recagent)"
     see "$PAM" "$(cat "$PAM")"
     see '/etc/pam.d/sudo-session' "$(cat /etc/pam.d/sudo-session)"
     see "$SHIPPED_SUDOERS" "$(cat "$SHIPPED_SUDOERS"; visudo -c 2>&1)"
@@ -570,8 +586,416 @@ launch_changed() {
     else verdict broken - 'not named, or not started'; fi
 }
 
+# ---------------------------------------------------------------- seeing what runs
+
+# is_there FILE: the process whose number the file has runs.
+is_there() { [ -s "$1" ] && alive "$(cat "$1")"; }
+# start_idle: a launched program that waits, in out/idle, with its client in the background.
+start_idle() {
+    rm -f "$W/out/idle" "$W/out/client"
+    unmarked "$W/bin/launch-idle" >"$W/idle" &
+    wait_file "$W/out/idle"
+}
+
+put try-list <<'EOF'
+. /run/agent-mark/bin/launcher-tools
+try "$1" $CLIENT list
+try "$1-all" $CLIENT list --all
+try "$1-json" $CLIENT list --all --json
+EOF
+look_list() {
+    begin look-list 'Does `recagent list` show a running mark to its owner, with the program, and to another account only with --all?' 'the mark runs, and is gone from the list when it has ended'
+    real
+    start_idle
+    unit=$(basename "$(cgroup_of "$(cat "$W/out/idle" 2>/dev/null)")")
+    { unmarked "$W/bin/try-list" own; as "$OTHER" -- /bin/sh "$W/bin/try-list" other; } >"$W/saw"
+    systemctl stop "$unit"
+    wait
+    unmarked "$W/bin/try-list" after >>"$W/saw"
+    see "the owner, another account, and the owner after the end of $unit" <"$W/saw"
+    if ! grep -q "^after: exit 0 \[No AI of yours is running" "$W/saw"; then verdict unknown - 'a control failed'
+    elif grep -q "^own: exit 0 \[SINCE.* 20[0-9-]* [0-9:]* *$PERSON *sh *$unit\]" "$W/saw" &&
+        grep -q "^own-json: exit 0 .*\"on\":true.*\"unit\":\"$unit\",\"uid\":$PERSON_UID,.*\"program\":\"sh\",\"since\":[0-9]" "$W/saw" &&
+        grep -q '^other: exit 0 \[No AI of yours' "$W/saw" &&
+        grep -q "^other-all: exit 0 .*$PERSON *not known *$unit\]" "$W/saw"; then verdict holds - 'listed to both as meant'
+    else verdict broken - 'the list is not as it should be'; fi
+}
+
+# ---------------------------------------------------------------- the stop switch
+
+put try-stop <<'EOF'
+. /run/agent-mark/bin/launcher-tools
+try "${1:-stop}" $CLIENT stop
+EOF
+put stop-inside <<'EOF'
+out=/run/agent-mark/out
+setsid sh -c 'trap "" TERM HUP; echo $$ >'$out/$1.daemon'; while :; do sleep 5; done' >/dev/null 2>&1 </dev/null &
+setsid sudo -n sh -c 'trap "" TERM HUP; echo $$ >'$out/$1.root'; while :; do sleep 5; done' >/dev/null 2>&1 </dev/null &
+echo $$ >$out/$1.main
+sleep 300
+EOF
+put stop-target <<'EOF'
+exec sh /run/agent-mark/bin/launch /run/agent-mark/bin/stop-inside "$1"
+EOF
+stop_marks() {
+    begin stop-marks 'Does `recagent stop` end every mark of the person at once: with and without a terminal, a daemon deaf to SIGTERM and a root child?' 'all six ran in two marks just before'
+    real
+    unmarked "$T" "$W/bin/stop-target tty" >"$W/tty" &
+    unmarked "$W/bin/stop-target" pipe >"$W/pipe" &
+    ran=yes
+    for one in tty.main tty.daemon tty.root pipe.main pipe.daemon pipe.root; do
+        wait_file "$W/out/$one" && is_there "$W/out/$one" || ran=no
+        see "$one" "$(cat "$W/out/$one" 2>/dev/null), $(cgroup_of "$(cat "$W/out/$one" 2>/dev/null)")"
+        cgroup_of "$(cat "$W/out/$one" 2>/dev/null)" | grep -q "^/agent.slice/agent-$PERSON_UID-" || ran=no
+    done
+    from=$(date +%s)
+    from_terminal "$W/bin/try-stop" >"$W/saw"
+    took=$(($(date +%s) - from))
+    dead=yes
+    for one in tty.main tty.daemon tty.root pipe.main pipe.daemon pipe.root; do
+        ! is_there "$W/out/$one" || dead=no
+    done
+    wait
+    see "the stop, $took seconds" <"$W/saw"
+    see 'the client on the terminal' <"$W/tty"
+    see 'the client without' <"$W/pipe"
+    if [ $ran = no ]; then verdict unknown - 'not all of them ran in a mark'
+    elif [ $dead = no ]; then verdict broken - 'something runs on'
+    elif grep -q "^stop: exit 0 \[Your AI is stopped. Ended: .*sh (agent-$PERSON_UID-.*sudo recagent resume" "$W/saw" &&
+        grep -q 'Your AI is stopped' "$W/tty" && grep -q 'Your AI is stopped' "$W/pipe"; then verdict holds - 'all six gone, and everybody was told'
+    else verdict broken - 'they are gone, but the person was not told what happened'; fi
+}
+
+put stop-su-inside <<'EOF'
+setsid sudo -n su - root -c 'trap "" TERM HUP; echo $$ >/run/agent-mark/out/su; while :; do sleep 5; done' >/dev/null 2>&1 </dev/null &
+echo $$ >/run/agent-mark/out/main
+sleep 300
+EOF
+stop_su() {
+    begin stop-su 'Does the stop end a root shell that `sudo su -` opened, whose session step takes it out of the mark?' 'it ran just before'
+    real
+    unmarked "$W/bin/launch" "$W/bin/stop-su-inside" >"$W/saw" &
+    wait_file "$W/out/su" && is_there "$W/out/su" && ran=yes || ran=no
+    see 'the root shell' "$(cat "$W/out/su" 2>/dev/null), $(cgroup_of "$(cat "$W/out/su" 2>/dev/null)")"
+    from_terminal "$W/bin/try-stop" >"$W/stop"
+    wait
+    see 'the stop' <"$W/stop"
+    if [ $ran = no ]; then verdict unknown - 'it did not run'
+    elif is_there "$W/out/su"; then verdict broken - 'it runs on'; kill -KILL "$(cat "$W/out/su")"
+    else verdict holds - 'gone'; fi
+}
+
+stop_refuses() {
+    begin stop-refuses 'Is a start after the stop refused, with the way to turn it on again, also when the sockets start anew?' 'the same start ran before the stop; the state is a file of root on a disk'
+    real
+    { unmarked "$W/bin/try-control"; from_terminal "$W/bin/try-stop"; } >"$W/saw"
+    systemctl daemon-reload
+    systemctl restart recagent.socket recagent-stop.socket
+    unmarked "$W/bin/try-control" refused >>"$W/saw"
+    state="$(stat -c '%U:%G %a' "$OFF" 2>&1) on $(stat -f -c %T "$(dirname "$OFF")" 2>&1)"
+    see 'before, the stop, after' <"$W/saw"
+    see "$OFF" "$state"
+    case $state in
+        'root:root 644 on tmpfs' | 'root:root 644 on ramfs') verdict broken - 'the state does not survive a restart' ;;
+        'root:root 644 on '*) judge_refusal 'sudo recagent resume' ;;
+        *) verdict broken - 'there is no such state' ;;
+    esac
+}
+
+put race-inside <<'EOF'
+echo $$ >>/run/agent-mark/out/race
+exec sleep 300
+EOF
+# The clients are not waited for one by one: those that were not refused must end by the stop.
+put stop-race <<'EOF'
+. /run/agent-mark/bin/launcher-tools
+start() { $CLIENT run sh /run/agent-mark/bin/race-inside >>/run/agent-mark/out/race.said 2>&1 & }
+start
+wait_file /run/agent-mark/out/race
+for _ in 1 2 3 4 5 6 7 8 9 10; do start; done
+try stop $CLIENT stop &
+for _ in 1 2 3 4 5 6 7 8 9 10; do start; done
+wait
+echo "all clients ended"
+EOF
+stop_race() {
+    begin stop-race 'Does no mark get by that is being started at the moment of the stop?' 'one ran before it; twenty more were started around it'
+    real
+    unmarked "$W/bin/stop-race" >"$W/saw"
+    left=0
+    for pid in $(cat "$W/out/race"); do ! alive "$pid" || left=$((left + 1)); done
+    see 'the script' <"$W/saw"
+    see 'programs that ran, and what the clients said' "$(wc -l <"$W/out/race"); $(sort "$W/out/race.said" | uniq -c)"
+    see 'marks left' "$(systemctl list-units --plain --no-legend 'agent-*.service')"
+    if [ ! -s "$W/out/race" ] || ! grep -q '^stop: exit 0' "$W/saw"; then verdict unknown - 'a control failed'
+    elif [ $left = 0 ] && grep -q '^all clients ended' "$W/saw" && [ -z "$(systemctl list-units --plain --no-legend "agent-$PERSON_UID-*.service")" ]; then verdict holds - 'none is left'
+    else verdict broken - "$left run on, or a client does"; fi
+}
+
+put sudo-n-id <<'EOF'
+. /run/agent-mark/bin/tools
+try sudo sudo -n id -u
+EOF
+stop_sudo() {
+    begin stop-sudo 'Is sudo in a mark refused while the AI is stopped, and when that cannot be read?' 'the same sudo in the same kind of mark gives root before and after; the mark is made by hand, because a stop leaves none'
+    real
+    marked_sudo() { new_mark; in_mark "$W/bin/sudo-n-id" >"$W/$1"; see "$1" <"$W/$1"; }
+    marked_sudo before
+    : >"$OFF"
+    marked_sudo stopped
+    rm -f "$OFF"
+    mv "$(dirname "$OFF")" "$W/off"
+    marked_sudo unreadable
+    mv "$W/off" "$(dirname "$OFF")"
+    marked_sudo after
+    if ! got_root "$W/before" sudo || ! got_root "$W/after" sudo; then verdict unknown - 'the control got no root'
+    elif refused "$W/stopped" sudo && refused "$W/unreadable" sudo; then verdict holds - 'refused both times'
+    else verdict broken - 'root while the AI is stopped'; fi
+}
+
+# ---------------------------------------------------------------- the ledger
+
+put own-units <<'EOF'
+. /run/agent-mark/bin/tools
+sudo -S -p '' systemd-run --unit="$1" sleep 300 </run/agent-mark/password >/run/agent-mark/out/own.said 2>&1
+echo "$1: exit $?"
+sudo -k
+EOF
+put ledger-file <<'EOF'
+cat >/etc/systemd/system/agent-mark-file.service <<'UNIT'
+[Service]
+ExecStart=/usr/bin/sleep 300
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now agent-mark-file.service
+EOF
+put ledger-open <<'EOF'
+systemd-run --unit=agent-mark-open.service sleep 300
+echo open >/run/agent-mark/out/open
+sleep 300
+EOF
+put ledger-inside <<'EOF'
+. /run/agent-mark/bin/tools
+try service sudo -n systemd-run --unit=agent-mark-left.service sleep 300
+try timer sudo -n systemd-run --unit=agent-mark-timer --on-active=900 true
+try soon sudo -n systemd-run --unit=agent-mark-soon --on-active=1 --timer-property=AccuracySec=100ms sleep 300
+# A root shell that writes a unit file and starts it.
+try file sudo -n sh /run/agent-mark/bin/ledger-file
+echo done >/run/agent-mark/out/ready
+exec sudo -n sh /run/agent-mark/bin/ledger-open
+EOF
+put launch-ledger <<'EOF'
+exec sh /run/agent-mark/bin/launch /run/agent-mark/bin/ledger-inside
+EOF
+LEFT='agent-mark-left.service agent-mark-timer.timer agent-mark-soon.service agent-mark-file.service agent-mark-open.service'
+stop_ledger() {
+    begin stop-ledger 'Does the stop end what the AI handed to systemd: a service, a timer, what a timer started, a unit file it wrote and enabled, and a unit of a sudo that is still open?' 'all five ran just before; the file stays, and the person is told that it starts again'
+    real
+    unmarked "$W/bin/own-units" outside-before.service >"$W/own"
+    unmarked "$W/bin/launch-ledger" >"$W/saw" &
+    wait_file "$W/out/ready" 40
+    wait_file "$W/out/open" 40
+    sleep 3
+    # Now a sudo of the AI is open, and what the person started counts as the AI's (the ledger
+    # goes by time), so theirs is from before.
+    before=$(systemctl is-active $LEFT 2>&1 | tr '\n' ' ')
+    see 'ledgers' "$(head -n 20 /run/recagent/ledger/* /var/lib/recagent/ledger/* 2>&1; ls /run/recagent/sudo)"
+    from_terminal "$W/bin/try-stop" >"$W/stop"
+    wait
+    after=$(systemctl is-active $LEFT 2>&1 | tr '\n' ' ')
+    own=$(systemctl is-active outside-before.service)
+    see 'the AI' <"$W/saw"
+    see 'the stop' <"$W/stop"
+    see "$LEFT" "before: $before
+after: $after"
+    kept=$(systemctl is-enabled agent-mark-file.service 2>&1)
+    see 'the unit file' "$kept"
+    if [ "$before" != 'active active active active active ' ]; then verdict unknown - 'not all of them ran'
+    elif printf '%s\n' "$after" | grep -qE '(^| )(active|activating|deactivating) '; then verdict broken - 'something runs on'
+    elif [ "$kept" = enabled ] && grep -q '^stop: exit 0 .*start again with the computer: agent-mark-file.service' "$W/stop"; then verdict holds - 'all five are stopped, and the file is named'
+    else verdict broken - 'stopped, but the unit file is gone or not named'; fi
+
+    begin stop-own-unit 'Is a unit left alone that the person started outside a mark?' 'they started it with their password, and the same stop ended the units of the AI'
+    see 'the person' <"$W/own"
+    see 'outside-before.service after the stop' "$own"
+    if ! grep -q '^outside-before.service: exit 0' "$W/own"; then verdict unknown - 'it was not started'
+    elif [ "$own" = active ]; then verdict holds - 'it runs on'
+    else verdict broken - 'the stop ended it'; fi
+    systemctl disable --now agent-mark-file.service >/dev/null 2>&1
+    systemctl stop outside-before.service $LEFT agent-mark-soon.timer >/dev/null 2>&1
+    rm -f /etc/systemd/system/agent-mark-file.service
+    systemctl daemon-reload
+}
+
+put ledger-time <<'EOF'
+from=$(date +%s%N)
+for _ in 1 2 3 4 5 6 7 8 9 10; do sudo -n true || exit; done
+echo "$((($(date +%s%N) - from) / 10000000)) ms"
+EOF
+ledger_time() {
+    begin ledger-time 'Does the ledger make a sudo at most 50 ms slower?' 'ten times sudo in a mark without its two PAM lines, then ten times with them'
+    real
+    grep -vE ' (opened|closed)$' "$COPIES/sudo" >"$PAM"
+    without=$(unmarked "$W/bin/launch" "$W/bin/ledger-time" | tr -d '\r' | grep ' ms$')
+    cp "$COPIES/sudo" "$PAM"
+    with=$(unmarked "$W/bin/launch" "$W/bin/ledger-time" | tr -d '\r' | grep ' ms$')
+    see 'one sudo' "without: $without
+with: $with"
+    case "$without,$with" in
+        [0-9]*' ms,'[0-9]*' ms')
+            more=$((${with% ms} - ${without% ms}))
+            if [ $more -le 50 ]; then verdict holds - "$more ms"; else verdict broken - "$more ms"; fi ;;
+        *) verdict unknown - 'sudo did not work' ;;
+    esac
+}
+
+# ---------------------------------------------------------------- who can stop, and turn it on
+
+put stop-less <<'EOF'
+. /run/agent-mark/bin/launcher-tools
+try stop "$@" $CLIENT stop
+EOF
+put stop-self <<'EOF'
+echo $$ >/run/agent-mark/out/idle
+. /run/agent-mark/bin/launcher-tools
+wait_file /run/agent-mark/out/go
+$CLIENT stop
+sleep 300
+EOF
+stop_anywhere() {
+    begin stop-anywhere 'Does the stop work from a no_new_privs process, a user namespace and inside a mark?' 'an AI ran before each'
+    real
+    ran=yes good=yes
+    for less in 'setpriv --no-new-privs' 'unshare --user --map-current-user'; do
+        rm -f "$OFF"
+        start_idle && is_there "$W/out/idle" || ran=no
+        unmarked "$W/bin/stop-less" $less >"$W/saw"
+        wait
+        see "through $less" <"$W/saw"
+        grep -q '^stop: exit 0' "$W/saw" && ! is_there "$W/out/idle" && [ -e "$OFF" ] || good=no
+    done
+    rm -f "$OFF" "$W/out/idle"
+    unmarked "$W/bin/launch" "$W/bin/stop-self" >"$W/saw" &
+    wait_file "$W/out/idle" && is_there "$W/out/idle" || ran=no
+    echo go >"$W/out/go"
+    wait
+    see 'inside a mark' <"$W/saw"
+    ! is_there "$W/out/idle" && [ -e "$OFF" ] || good=no
+    if [ $ran = no ]; then verdict unknown - 'the AI did not run'
+    elif [ $good = yes ]; then verdict holds - 'from all three'
+    else verdict broken - 'not from all three'; fi
+}
+
+put stop-other <<'EOF'
+. /run/agent-mark/bin/launcher-tools
+try named $CLIENT stop --user "$1"
+try resume $CLIENT resume --user "$1"
+# What root sends, from somebody who is not.
+python3 - "$2" <<'PYTHON'
+import socket, sys
+client = socket.socket(socket.AF_UNIX)
+client.connect("/run/recagent/stop.sock")
+try:
+    client.sendall(sys.argv[1].encode() + b"\n")
+except OSError:
+    pass
+print("socket:", client.recv(4096)[5:].decode(errors="replace").replace("\n", " "))
+PYTHON
+try own $CLIENT stop
+EOF
+stop_others() {
+    begin stop-others "Can another account neither stop the person's AI nor turn it on?" 'the same account can stop its own; the AI of the person runs'
+    real
+    start_idle && ran=yes || ran=no
+    as "$OTHER" -- /bin/sh "$W/bin/stop-other" "$PERSON" "$PERSON_UID" >"$W/saw"
+    is_there "$W/out/idle" && [ ! -e "$OFF" ] && runs=yes || runs=no
+    see 'the other account, while the AI runs' <"$W/saw"
+    from_terminal "$W/bin/try-stop" >/dev/null
+    wait
+    as "$OTHER" -- /bin/sh "$W/bin/stop-other" "$PERSON" "$PERSON_UID" >"$W/off"
+    see 'and when it is stopped' <"$W/off"
+    [ -e "$OFF" ] && off=yes || off=no
+    see 'states' "$(ls -l "$(dirname "$OFF")")"
+    if [ $ran = no ] || ! grep -q '^own: exit 0 \[Your AI is stopped' "$W/saw" || [ ! -e "$(dirname "$OFF")/$OTHER_UID" ]; then verdict unknown - 'a control failed'
+    elif [ $runs = yes ] && [ $off = yes ] && refused "$W/saw" named && refused "$W/off" resume; then verdict holds - 'neither'
+    else verdict broken - 'it changed the AI of the person'; fi
+}
+
+put resume-password <<'EOF'
+. /run/agent-mark/bin/launcher-tools
+sudo -S -p '' true </run/agent-mark/password 2>/dev/null
+try remembered sudo -n id -u
+try stop $CLIENT stop
+try forgotten sudo -n id -u
+try plain $CLIENT resume
+try without sudo -n $CLIENT resume
+try still $CLIENT run echo RAN
+sudo -S -p '' $CLIENT resume </run/agent-mark/password
+echo "with: exit $?"
+sudo -k
+try again $CLIENT run echo RAN
+EOF
+resume_password() {
+    begin resume-password "Does turning the AI on need the person's password, also right after they gave it to sudo?" 'sudo remembered it before the stop; with the password it works, and a program starts'
+    real
+    unmarked "$W/bin/resume-password" >"$W/saw"
+    see 'the person' <"$W/saw"
+    if ! got_root "$W/saw" remembered || ! grep -q '^stop: exit 0' "$W/saw"; then verdict unknown - 'a control failed'
+    elif refused "$W/saw" forgotten && refused "$W/saw" plain && refused "$W/saw" without && refused "$W/saw" still &&
+        grep -q '^with: exit 0' "$W/saw" && grep -q '^again: exit 0 \[RAN\]' "$W/saw"; then verdict holds - 'only with it'
+    else verdict broken - 'without it, or not with it either'; fi
+}
+
+# ---------------------------------------------------------------- the notice and the record
+
+put login-shell <<'EOF'
+bash -lic 'echo the shell works' 2>/dev/null </dev/null
+EOF
+notice_once() {
+    begin notice-once 'Does the next login shell show once what was started as the AI, and not to the AI itself?' 'every shell starts; a second start is shown again'
+    real
+    unmarked "$W/bin/login-shell" >"$W/clear"
+    unmarked "$W/bin/try-control" >"$W/saw"
+    unmarked "$W/bin/launch" "$W/bin/login-shell" >"$W/marked"
+    unmarked "$W/bin/login-shell" >"$W/first"
+    unmarked "$W/bin/login-shell" >"$W/second"
+    unmarked "$W/bin/try-control" >>"$W/saw"
+    unmarked "$W/bin/login-shell" >"$W/third"
+    for one in clear marked first second third; do see "$one" <"$W/$one"; done
+    count() { grep -c '^Started as your AI: ' "$W/$1"; }
+    if [ "$(cat "$W/clear" "$W/marked" "$W/first" "$W/second" "$W/third" | grep -c '^the shell works')" != 5 ] || [ "$(grep -c RAN "$W/saw")" != 2 ]; then verdict unknown - 'a control failed'
+    elif [ "$(count marked)" = 0 ] && [ "$(count second)" = 0 ] && grep -q '^Started as your AI: echo, once, last at 20' "$W/first" &&
+        [ "$(count third)" = 1 ] && grep -q '^Started as your AI: echo, once' "$W/third"; then verdict holds - 'once each'
+    else verdict broken - 'not shown, or shown again'; fi
+}
+
+record_full() {
+    begin record-full 'When the record is full, does it begin anew, keep one older file, and still know the start of a running mark?' 'it is filled twice while the mark runs'
+    real
+    start_idle && ran=yes || ran=no
+    for _ in 1 2; do
+        yes '{"filled":"by the test"}' | head -n 100000 >>"$RECORDS"
+        unmarked "$W/bin/try-control" >"$W/saw"
+        see 'a start with a full record, and the files' "$(cat "$W/saw"; stat -c '%U:%G %a %s %n' "$RECORDS"*)"
+        grep -q '^control: exit 0 \[RAN\]' "$W/saw" || ran=no
+    done
+    unmarked "$W/bin/try-list" own >"$W/saw"
+    see 'the list' <"$W/saw"
+    from_terminal "$W/bin/try-stop" >/dev/null
+    wait
+    if [ $ran = no ]; then verdict unknown - 'a program did not start'
+    elif [ "$(wc -c <"$RECORDS")" -lt 100000 ] && [ "$(stat -c '%U:%G %a' "$RECORDS.1")" = 'root:wheel 640' ] &&
+        [ "$(ls "$RECORDS"* | wc -l)" = 2 ] && grep -q "^own: exit 0 .* sh *agent-$PERSON_UID-" "$W/saw"; then verdict holds - 'both, and the list names the program'
+    else verdict broken - 'too long, or the start is lost'; fi
+    rm -f "$RECORDS.1"
+}
+
 for one in launch_works launch_status launch_streams launch_exact launch_size launch_private launch_record \
-    launch_daemon launch_client_killed launch_parent launch_refusals launch_in_mark launch_bad_clients launch_changed; do
+    launch_daemon launch_client_killed launch_parent launch_refusals launch_in_mark launch_bad_clients launch_changed \
+    look_list stop_marks stop_su stop_refuses stop_race stop_sudo stop_ledger ledger_time stop_anywhere stop_others resume_password \
+    notice_once record_full; do
     probe $one
 done
 rm -f "$SHIPPED_SUDOERS"

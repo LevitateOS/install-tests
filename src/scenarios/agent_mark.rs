@@ -23,7 +23,9 @@
 //!    outside sudo, a mark without its group, `ptrace_scope` 0, and the person's
 //!    own sudo memory. Then the launcher (`lib/agent-mark/launcher.sh`): what it
 //!    gives a program and what it keeps from others, the record, how a mark
-//!    ends, whom it refuses, and clients that mean harm.
+//!    ends, whom it refuses, and clients that mean harm. Last, seeing and
+//!    stopping: `recagent list`, `stop` and `resume`, the ledger of what an AI
+//!    left with systemd, and the notice at login.
 //! 2. With OpenRC: a mark made by hand, who can get into it, reaching a marked
 //!    process, what doas does in it and what `cgroup.kill` ends. Facts only,
 //!    but for the person not getting in.
@@ -38,9 +40,9 @@
 //! `broken`, `unknown` or missing, when the report has no end, or when it has a
 //! probe that is not listed here or has one twice. Everything else is reported.
 //!
-//! Not covered: the launcher's ledger and kill switch (not built), desktop
-//! notices, desktop apps, Plasma and LXQt, container callers, event units over a
-//! restart and recmcp runs.
+//! Not covered: a stop over a real restart (one boot), desktop notices, desktop
+//! apps, Plasma and LXQt, container callers, event units over a restart and
+//! recmcp runs.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -75,7 +77,14 @@ const SHIPPED_CHECK: &str = "/usr/libexec/recagent/recagent-check";
 /// not: the other programs of recagent and the files of `tools/recagent/dist`.
 const SHIPPED_LAUNCHER: &str = "/usr/libexec/recagent/recagent-launcher";
 const LAUNCHER_PROGRAMS: [&str; 3] = ["recagent", "recagent-launcher", "recagent-start"];
-const LAUNCHER_FILES: [&str; 3] = ["recagent.socket", "recagent@.service", "recagent.conf"];
+const LAUNCHER_FILES: [&str; 6] = [
+    "recagent.socket",
+    "recagent@.service",
+    "recagent-stop.socket",
+    "recagent-stop@.service",
+    "recagent.conf",
+    "recagent-notice.sh",
+];
 /// The sudoers file of marked processes, as the images of those systems carry it.
 pub(super) const SUDOERS: &str = "distro/builder/os-recipes/sudo-rs/agent-mark.sudoers";
 const TARGET: &str = "x86_64-unknown-linux-musl";
@@ -177,6 +186,21 @@ const SYSTEMD: &[(&str, Need)] = &[
     ("refuse-in-mark", Holds),
     ("launch-bad-clients", Holds),
     ("launch-changed-file", Holds),
+    ("look-list", Holds),
+    ("stop-marks", Holds),
+    ("stop-su", Holds),
+    ("stop-refuses", Holds),
+    ("stop-race", Holds),
+    ("stop-sudo", Holds),
+    ("stop-ledger", Holds),
+    ("stop-own-unit", Holds),
+    // A slow host makes every program slower.
+    ("ledger-time", Told),
+    ("stop-anywhere", Holds),
+    ("stop-others", Holds),
+    ("resume-password", Holds),
+    ("notice-once", Holds),
+    ("record-full", Holds),
 ];
 
 /// AcornOS comes later (section 12, step 7).

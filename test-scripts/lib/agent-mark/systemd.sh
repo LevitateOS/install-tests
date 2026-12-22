@@ -4,7 +4,7 @@
 # the group agentmark and no Delegate= and no PAMName= (section 11, holes 1 and 10). The person's own programs run in
 # a login session that pam_systemd makes, as after signing in.
 
-: "${MARK_CHECK:?}" "${MARK_SUDOERS:?}"
+: "${MARK_CHECK:?}" "${MARK_SUDOERS:?}" "${MARK_LAUNCHER?}"
 PAM=/etc/pam.d/sudo
 SESSION=/etc/pam.d/agent-mark-session
 SUDOERS=/etc/sudoers.d/zz-agent-mark
@@ -19,6 +19,8 @@ SCOPE=$(cat "$YAMA")
 # the files as they were before those, so the settings are moved away until the end.
 grep -q "$SHIPPED" "$PAM" && ships=yes || ships=no
 [ ! -f "$SHIPPED_SUDOERS" ] || mv "$SHIPPED_SUDOERS" "$W/sudoers.shipped"
+# The check says no where it cannot see whether the AI is stopped.
+[ -z "$MARK_LAUNCHER" ] || systemd-tmpfiles --create "$MARK_LAUNCHER/recagent.conf"
 # The settings of marked processes: the image's file, else the repository's.
 FIXES=$MARK_SUDOERS
 [ ! -f "$W/sudoers.shipped" ] || FIXES=$W/sudoers.shipped
@@ -124,6 +126,14 @@ unmember() {
 
 # ---------------------------------------------------------------- marks and sessions
 
+# Replaces the counter file of agent-mark.sh: probes take numbers in subshells that run at the
+# same time, and mkdir gives each number to one of them. Nothing removes the folders.
+mkdir -p "$W/numbers"
+next_number() {
+    N=1
+    until mkdir "$W/numbers/$N" 2>/dev/null; do N=$((N + 1)); done
+}
+
 clean_up() {
     for unit in 'agent-*.service' 'agent-*.scope' 'person-*.service'; do
         systemctl kill --signal=KILL "$unit"
@@ -132,6 +142,7 @@ clean_up() {
     systemctl stop agent-mark-timer.timer >/dev/null 2>&1
     systemctl reset-failed >/dev/null 2>&1
     rm -rf "$W"/out/* /run/sudo-rs/ts/*
+    rm -f /var/lib/recagent/off/* /var/lib/recagent/ledger/* /run/recagent/ledger/* /run/recagent/sudo/*
     unlock
     sudo_setting
     unmember
@@ -161,12 +172,17 @@ start_marked() {
     mark_unit -- /bin/sh "$@"
 }
 
-# unmarked SCRIPT...: in a new login session of the person.
-unmarked() {
+# login_session SYSTEMD-RUN-OPTIONS -- COMMAND...
+login_session() {
     next_number
     timeout 90 systemd-run --quiet --wait --pipe --collect --unit="person-$N.service" \
-        -p User="$PERSON" -p PAMName=login -p TimeoutStopSec=3 -- /bin/sh "$@" </dev/null 2>&1
+        -p User="$PERSON" -p PAMName=login -p TimeoutStopSec=3 "$@" </dev/null 2>&1
 }
+# unmarked SCRIPT...: in a new login session of the person.
+unmarked() { login_session -- /bin/sh "$@"; }
+# from_terminal SCRIPT...: the same, in the person's slice.
+# The ledger does not count a unit in a user- slice as the AI's, so its stop does not end this.
+from_terminal() { login_session -p Slice="user-$PERSON_UID.slice" -- /bin/sh "$@"; }
 
 # rooted SCRIPT...: as root, in no mark.
 rooted() {
