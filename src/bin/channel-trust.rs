@@ -843,6 +843,18 @@ fn app(name: &str, app_version: &str, version: &str) -> Value {
     })
 }
 
+/// The update of one of the system's own tools, for the releases from `min_serial` on.
+fn tool(name: &str, version: &str, min_serial: Option<u64>) -> Value {
+    let mut app = json!({
+        "name": name, "app_version": version, "date": "2026-12-22", "notes": "",
+        "files": [{"path": format!("{name}.rhai"), "text": format!("// {name} {version}\n")}],
+    });
+    if let Some(serial) = min_serial {
+        app["min_serial"] = json!(serial);
+    }
+    app
+}
+
 /// `bytes`, a channel file, with `app_updates`.
 fn with_app_updates(bytes: &[u8], section: Value) -> Vec<u8> {
     let mut m: Value = serde_json::from_slice(bytes).unwrap_or_default();
@@ -861,11 +873,16 @@ impl World {
 
     /// A machine whose Recipe says that Firefox of the recipe version `installed` is there.
     fn machine_with_firefox(&self, bin: &Path, installed: &str) -> Result<Machine> {
+        self.machine_with_apps(bin, json!({"firefox": installed}))
+    }
+
+    /// A machine whose Recipe says that it has `apps`, by name and version.
+    fn machine_with_apps(&self, bin: &Path, apps: Value) -> Result<Machine> {
         use std::os::unix::fs::PermissionsExt;
         let mut m = self.machine(bin)?;
         let tools = m.dir.join("bin");
         fs::create_dir_all(&tools)?;
-        let state = json!({"schema_version": 1, "serial": 3, "unfinished": [], "complete": true, "apps": {"firefox": installed}});
+        let state = json!({"schema_version": 1, "serial": 3, "unfinished": [], "complete": true, "apps": apps});
         let recipe = tools.join("recipe");
         fs::write(&recipe, format!("#!/bin/sh\necho '{state}'\n"))?;
         fs::set_permissions(&recipe, fs::Permissions::from_mode(0o755))?;
@@ -1011,6 +1028,46 @@ fn app_update_cases<'a>(w: &'a World, bin: &'a Path) -> Vec<Case<'a>> {
                 ensure!(listed(&report).is_empty(), "listed: {report}");
                 ok(&m.run(&["notice"], &[])?, "notice")?;
                 ensure!(!m.dir.join("state/app-updates").exists(), "something was kept");
+                Ok(())
+            }),
+        ),
+        (
+            "a tool by itself: listed and kept without a pins file; one the system does not have is not listed",
+            Box::new(move || {
+                let m = w.machine_with_apps(bin, json!({"recab": "0", "recab-gui": "0", "firefox": "2026.12.21"}))?;
+                let apps = json!([tool("recab", "0.2.1", None), tool("recab-gui", "2026.12.22.10.42", None), tool("recagent", "0.2.1", None)]);
+                w.serve_app_updates(3, json!({"number": 1, "apps": apps}), &w.old);
+                ok(&m.run(&["notice"], &[])?, "notice")?;
+                let report = m.available_json().context("no available.json")?;
+                ensure!(listed(&report) == ["recab 0.2.1", "recab-gui 2026.12.22.10.42"], "listed: {report}");
+                let mut names: Vec<_> = kept(&m).into_keys().collect();
+                names.sort();
+                ensure!(names == ["recab-gui.rhai", "recab.rhai", "recagent.rhai", "update.json"], "kept: {names:?}");
+                Ok(())
+            }),
+        ),
+        (
+            "channel of a newer release: a tool for this release too is taken, one that needs the newer release is not",
+            Box::new(move || {
+                let m = w.machine_with_apps(bin, json!({"recab": "0.2.1", "recmcp": "0", "firefox": "2026.12.1"}))?;
+                w.serve_app_updates(3, json!({"number": 7, "apps": [tool("recab", "0.2.1", None)]}), &w.old);
+                ok(&m.run(&["notice"], &[])?, "notice")?;
+                let before = kept(&m);
+                ensure!(before.contains_key("recab.rhai"), "the first set was not kept");
+                let newer = json!([tool("recmcp", "0.3.0", Some(4)), app("firefox", "162.0.2", "2026.12.20")]);
+                w.serve_app_updates(4, json!({"number": 1, "apps": newer}), &w.old);
+                ok(&m.run(&["notice"], &[])?, "notice of a newer release")?;
+                ensure!(kept(&m) == before, "a set for the newer release alone changed what is kept");
+                let both = json!([tool("recab", "0.2.2", Some(3)), tool("recmcp", "0.3.0", Some(4))]);
+                w.serve_app_updates(4, json!({"number": 2, "apps": both}), &w.old);
+                ok(&m.run(&["notice"], &[])?, "notice of a tool for both")?;
+                let report = m.available_json().context("no available.json")?;
+                ensure!(listed(&report) == ["recab 0.2.2"], "listed: {report}");
+                ensure!(!kept(&m).contains_key("recmcp.rhai"), "recmcp of the newer release was kept");
+                let after = kept(&m);
+                w.serve_app_updates(4, json!({"number": 1, "apps": [tool("recab", "0.2.1", Some(3))]}), &w.old);
+                let _ = m.run(&["notice"], &[])?;
+                ensure!(kept(&m) == after, "a lower number of the newer release was taken");
                 Ok(())
             }),
         ),
