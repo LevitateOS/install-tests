@@ -14,6 +14,11 @@ case "${SCENARIO_PRIVILEGE:?SCENARIO_PRIVILEGE is not set}" in
     doas) test_command "doas policy syntax" "doas -C '${SCENARIO_PRIVILEGE_CONFIG:?}'" ;;
     *) record_failed "unknown privilege tool '$SCENARIO_PRIVILEGE'" ;;
 esac
+# The check of the AI mark in sudo's PAM stack (docs/ai-accounts.md).
+if [ "$SCENARIO_PRIVILEGE" = sudo ] && [ "$SCENARIO_INIT" = systemd ]; then
+    test_command "The AI mark's check is in sudo's PAM stack and sudoers" \
+        "test -x /usr/libexec/recagent/recagent-check && grep -q 'recagent-check auth' /etc/pam.d/sudo && test -f /etc/pam.d/sudo-session && test -f /etc/sudoers.d/agent-mark && getent group agentmark"
+fi
 
 section_header "Recipe and Ginux runtime"
 # Build a recipe whose worker runs in Ginux. $1: the seconds it may take; the

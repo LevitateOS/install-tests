@@ -4,14 +4,21 @@
 //!
 //! On an A/B base install (a disposable overlay, one boot, no network), with an
 //! account in `wheel` and one outside it made for the test,
-//! `test-scripts/agent-mark.sh` installs a stand-in (nothing of the design is
-//! built) and probes it:
+//! `test-scripts/agent-mark.sh` puts the check into sudo's PAM step and probes
+//! it. With systemd the check is the real program, `recagent-check`
+//! (`tools/recagent`), behind a wrapper that logs each call: the image's own,
+//! or else this checkout's static musl build, copied into the guest. The sudoers
+//! settings of marked processes are the image's too, or else the repository's
+//! file. The marks are made by hand, as there is no launcher yet.
 //!
 //! 1. With systemd: `sudo` inside and outside a mark and in its other forms,
 //!    the group, who can get into a mark, where a sudo from a mark lands and
 //!    what `cgroup.kill` ends, what sudo-rs remembers, reaching a marked
 //!    process, callers a launcher must refuse, marks that outlive the agent,
-//!    polkit and the journal, with the design's fixes apart and together.
+//!    polkit and the journal, with the design's fixes apart and together; a
+//!    sudo inside the sudo of a mark, what the program answers when it is run
+//!    outside sudo, a mark without its group, `ptrace_scope` 0, and the person's
+//!    own sudo memory.
 //! 2. With OpenRC: a mark made by hand, who can get into it, reaching a marked
 //!    process, what doas does in it and what `cgroup.kill` ends. Facts only,
 //!    but for the person not getting in.
@@ -28,13 +35,18 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use distro_contract::profile::InitSystem;
+use recqemu::Guest;
+use sha2::{Digest as _, Sha256};
 
 use super::machine_state::{Machine, require_mode};
-use super::mcp::{Person, code, masked};
+use super::mcp::{Person, code, masked, sh};
 use super::{Harness, InstallMode, InstallRun, ScenarioId};
 use crate::budget::Budget;
 use crate::guest::write_file;
@@ -44,6 +56,12 @@ const PASSWORD: &str = "agent-mark-test-only";
 const SCRIPTS: [&str; 3] = ["agent-mark.sh", "lib/agent-mark/systemd.sh", "lib/agent-mark/openrc.sh"];
 /// Where they go in the guest. The script's own folder is /run/agent-mark, which it empties.
 const GUEST_DIR: &str = "/run/scenario-tests";
+/// The check as the images of the systems with systemd carry it, and what it is built for
+/// where they do not.
+const SHIPPED_CHECK: &str = "/usr/libexec/recagent/recagent-check";
+/// The sudoers file of marked processes, as the images of those systems carry it.
+pub(super) const SUDOERS: &str = "distro/builder/os-recipes/sudo-rs/agent-mark.sudoers";
+const TARGET: &str = "x86_64-unknown-linux-musl";
 const REPORT: &str = "/run/agent-mark/report";
 const END: &str = "== end complete -";
 /// Seconds for the whole script, under [`Budget::Stage`], so that a script that hangs
@@ -95,6 +113,12 @@ const SYSTEMD: &[(&str, Need)] = &[
     ("fixes-same-terminal", Holds),
     ("fixes-own-sudo", Holds),
     ("fixes-wheel-removed", Holds),
+    ("fixes-own-memory", Holds),
+    ("check-group", Holds),
+    ("check-ptrace-scope", Holds),
+    ("root-nested", Told),
+    ("fixes-nested-sudo", Holds),
+    ("check-direct", Holds),
     ("ptrace-scope", Told),
     ("environ-outside", Told),
     ("mem-outside", Holds),
@@ -129,6 +153,54 @@ const OPENRC: &[(&str, Need)] = &[
     ("doas-child-killed", Told),
 ];
 
+/// This checkout's static musl build of the check.
+pub(super) fn check_binary(repo: &Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo.join("target"))
+        .join(TARGET)
+        .join("release/recagent-check")
+}
+
+/// Builds [`check_binary`].
+pub(super) fn build_check(repo: &Path) -> Result<()> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let build = Command::new(&cargo)
+        .args(["build", "--release", "-p", "recagent", "--target", TARGET])
+        .current_dir(repo)
+        .output()
+        .context("running `cargo build -p recagent` (the agent-mark scenario needs the check this checkout builds)")?;
+    ensure!(
+        build.status.success(),
+        "`cargo build --release -p recagent --target {TARGET}` failed ({}); the target comes from `rustup target add {TARGET}`:\n{}",
+        build.status,
+        String::from_utf8_lossy(&build.stderr)
+    );
+    Ok(())
+}
+
+/// The path of the check in the guest: the image's own, else [`check_binary`] copied in.
+fn guest_check(guest: &mut dyn Guest, repo: &Path) -> Result<String> {
+    if code(guest, &format!("test -x {SHIPPED_CHECK}"), Budget::Command)?.0 == 0 {
+        return Ok(SHIPPED_CHECK.to_owned());
+    }
+    let binary = check_binary(repo);
+    let content = fs::read(&binary).with_context(|| format!("reading {}", binary.display()))?;
+    let path = format!("{GUEST_DIR}/recagent-check");
+    write_file(guest, &STANDARD.encode(&content), &format!("{path}.b64"))?;
+    let copied = sh(
+        guest,
+        &format!("base64 -d {path}.b64 > {path} && rm {path}.b64 && chmod 755 {GUEST_DIR} {path} && sha256sum {path}"),
+    )?;
+    let wanted = format!("{:x}", Sha256::digest(&content));
+    ensure!(
+        copied.split_whitespace().next() == Some(wanted.as_str()),
+        "the copy of the check in the guest differs from {}: {copied}",
+        binary.display()
+    );
+    Ok(path)
+}
+
 pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<String> {
     require_mode(install, InstallMode::Ab, ScenarioId::AgentMark)?;
     let mut machine = Machine::new(h, install, ScenarioId::AgentMark, run_dir)?;
@@ -152,8 +224,21 @@ fn measure(machine: &mut Machine) -> Result<String> {
         write_file(guest, &content, &format!("{GUEST_DIR}/{name}"))?;
     }
 
+    // The OpenRC script tries doas, which has no such check yet.
+    let (check, sudoers) = match init {
+        InitSystem::Systemd => {
+            let repo = &machine.h.variant.repo_root;
+            let source = repo.join(SUDOERS);
+            let content = fs::read_to_string(&source).with_context(|| format!("reading {}", source.display()))?;
+            let sudoers = format!("{GUEST_DIR}/agent-mark.sudoers");
+            write_file(guest, &content, &sudoers)?;
+            (guest_check(guest, repo)?, sudoers)
+        }
+        InitSystem::Openrc => (String::new(), String::new()),
+    };
+
     let command = format!(
-        "env SCENARIO_INIT={} MARK_PERSON={} MARK_OTHER={} MARK_PASSWORD={PASSWORD} timeout -k 30 {LIMIT} sh {GUEST_DIR}/{} 2>&1",
+        "env SCENARIO_INIT={} MARK_CHECK={check} MARK_SUDOERS={sudoers} MARK_PERSON={} MARK_OTHER={} MARK_PASSWORD={PASSWORD} timeout -k 30 {LIMIT} sh {GUEST_DIR}/{} 2>&1",
         init.as_str(),
         me.name,
         other.name,

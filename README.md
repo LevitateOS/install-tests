@@ -259,9 +259,14 @@ restart. Each file says its steps at the top.
 ## The agent mark scenario
 
 `agent-mark` (`src/scenarios/agent_mark.rs`, `test-scripts/agent-mark.sh`)
-measures whether the mark of `docs/ai-accounts.md` would work: on an A/B base
-install it puts a test stand-in in place and probes it. The report with every
-probe is `agent-mark-report.txt` in the run folder. It is not in the gate.
+measures whether the mark of `docs/ai-accounts.md` works: on an A/B base
+install it makes marks by hand and probes them. With systemd sudo asks the real
+`recagent-check`, behind a wrapper that logs each call: the image's own, or else
+the static musl build of `tools/recagent` that the run makes on the host and
+copies into the guest. The sudoers settings of marked processes are the image's
+file, or else `distro/builder/os-recipes/sudo-rs/agent-mark.sudoers`. The
+report with every probe is `agent-mark-report.txt`
+in the run folder. It is not in the gate.
 
 ## The busybox scenario
 

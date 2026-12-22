@@ -11,10 +11,13 @@
 #   hole N   hole N of section 11 is real on this system
 #   unknown  the probe could not tell, mostly because its control failed
 #
-# Everything it installs is a stand-in for the test, never a draft of the product.
+# The marks are made by hand and the files it writes are the test's. With systemd the check is
+# the real program, behind a wrapper that logs each call.
 #
 # Environment: SCENARIO_INIT, MARK_PERSON (an administrator), MARK_OTHER (not one),
-# MARK_PASSWORD (of MARK_PERSON). The harness made both accounts.
+# MARK_PASSWORD (of MARK_PERSON). The harness made both accounts. With systemd also
+# MARK_CHECK, the recagent-check the harness found in the image or copied in, and
+# MARK_SUDOERS, the repository's sudoers file of marked processes.
 
 : "${SCENARIO_INIT:?}" "${MARK_PERSON:?}" "${MARK_OTHER:?}" "${MARK_PASSWORD:?}"
 

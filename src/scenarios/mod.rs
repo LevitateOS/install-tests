@@ -616,6 +616,10 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Outcome> {
     if scenario == ScenarioId::ChannelTrust {
         build_channel_recupdate(repo)?;
     }
+    // The same for the check agent-mark copies into an image that does not carry it.
+    if scenario == ScenarioId::AgentMark && variant.contract.profile.init == distro_contract::profile::InitSystem::Systemd {
+        agent_mark::build_check(repo)?;
+    }
     let fingerprint = scenario_input_fingerprint(variant, scenario, &inputs, h.install_mode)?;
 
     // The public servers change without the checkout changing: a pass of cold-fetch, or of
@@ -1699,6 +1703,18 @@ fn scenario_input_fingerprint(
         let binary = channel_recupdate_bin(&variant.repo_root);
         if binary.is_file() {
             parts.push(format!("recupdate-binary:{}", artifact_digest(&binary)?));
+        }
+    }
+    if scenario == ScenarioId::AgentMark && variant.contract.profile.init == distro_contract::profile::InitSystem::Systemd {
+        let recagent = variant.repo_root.join("tools/recagent");
+        parts.push(format!(
+            "recagent-source:{:016x}",
+            content_hash(&[recagent.join("src"), recagent.join("Cargo.toml")], &BTreeSet::new())?
+        ));
+        parts.push(format!("agent-mark-sudoers:{}", artifact_digest(&variant.repo_root.join(agent_mark::SUDOERS))?));
+        let binary = agent_mark::check_binary(&variant.repo_root);
+        if binary.is_file() {
+            parts.push(format!("recagent-binary:{}", artifact_digest(&binary)?));
         }
     }
     if scenario == ScenarioId::ChannelCompat10 {
