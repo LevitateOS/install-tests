@@ -739,7 +739,7 @@ fn trust(args: &[String]) -> Result<()> {
                 }),
             ),
             (
-                "base with no root key: a published list counts as checked and blocks nothing",
+                "base with no root key: check says no-root-key and a published list blocks nothing",
                 Box::new(move || {
                     let m = w.machine(bin)?;
                     fs::remove_file(m.keys().join(format!("{}.pub", w.root.name)))?;
@@ -747,7 +747,7 @@ fn trust(args: &[String]) -> Result<()> {
                     w.serve_channel(w.fresh(), &[&w.old]);
                     let (out, report) = m.check(&[])?;
                     ok(&out, "check")?;
-                    ensure!(report["revocations"] == "checked", "revocations: {report}");
+                    ensure!(report["revocations"] == "no-root-key", "revocations: {report}");
                     ensure!(
                         report["revocation_list"]["notes"]
                             .as_array()
