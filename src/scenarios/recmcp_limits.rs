@@ -63,6 +63,7 @@ fn changes() -> Vec<(&'static str, Value, &'static str)> {
         ("prepare_root", json!({ "what": "copy" }), PREPARE),
         ("install", json!({ "names": ["jq"], "for": "everyone" }), PREPARE),
         ("start_root", json!({ "what": "next" }), CHANGE),
+        ("copy_when", json!({ "when": "days", "days": 30 }), CHANGE),
         ("undo_settings", json!({ "path": "/etc/motd" }), CHANGE),
         ("service", json!({ "action": "stop", "name": "sshd.service" }), CHANGE),
         ("service", json!({ "action": "start", "name": "sshd.service" }), CHANGE),
@@ -158,7 +159,7 @@ fn limits(machine: &mut Machine) -> Result<String> {
     settings(guest, &mut mcp)?;
     ensure!(boot_id(guest)? == start, "the computer restarted during the checks, without a restart that was allowed");
     up_long_enough(guest)?;
-    for (writes, lock) in [("recipe --system install jq", RECIPE_LOCK), ("recab copy", RECAB_LOCK)] {
+    for (writes, lock) in [("recipe --system install jq", RECIPE_LOCK), ("recab copy --discard-changes", RECAB_LOCK)] {
         let writer = Writer::start(guest, writes, lock)?;
         let refusal = mcp.refused_after_yes(guest, "restart", json!({}))?;
         ensure!(

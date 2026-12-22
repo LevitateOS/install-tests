@@ -138,6 +138,8 @@ impl Evidence {
             | ScenarioId::AbHeldBack
             | ScenarioId::AbUnhealthyOther
             | ScenarioId::AbLock
+            | ScenarioId::AbOlderRoot
+            | ScenarioId::AbCombine
             | ScenarioId::FirmwareEntryPrepopulated
             | ScenarioId::SharedEspForeignFallback
             | ScenarioId::LoaderRefresh

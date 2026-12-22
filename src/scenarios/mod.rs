@@ -6,6 +6,7 @@
 //! own run directory; the newest finished record of a scenario is its status.
 
 mod ab_bad_boot_files;
+mod ab_changes;
 mod ab_held_back;
 mod ab_lock;
 mod ab_trial;
@@ -740,6 +741,10 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Outcome> {
                 ab_unhealthy_other::run(h, inputs.install(scenario)?, &run.dir)
             }
             ScenarioId::AbLock => ab_lock::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::AbOlderRoot => {
+                ab_changes::run_older_root(h, inputs.install(scenario)?, &run.dir)
+            }
+            ScenarioId::AbCombine => ab_changes::run_combine(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::FirmwareEntryPrepopulated => {
                 firmware_entry_prepopulated::run(h, inputs.iso(scenario)?, &run.dir)
             }
@@ -2252,6 +2257,18 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "a process still holds recab's lock after Recipe and copy ended: a passed descriptor leaked",
             "a ginux CLI, guard or helper held the passed lock while Recipe ran: Recipe must set FD_CLOEXEC on the adopted descriptor before it starts a program (tools/recipe/src/bin/recipe/recab_lock.rs adopt)",
             "the guest has no route to the internet for the Recipe install (its default gateway, DNS)",
+        ],
+        ScenarioId::AbOlderRoot => &[
+            "`recab copy-when days 30` did not stop Recipe from copying the running system over the older root before the install (recab other-prepare)",
+            "boot-other picked the older root without --older, or copy removed a change without --discard-changes (tools/recab src/guard.rs)",
+            "a dropped change came back: Recipe did not forget what recab's base records as discarded_before (tools/recipe system_route.rs)",
+            "the guest has no route to the internet for the Recipe installs (its default gateway, DNS)",
+        ],
+        ScenarioId::AbCombine => &[
+            "recab combine did not compare both roots with the base, or merged a clash without --take (tools/recab src/combine.rs)",
+            "recipe replay did not wait on the change lock, so the kill did not land in it",
+            "the second recab combine did not finish from the saved plan in /var/lib/recab/combine",
+            "the guest has no route to the internet for the Recipe installs (its default gateway, DNS)",
         ],
         ScenarioId::FirmwareEntryPrepopulated => &[
             "virt-fw-vars (python3-virt-firmware) is missing on the host, or its JSON form changed",

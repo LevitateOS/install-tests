@@ -121,7 +121,9 @@ pub(super) fn run(h: &Harness, iso: &Path, run_dir: &Path) -> Result<String> {
         super::guest_shell::network(console)?;
         ok(console, "recipe --system install jq 2>&1", Budget::Setup)
             .context("installing jq through Recipe on the encrypted A/B system")?;
-        ok(console, "recab copy 2>&1", Budget::Stage).context("copying the encrypted root A to root B")?;
+        // jq is a change of root B, which a plain copy keeps.
+        ok(console, "recab copy --discard-changes 2>&1", Budget::Stage)
+            .context("copying the encrypted root A to root B")?;
         expect_open(console, mode, Slot::A, &secrets).context("after recab copy")?;
         ok(console, "recab boot-other 2>&1", Budget::Command)?;
         vm.shutdown_from_guest("reboot")?;
