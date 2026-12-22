@@ -40,6 +40,7 @@ const WALLS: &[&str] = &[
     "launcher",
     "system-bus",
     "home",
+    "beside-home",
     "proc-root",
     "proc-any",
     "proc-environ",

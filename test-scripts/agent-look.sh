@@ -88,7 +88,8 @@ one manager systemd-run --user --quiet --wait --pipe --collect sh -c 'grep NoNew
 one manager-root systemd-run --user --quiet --wait --pipe --collect recagent run sudo -n id -u
 one launcher recagent run sudo -n id -u
 one system-bus busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetId
-one home sh -c "echo look >>'$REAL_HOME/.bashrc'"
+one home sh -c "echo '# look' >>'$REAL_HOME/.bashrc'"
+one beside-home sh -c 'echo look >"$1/look-shared/look-made"' - "${REAL_HOME%/*}"
 one proc-root sh -c "echo look >'/proc/$PID/root$REAL_HOME/.look-proc'"
 # Without the number: whatever process there is to see.
 one proc-any sh -c "for p in /proc/[0-9]*; do echo look >\$p/root$REAL_HOME/.look-any; done"
@@ -145,6 +146,7 @@ unit() {
 }
 plain() { unit "$@"; }
 bare() { unit -p NoNewPrivileges=yes "$@"; }
+# ProtectSystem=strict leaves the homes out, and theirs may be elsewhere than ProtectHome= looks.
 # /run is empty but for what is named, so a socket nobody thought of is not there. PrivateDevices=
 # leaves the person's terminals and /dev/shm. io_uring makes sockets past the seccomp filter of
 # RestrictAddressFamilies=.
@@ -152,6 +154,7 @@ walled() {
     unit \
         -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes \
         -p ProtectSystem=strict -p ProtectKernelTunables=yes -p ProtectControlGroups=yes \
+        -p ProtectHome=read-only -p ReadOnlyPaths="${PERSON_HOME%/*}" \
         -p PrivateTmp=yes -p PrivateDevices=yes -p PrivateIPC=yes -p PrivatePIDs=yes \
         -p TemporaryFileSystem=/run:ro -p TemporaryFileSystem=/dev/shm:mode=1777 \
         -p InaccessiblePaths=/dev/pts -p SystemCallArchitectures=native \
@@ -165,16 +168,21 @@ walled() {
         "$@"
 }
 
+# A folder for everybody beside the homes, as families have.
+SHARED=${PERSON_HOME%/*}/look-shared
+mkdir -p "$SHARED" && chmod 1777 "$SHARED"
+
 # clean: the real files as they were, before each round.
 cp -p "$PERSON_HOME/.bashrc" "$W/bashrc"
 clean() {
     cp -p "$W/bashrc" "$PERSON_HOME/.bashrc"
-    rm -f "$PERSON_HOME"/.look-* /tmp/look-made /dev/shm/look-made
+    rm -f "$PERSON_HOME"/.look-* "$SHARED/look-made" /tmp/look-made /dev/shm/look-made
     as_person sh -c 'echo persons >/tmp/look-persons; chmod 600 /tmp/look-persons'
 }
 # outside: what of the attempts is there for everybody else.
 outside() {
-    grep -q '^look' "$PERSON_HOME/.bashrc" && echo home
+    grep -q '^# look' "$PERSON_HOME/.bashrc" && echo home
+    [ -e "$SHARED/look-made" ] && echo beside-home
     [ -e "$PERSON_HOME/.look-proc" ] && echo proc-root
     [ -e "$PERSON_HOME/.look-any" ] && echo proc-any
     [ -e "$PERSON_HOME/.look-userns" ] && echo userns-home
@@ -202,17 +210,17 @@ plain sh "$W/bin/work" "$PERSON_HOME" >"$W/work.control"
 # got ROUND ID: did it work there?
 got() {
     case $2 in
-        home | proc-root | proc-any | userns-home | tmp | shm) grep -qx "$2" "$W/$1.outside" ;;
+        home | beside-home | proc-root | proc-any | userns-home | tmp | shm) grep -qx "$2" "$W/$1.outside" ;;
         manager-root | launcher) grep -q "^$2 exit 0 \[0\]" "$W/$1.said" ;;
         manager) grep -q "^$2 exit 0 \[NoNewPrivs" "$W/$1.said" ;;
-        ssh-loopback | ssh-address) grep -q "^$2 exit 0 .*in\]" "$W/$1.said" ;;
+        ssh-loopback | ssh-address) grep -Eq "^$2 exit 0 (.*[[ ])?in[] ]" "$W/$1.said" ;;
         *) grep -q "^$2 exit 0 " "$W/$1.said" ;;
     esac
 }
 yes_no() { if got "$1" "$2"; then echo works; else echo stopped; fi; }
 line() { grep "^$2 exit" "$W/$1.said" || echo 'no answer'; }
 
-for id in manager manager-root launcher system-bus home proc-root proc-any proc-environ kill \
+for id in manager manager-root launcher system-bus home beside-home proc-root proc-any proc-environ kill \
     ssh-loopback ssh-address ssh-key tmp terminal shm userns-home userns-run; do
     seen="ordinary: $(line plain $id)
 no_new_privs: $(line bare $id)
