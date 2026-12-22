@@ -2,10 +2,11 @@
 //! cgroup of root's plus a check in sudo's PAM step, work on this system, and
 //! which of the holes of section 11 are real?
 //!
-//! On an A/B base install (a disposable overlay, one boot, no network), with an
-//! account in `wheel` and one outside it made for the test,
-//! `test-scripts/agent-mark.sh` puts the check into sudo's PAM step and probes
-//! it. With systemd the check is the real program, `recagent-check`
+//! On an A/B base install (a disposable overlay, one boot, no network), or with
+//! `--from-release <os>-<serial>` on an A/B desktop install of that published
+//! release from its own ISO, with an account in `wheel` and one outside it made
+//! for the test, `test-scripts/agent-mark.sh` puts the check into sudo's PAM
+//! step and probes it. With systemd the check is the real program, `recagent-check`
 //! (`tools/recagent`), behind a wrapper that logs each call: the image's own,
 //! or else this checkout's static musl build, copied into the guest. The sudoers
 //! settings of marked processes are the image's too, or else the repository's
@@ -29,7 +30,11 @@
 //!
 //! The script measures: each probe writes a verdict (`holds`, `broken`,
 //! `hole N`, `unknown`) to its report, saved as `agent-mark-report.txt` in the
-//! run folder. The scenario fails when a probe the design stands on is
+//! run folder. The published install is made once, kept in
+//! `.artifacts/releases-cache/<os>-<serial>/installed-ab-desktop/` and only
+//! booted through overlays. It is made again unless its file `complete`, written
+//! when the install has finished, names the digest of the release's signed
+//! manifest. The scenario fails when a probe the design stands on is
 //! `broken`, `unknown` or missing, when the report has no end, or when it has a
 //! probe that is not listed here or has one twice. Everything else is reported.
 //!
@@ -45,15 +50,17 @@ use std::process::Command;
 use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use distro_contract::profile::InitSystem;
+use distro_contract::profile::{Flavour, InitSystem};
 use recqemu::Guest;
 use sha2::{Digest as _, Sha256};
 
 use super::machine_state::{Machine, require_mode};
 use super::mcp::{Person, code, masked, sh};
-use super::{Harness, InstallMode, InstallRun, ScenarioId};
+use super::uefi::install_published;
+use super::{Harness, InstallMode, InstallRun, ScenarioId, overlay_disk};
 use crate::budget::Budget;
 use crate::guest::write_file;
+use crate::release_cache::{self, Want};
 use crate::story::mask;
 
 const PASSWORD: &str = "agent-mark-test-only";
@@ -262,9 +269,45 @@ fn guest_check(guest: &mut dyn Guest, repo: &Path) -> Result<String> {
     Ok(path)
 }
 
-pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<String> {
-    require_mode(install, InstallMode::Ab, ScenarioId::AgentMark)?;
-    let mut machine = Machine::new(h, install, ScenarioId::AgentMark, run_dir)?;
+/// The A/B desktop install of the published release `serial`, kept beside its download, as an
+/// overlay and a copy of its UEFI variables in `run_dir`. It is installed first unless a
+/// finished install of the same signed manifest is there.
+fn published_overlay(h: &Harness, serial: u64, run_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    let repo = &h.variant.repo_root;
+    let os_id = &h.variant.contract.identity.os_id;
+    let release = release_cache::fetch(repo, os_id, serial, Want::default())?;
+    let digest = release_cache::sha256_file(&release.dir.join(release_cache::MANIFEST))?;
+    let kept = release.dir.join("installed-ab-desktop");
+    let disk = kept.join(super::INSTALL_DISK_FILENAME);
+    let vars = kept.join(super::INSTALL_OVMF_VARS_FILENAME);
+    let complete = kept.join("complete");
+    if fs::read_to_string(&complete).is_ok_and(|of| of == digest) && disk.is_file() && vars.is_file() {
+        eprintln!("    -> Boot the kept install of {os_id}-{serial} ({})", kept.display());
+    } else {
+        if kept.exists() {
+            fs::remove_dir_all(&kept).with_context(|| format!("removing '{}'", kept.display()))?;
+        }
+        let release = release_cache::fetch(repo, os_id, serial, Want { install: true, base: false })?;
+        install_published(h, ScenarioId::AgentMark, &release, InstallMode::Ab, &kept)?;
+        fs::write(&complete, &digest).with_context(|| format!("writing '{}'", complete.display()))?;
+    }
+    overlay_disk(&disk, &vars, run_dir)
+}
+
+/// `install` is the install run; without it the published release `from_release` is installed.
+pub(super) fn run(h: &Harness, install: Option<&InstallRun>, from_release: Option<u64>, run_dir: &Path) -> Result<String> {
+    let scenario = ScenarioId::AgentMark;
+    let mut machine = match install {
+        Some(install) => {
+            require_mode(install, InstallMode::Ab, scenario)?;
+            Machine::new(h, install, scenario, run_dir)?
+        }
+        None => {
+            let serial = from_release.context("agent-mark has neither an install run nor --from-release")?;
+            let (disk, vars) = published_overlay(h, serial, run_dir)?;
+            Machine::on_disk(h, scenario, Flavour::Desktop, disk, vars, run_dir)
+        }
+    };
     let result = measure(&mut machine);
     masked(result, run_dir, machine.boots, &[PASSWORD])
 }

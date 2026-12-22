@@ -274,6 +274,19 @@ files of `tools/recagent/dist` are copied in too, over the read-only root.
 The report with every probe is `agent-mark-report.txt` in the run folder. It is
 not in the gate.
 
+Without a test ISO, `--from-release <os>-<serial>` installs that published
+release A/B from its own ISO (a desktop install) and runs the same probes on it:
+
+```sh
+cargo xtask test agent-mark levitate --mode ab --from-release levitateos-4
+```
+
+The install is made once and kept in
+`.artifacts/releases-cache/<os>-<serial>/installed-ab-desktop/`. Every run boots
+an overlay of it. It is made again when it did not finish or the release's signed
+manifest changed; delete the folder to force that. `--from-release` does not go
+with `--install-run` or `--mode mutable`.
+
 ## The busybox scenario
 
 `busybox-reproducible` (`src/scenarios/busybox_reproducible.rs`) boots no VM.

@@ -133,7 +133,7 @@ struct Inputs {
     /// The container product run the container scenario checks.
     container: Option<ContainerRun>,
     flavour: Flavour,
-    /// `--from-release`, which decides what `update` installs.
+    /// `--from-release`, which decides what `update` and `agent-mark` install.
     from_release: Option<u64>,
     /// Without `--from-release`, `update` also updates from the release the public channel
     /// names, which changes without this checkout changing.
@@ -152,6 +152,8 @@ impl Inputs {
         options: &RunOptions,
     ) -> Result<Self> {
         let input = scenario.input_for(options.flavour);
+        // agent-mark installs a named published release itself, as a desktop system.
+        let published = scenario == ScenarioId::AgentMark && options.from_release.is_some();
         let iso = input
             .iso
             .map(|product| {
@@ -161,9 +163,9 @@ impl Inputs {
         let flavour = iso
             .as_ref()
             .map(|r| r.product.flavour())
-            .unwrap_or(options.flavour);
+            .unwrap_or(if published { Flavour::Desktop } else { options.flavour });
         // A scenario that installs the published 1.0 itself takes one only when it is named.
-        let takes_install = input.install_run
+        let takes_install = (input.install_run && !published)
             || (scenario.installs_published_1_0() && options.install_run.is_some());
         let container = (scenario == ScenarioId::Container)
             .then(|| resolve_container(repo, distro_id))
@@ -358,7 +360,7 @@ pub struct RunOptions {
     pub release_run: Option<PathBuf>,
     pub install_run: Option<PathBuf>,
     /// The published release `update` updates from (its serial); default: serial 1 and the
-    /// serial the public channel names.
+    /// serial the public channel names. `agent-mark` installs it instead of booting an install run.
     pub from_release: Option<u64>,
     /// How `install` installs: the tools over SSH, or the install screen's apps (`ui`).
     pub driver: InstallDriver,
@@ -579,6 +581,14 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Outcome> {
             h.install_mode
         );
     }
+    if scenario == ScenarioId::AgentMark && h.selection.from_release.is_some() {
+        if h.selection.install_run.is_some() {
+            bail!("agent-mark takes --from-release or --install-run, not both");
+        }
+        if h.install_mode != InstallMode::Ab {
+            bail!("agent-mark installs a published release A/B; a {} install is not one it checks (pass --mode {})", h.install_mode, InstallMode::Ab);
+        }
+    }
     let inputs = Inputs::resolve(repo, distro_id, scenario, &h.selection)?;
     if scenario == ScenarioId::Login
         && inputs.install.as_ref().is_some_and(|install| install.flavour != Flavour::Desktop)
@@ -755,7 +765,9 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Outcome> {
             ScenarioId::RecmcpLimits => recmcp_limits::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::RecmcpEvents => recmcp_events::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::RecmcpAgent => recmcp_agent::run(h, inputs.install(scenario)?, &run.dir),
-            ScenarioId::AgentMark => agent_mark::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::AgentMark => {
+                agent_mark::run(h, inputs.install.as_ref(), inputs.from_release, &run.dir)
+            }
             ScenarioId::Container => container::run(h, inputs.container(scenario)?, &run.dir),
         }
     })();
@@ -1694,6 +1706,18 @@ fn scenario_input_fingerprint(
             artifact_digest(&published.dir.join(release_cache::MANIFEST))?
         ));
     }
+    if let Some(serial) = inputs.from_release.filter(|_| scenario == ScenarioId::AgentMark) {
+        let published = release_cache::fetch(
+            &variant.repo_root,
+            &variant.contract.identity.os_id,
+            serial,
+            release_cache::Want::default(),
+        )?;
+        parts.push(format!(
+            "published-release:{serial}:{}",
+            artifact_digest(&published.dir.join(release_cache::MANIFEST))?
+        ));
+    }
     if scenario == ScenarioId::ChannelTrust {
         let recupdate = variant.repo_root.join("tools/recupdate");
         parts.push(format!(
@@ -1998,15 +2022,16 @@ fn installed_vm(
 /// A copy-on-write disk over the install run's disk and a copy of its UEFI
 /// variables, in `run_dir`.
 pub(crate) fn overlay_install(install: &InstallRun, run_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    overlay_disk(&install.disk_path, &install.ovmf_vars_path, run_dir)
+}
+
+/// The same over any installed disk and its UEFI variables.
+fn overlay_disk(installed: &Path, installed_vars: &Path, run_dir: &Path) -> Result<(PathBuf, PathBuf)> {
     let disk = run_dir.join(INSTALL_DISK_FILENAME);
     let vars = run_dir.join(INSTALL_OVMF_VARS_FILENAME);
-    recqemu::create_overlay(&install.disk_path, &disk)?;
-    fs::copy(&install.ovmf_vars_path, &vars).with_context(|| {
-        format!(
-            "copying the install run's UEFI variables '{}'",
-            install.ovmf_vars_path.display()
-        )
-    })?;
+    recqemu::create_overlay(installed, &disk)?;
+    fs::copy(installed_vars, &vars)
+        .with_context(|| format!("copying the install's UEFI variables '{}'", installed_vars.display()))?;
     Ok((disk, vars))
 }
 
