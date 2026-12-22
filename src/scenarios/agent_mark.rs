@@ -23,9 +23,13 @@
 //!    outside sudo, a mark without its group, `ptrace_scope` 0, and the person's
 //!    own sudo memory. Then the launcher (`lib/agent-mark/launcher.sh`): what it
 //!    gives a program and what it keeps from others, the record, how a mark
-//!    ends, whom it refuses, and clients that mean harm. Last, seeing and
+//!    ends, whom it refuses, and clients that mean harm. Then seeing and
 //!    stopping: `recagent list`, `stop` and `resume`, the ledger of what an AI
-//!    left with systemd, and the notice at login.
+//!    left with systemd, and the notice at login. Last, agents that start by
+//!    themselves (`lib/agent-mark/events.sh`): who makes a rule, what an event
+//!    starts, the walls of `look` from both sides, the limits, the messages and
+//!    every way to end it. A stand-in agent takes the place of a real one, and a
+//!    stand-in for recmcp sends the events, but for one that really happens.
 //! 2. With OpenRC: a mark made by hand, who can get into it, reaching a marked
 //!    process, what doas does in it and what `cgroup.kill` ends. Facts only,
 //!    but for the person not getting in.
@@ -41,8 +45,9 @@
 //! probe that is not listed here or has one twice. Everything else is reported.
 //!
 //! Not covered: a stop over a real restart (one boot), desktop notices, desktop
-//! apps, Plasma and LXQt, container callers, event units over a restart and
-//! recmcp runs.
+//! apps, Plasma and LXQt, container callers, recmcp runs, the
+//! rules and their limits over a real restart, and real agent programs behind the
+//! walls of `look`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -66,8 +71,13 @@ use crate::release_cache::{self, Want};
 use crate::story::mask;
 
 const PASSWORD: &str = "agent-mark-test-only";
-const SCRIPTS: [&str; 4] =
-    ["agent-mark.sh", "lib/agent-mark/systemd.sh", "lib/agent-mark/launcher.sh", "lib/agent-mark/openrc.sh"];
+const SCRIPTS: [&str; 5] = [
+    "agent-mark.sh",
+    "lib/agent-mark/systemd.sh",
+    "lib/agent-mark/launcher.sh",
+    "lib/agent-mark/events.sh",
+    "lib/agent-mark/openrc.sh",
+];
 /// Where they go in the guest. The script's own folder is /run/agent-mark, which it empties.
 const GUEST_DIR: &str = "/run/scenario-tests";
 /// The check as the images of the systems with systemd carry it, and what it is built for
@@ -77,11 +87,14 @@ const SHIPPED_CHECK: &str = "/usr/libexec/recagent/recagent-check";
 /// not: the other programs of recagent and the files of `tools/recagent/dist`.
 const SHIPPED_LAUNCHER: &str = "/usr/libexec/recagent/recagent-launcher";
 const LAUNCHER_PROGRAMS: [&str; 3] = ["recagent", "recagent-launcher", "recagent-start"];
-const LAUNCHER_FILES: [&str; 6] = [
+const LAUNCHER_FILES: [&str; 9] = [
     "recagent.socket",
     "recagent@.service",
     "recagent-stop.socket",
     "recagent-stop@.service",
+    "recagent-rules.socket",
+    "recagent-watch.path",
+    "recagent-watch.service",
     "recagent.conf",
     "recagent-notice.sh",
 ];
@@ -201,6 +214,23 @@ const SYSTEMD: &[(&str, Need)] = &[
     ("resume-password", Holds),
     ("notice-once", Holds),
     ("record-full", Holds),
+    // Only a recmcp that knows `events` can answer.
+    ("events-real", Told),
+    ("rules-root", Holds),
+    ("rules-bad", Holds),
+    ("watch-runs", Holds),
+    ("event-look", Holds),
+    ("event-bad", Holds),
+    ("look-walls", Holds),
+    ("event-fix", Holds),
+    ("event-waits", Holds),
+    ("event-limits", Holds),
+    ("event-held", Holds),
+    ("event-longest", Holds),
+    ("event-untold", Holds),
+    ("rules-stop", Holds),
+    ("stop-watcher", Holds),
+    ("rules-gone", Holds),
 ];
 
 /// AcornOS comes later (section 12, step 7).

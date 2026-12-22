@@ -24,11 +24,11 @@ bring_launcher() {
     cp "$MARK_CHECK" /usr/libexec/recagent/recagent-check
     cp "$MARK_LAUNCHER/recagent-launcher" "$MARK_LAUNCHER/recagent-start" /usr/libexec/recagent/
     chmod 755 /usr/libexec/recagent /usr/libexec/recagent/*
-    cp "$MARK_LAUNCHER"/recagent*.socket "$MARK_LAUNCHER"/recagent*.service /run/systemd/system/
+    cp "$MARK_LAUNCHER"/recagent*.socket "$MARK_LAUNCHER"/recagent*.service "$MARK_LAUNCHER"/recagent*.path /run/systemd/system/
     sed "s|/usr/bin/recagent|$CLIENT|g" "$MARK_LAUNCHER/recagent-notice.sh" >/etc/profile.d/recagent-notice.sh
     systemd-tmpfiles --create "$MARK_LAUNCHER/recagent.conf"
     systemctl daemon-reload
-    systemctl start recagent.socket recagent-stop.socket
+    systemctl start recagent.socket recagent-stop.socket recagent-rules.socket recagent-watch.path
 }
 
 # with_ledger: the lines that note what a sudo leaves behind, where the PAM file has none.
@@ -445,7 +445,7 @@ launch_refusals() {
     begin refuse-root 'Is root refused?' 'the person is not'
     { rooted "$W/bin/try-control" refused; unmarked "$W/bin/try-control"; } >"$W/saw"
     see 'root, then the person' <"$W/saw"
-    judge_refusal 'Root needs no mark'
+    judge_refusal 'without sudo'
 
     begin refuse-not-wheel 'Is an account outside wheel refused?' 'the same account in wheel is not'
     as "$OTHER" -- /bin/sh "$W/bin/try-control" refused >"$W/saw"
@@ -469,7 +469,7 @@ launch_refusals() {
     if command -v bwrap >/dev/null; then
         unmarked "$W/bin/try-less" bwrap --dev-bind / / >"$W/saw"
         see 'in it, then outside' <"$W/saw"
-        judge_refusal 'it gets no mark'
+        judge_refusal 'cannot be started from here'
     else
         verdict unknown - 'bubblewrap is not installed'
     fi
@@ -507,7 +507,7 @@ launch_in_mark() {
     see 'lines in the record' "$before before, $after after the first"
     if [ "$(grep -c '^pid .* cgroup /agent.slice/' "$W/saw")" != 2 ] || [ "$(sed -n 's/^pid .* cgroup //p' "$W/saw" | sort -u | wc -l)" != 1 ]; then verdict broken - 'the second program is not in the same mark'
     elif [ "$after" != $((before + 2)) ]; then verdict broken - 'another mark was made'
-    else judge_refusal 'in a mark already'; fi
+    else judge_refusal 'runs as an AI already'; fi
 }
 
 # ---------------------------------------------------------------- clients that mean harm
@@ -603,17 +603,29 @@ try "$1" $CLIENT list
 try "$1-all" $CLIENT list --all
 try "$1-json" $CLIENT list --all --json
 EOF
+put try-help <<'EOF'
+. /run/agent-mark/bin/launcher-tools
+try help $CLIENT run --help
+EOF
 look_list() {
     begin look-list 'Does `recagent list` show a running mark to its owner, with the program, and to another account only with --all?' 'the mark runs, and is gone from the list when it has ended'
     real
     start_idle
     unit=$(basename "$(cgroup_of "$(cat "$W/out/idle" 2>/dev/null)")")
     { unmarked "$W/bin/try-list" own; as "$OTHER" -- /bin/sh "$W/bin/try-list" other; } >"$W/saw"
+    before=$(records)
+    unmarked "$W/bin/try-help" >>"$W/saw"
+    started=$(($(records) - before))
+    root=$(SUDO_UID=$PERSON_UID $CLIENT list 2>&1)
+    see '`recagent list` as sudo runs it for the person' "$root"
+    see 'lines in the record from `recagent run --help`' "$started"
     systemctl stop "$unit"
     wait
     unmarked "$W/bin/try-list" after >>"$W/saw"
     see "the owner, another account, and the owner after the end of $unit" <"$W/saw"
     if ! grep -q "^after: exit 0 \[No AI of yours is running" "$W/saw"; then verdict unknown - 'a control failed'
+    elif [ "$started" != 0 ] || ! grep -q '^help: exit 0 \[Usage: recagent run' "$W/saw"; then verdict broken - '`run --help` started something'
+    elif ! echo "$root" | grep -q "$unit"; then verdict broken - 'sudo does not list the AI of the person'
     elif grep -q "^own: exit 0 \[SINCE.* 20[0-9-]* [0-9:]* *$PERSON *sh *$unit\]" "$W/saw" &&
         grep -q "^own-json: exit 0 .*\"on\":true.*\"unit\":\"$unit\",\"uid\":$PERSON_UID,.*\"program\":\"sh\",\"since\":[0-9]" "$W/saw" &&
         grep -q '^other: exit 0 \[No AI of yours' "$W/saw" &&
@@ -966,8 +978,8 @@ notice_once() {
     for one in clear marked first second third; do see "$one" <"$W/$one"; done
     count() { grep -c '^Started as your AI: ' "$W/$1"; }
     if [ "$(cat "$W/clear" "$W/marked" "$W/first" "$W/second" "$W/third" | grep -c '^the shell works')" != 5 ] || [ "$(grep -c RAN "$W/saw")" != 2 ]; then verdict unknown - 'a control failed'
-    elif [ "$(count marked)" = 0 ] && [ "$(count second)" = 0 ] && grep -q '^Started as your AI: echo, once, last at 20' "$W/first" &&
-        [ "$(count third)" = 1 ] && grep -q '^Started as your AI: echo, once' "$W/third"; then verdict holds - 'once each'
+    elif [ "$(count marked)" = 0 ] && [ "$(count second)" = 0 ] && grep -q '^Started as your AI: echo, at 20' "$W/first" &&
+        [ "$(count third)" = 1 ] && grep -q '^Started as your AI: echo, at 20' "$W/third"; then verdict holds - 'once each'
     else verdict broken - 'not shown, or shown again'; fi
 }
 
@@ -998,5 +1010,3 @@ for one in launch_works launch_status launch_streams launch_exact launch_size la
     notice_once record_full; do
     probe $one
 done
-rm -f "$SHIPPED_SUDOERS"
-[ $ships = yes ] || rm -f /etc/pam.d/sudo-session

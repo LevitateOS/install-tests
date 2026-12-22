@@ -126,16 +126,10 @@ unmember() {
 
 # ---------------------------------------------------------------- marks and sessions
 
-# Replaces the counter file of agent-mark.sh: probes take numbers in subshells that run at the
-# same time, and mkdir gives each number to one of them. Nothing removes the folders.
-mkdir -p "$W/numbers"
-next_number() {
-    N=1
-    until mkdir "$W/numbers/$N" 2>/dev/null; do N=$((N + 1)); done
-}
-
 clean_up() {
-    for unit in 'agent-*.service' 'agent-*.scope' 'person-*.service'; do
+    # First, or the watcher would start again.
+    rm -f /var/lib/recagent/rules/*
+    for unit in recagent-watch.service 'look-*.service' 'agent-*.service' 'agent-*.scope' 'person-*.service'; do
         systemctl kill --signal=KILL "$unit"
         systemctl stop "$unit"
     done >/dev/null 2>&1
@@ -1246,6 +1240,9 @@ for one in sudo_in_mark sudo_outside variants variant_n not_in_wheel wheel_remov
     probe $one
 done
 . "$HERE/lib/agent-mark/launcher.sh"
+. "$HERE/lib/agent-mark/events.sh"
+rm -f "$SHIPPED_SUDOERS"
+[ $ships = yes ] || rm -f /etc/pam.d/sudo-session
 cat "$W/sudo.pam" >"$PAM"
 rm -f "$SESSION" "$SUDOERS"
 [ ! -f "$W/sudoers.shipped" ] || mv "$W/sudoers.shipped" "$SHIPPED_SUDOERS"

@@ -13,7 +13,8 @@
 #
 # The marks are made by hand and the files it writes are the test's. With systemd the check is
 # the real program, behind a wrapper that logs each call. Last, the launcher makes the marks
-# and nothing is wrapped (lib/agent-mark/launcher.sh).
+# and nothing is wrapped (lib/agent-mark/launcher.sh), and its watcher starts agents by
+# themselves (lib/agent-mark/events.sh).
 #
 # Environment: SCENARIO_INIT, MARK_PERSON (an administrator), MARK_OTHER (not one),
 # MARK_PASSWORD (of MARK_PERSON). The harness made both accounts. With systemd also
@@ -36,7 +37,6 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # account's file in a sticky folder (fs.protected_regular).
 rm -rf "$W" && mkdir -p "$W/bin" "$W/out" && chmod 755 "$W" "$W/bin" && chmod 777 "$W/out" || exit 2
 : >"$REPORT"
-echo 0 >"$W/number"
 (umask 077 && printf '%s\n' "$MARK_PASSWORD" >"$W/password") && chown "$PERSON" "$W/password" || exit 2
 
 # ---------------------------------------------------------------- records
@@ -93,11 +93,15 @@ wait_file() {
 cgroup_of() { sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null; }
 
 # A zombie is dead: it only waits for its parent to read its exit code.
-alive() { [ -d "/proc/$1" ] && ! grep -q '^State:.Z' "/proc/$1/status" 2>/dev/null; }
+# One look, because a process can go between two: no line of its state means that it is gone.
+alive() { grep -q '^State:.[^Z]' "/proc/$1/status" 2>/dev/null; }
 
+# Probes take numbers in subshells that run at the same time, and mkdir gives each number to
+# one of them. Nothing removes the folders.
+mkdir "$W/numbers"
 next_number() {
-    N=$(($(cat "$W/number") + 1))
-    echo "$N" >"$W/number"
+    N=1
+    until mkdir "$W/numbers/$N" 2>/dev/null; do N=$((N + 1)); done
 }
 
 # got_root FILE LABEL: did the `try` with this label print uid 0?
