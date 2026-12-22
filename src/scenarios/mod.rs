@@ -10,6 +10,7 @@ mod ab_held_back;
 mod ab_lock;
 mod ab_trial;
 mod ab_unhealthy_other;
+mod agent_look;
 mod agent_mark;
 mod app_update;
 mod busybox_reproducible;
@@ -765,6 +766,7 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Outcome> {
             ScenarioId::RecmcpLimits => recmcp_limits::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::RecmcpEvents => recmcp_events::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::RecmcpAgent => recmcp_agent::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::AgentLook => agent_look::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::AgentMark => {
                 agent_mark::run(h, inputs.install.as_ref(), inputs.from_release, &run.dir)
             }
@@ -2300,6 +2302,11 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "recmcp allows or refuses something else than docs/full-systems.md in tools/recmcp says",
             "a refusal names another command than the person needs, or more than one",
             "mcp.log in the run folder has every request and answer",
+        ],
+        ScenarioId::AgentLook => &[
+            "agent-look-report.txt in the run folder has what each attempt printed as an ordinary program, with no_new_privs alone and inside the walls",
+            "`unknown` is mostly an attempt that fails for an ordinary program too: the script may need the fix",
+            "`broken` is a way out of the walls: a finding about docs/ai-accounts.md, section 14",
         ],
         ScenarioId::AgentMark => &[
             "agent-mark-report.txt in the run folder has what each probe observed, its control and its reason",

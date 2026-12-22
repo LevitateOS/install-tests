@@ -153,6 +153,7 @@ impl Evidence {
             | ScenarioId::RecmcpEvents
             | ScenarioId::RecmcpAgent
             | ScenarioId::AgentMark
+            | ScenarioId::AgentLook
             | ScenarioId::ChannelTrust
             | ScenarioId::ChannelCompat10
             | ScenarioId::UpdateBridge

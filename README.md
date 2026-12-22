@@ -256,6 +256,19 @@ restart. Each file says its steps at the top.
   OpenCode; the disk is thrown away, and a run that left the key anywhere fails.
   Without the file the scenario is not run, which is no pass.
 
+## The agent look scenario
+
+`agent-look` (`src/scenarios/agent_look.rs`, `test-scripts/agent-look.sh`) tries
+the walls around an agent that an event starts without root
+(`docs/ai-accounts.md`, section 14). recagent does not start such agents yet, so
+the walls are in the script. Each way out is tried as an ordinary program of the
+person, with `no_new_privs` alone and inside the walls. The report is
+`agent-look-report.txt` in the run folder.
+
+```sh
+cargo xtask test agent-look ember --mode ab
+```
+
 ## The agent mark scenario
 
 `agent-mark` (`src/scenarios/agent_mark.rs`, `test-scripts/agent-mark.sh`)
