@@ -21,15 +21,20 @@
 //!
 //! ab-combine:
 //!
-//! 1. jq into the second root, which is started. The first root gets micro, a
-//!    file made by hand, and a file the running root has other content for.
+//! 1. A file by hand into the second root, jq into it too, and it is started.
+//!    The first root gets micro, a file made by hand, and other content for
+//!    the second root's file.
 //! 2. `recab combine` refuses the clash; `--take` keeps the first root's file.
-//!    After a restart into the first root it has jq, micro and both files.
-//! 3. Both roots change again (ripgrep, a file each and a clash). `recab
-//!    combine`, taking the running root's side, is killed while `recipe
-//!    replay` waits for Recipe's change lock. The half-made root cannot be
-//!    started or copied over. `recab combine` again finishes it, and after a
-//!    restart it has every change.
+//!    Before the restart into the first root it gets two files by hand. After
+//!    it, it has jq, micro and every file.
+//! 3. The second root gets ripgrep and files by hand, one of them a clash.
+//!    `recab combine`, taking the running root's side, is killed while
+//!    `recipe replay` waits for Recipe's change lock. The half-made root
+//!    cannot be started or copied over. `recab combine` again finishes it, and
+//!    after a restart it has every change.
+//!
+//! A file is only written into a root while it is the other one: the running
+//! root is locked.
 
 use anyhow::{Context, Result, ensure};
 use recab::Slot;
@@ -37,7 +42,7 @@ use serde_json::Value;
 use std::path::Path;
 
 use super::guest_shell::{json as parse_json, network};
-use super::machine_state::{BOOTED, Machine, OTHER_JSON, Sys, require_mode};
+use super::machine_state::{Machine, OTHER_JSON, Sys, require_mode};
 use super::uefi::wait_default;
 use super::{Harness, InstallMode, InstallRun, ScenarioId};
 use crate::budget::Budget;
@@ -194,15 +199,27 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
     let second = first.other();
     let mount = recab::OTHER_MOUNT;
 
-    // 1. Both roots change. The hand change comes first: with changes of its
-    // own, Recipe does not copy over the first root before the install.
-    let mut sys = start_with_jq(&mut machine, sys, second)?;
+    // 1. Booted: first. After the copy both are the base. Into second: jq (no
+    // copy before it, the roots are the same) and a file by hand. First has
+    // nothing of its own, so second may be started.
+    network(sys.console()?)?;
+    sys.ok("recab copy 2>&1", Budget::Stage)?;
+    install(&mut sys, "jq")?;
+    write(&mut sys, &format!("{mount}/usr/share/ab-clash"), "of the second root")?;
+    sys.sh("recab boot-other 2>&1")?;
+    let mut sys = restart(&mut machine, sys, second)?;
+
+    // Booted: second, which has jq and ab-clash of its own. First is only
+    // behind, and a root that is only behind is copied over before an install:
+    // the files by hand go in first. Then each root has changes and micro goes
+    // into first as it is.
     write(&mut sys, &format!("{mount}/usr/share/ab-hand"), "made by hand")?;
     write(&mut sys, &format!("{mount}/usr/share/ab-clash"), "of the first root")?;
-    write(&mut sys, &format!("{BOOTED}/usr/share/ab-clash"), "of the second root")?;
     install(&mut sys, "micro")?;
+    ensure!(!has(&mut sys, mount, "jq")?, "root {first} was copied over before the install of micro");
 
-    // 2. Combine, with the clash answered.
+    // 2. Combine into first, with the clash answered. The new base is second
+    // as it is; first has micro, ab-hand and its ab-clash of its own.
     let clash = "file:/usr/share/ab-clash";
     refused(&mut sys, "recab combine", &[clash])?;
     let plan = recab_json(&mut sys, "combine --dry-run")?;
@@ -211,6 +228,10 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
         "`recab combine --dry-run` should name the one clash {clash}: {plan}"
     );
     sys.ok(&format!("recab combine --take {first} {clash} 2>&1"), Budget::Setup)?;
+    // First is still the other root: what it is to have by hand once it runs.
+    write(&mut sys, &format!("{mount}/usr/share/ab-cut-first"), "of the first root")?;
+    write(&mut sys, &format!("{mount}/usr/share/ab-cut-clash"), "of the first root")?;
+    // Second, running, has nothing that first lacks.
     sys.sh("recab boot-other 2>&1")?;
     let mut sys = restart(&mut machine, sys, first)?;
     for program in ["jq", "micro"] {
@@ -219,12 +240,16 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
     reads(&mut sys, "/usr/share/ab-hand", "made by hand")?;
     reads(&mut sys, "/usr/share/ab-clash", "of the first root")?;
 
-    // 3. Cut off and run again.
+    // 3. Booted: first, with micro and its files of its own. Second has
+    // nothing of its own, so it is only behind: the files by hand go in first,
+    // then ripgrep goes into it as it is.
     write(&mut sys, &format!("{mount}/usr/share/ab-cut-second"), "of the second root")?;
     write(&mut sys, &format!("{mount}/usr/share/ab-cut-clash"), "of the second root")?;
-    write(&mut sys, &format!("{BOOTED}/usr/share/ab-cut-first"), "of the first root")?;
-    write(&mut sys, &format!("{BOOTED}/usr/share/ab-cut-clash"), "of the first root")?;
     install(&mut sys, "ripgrep")?;
+    ensure!(!has(&mut sys, mount, "micro")?, "root {second} was copied over before the install of ripgrep");
+
+    // Combine into second, cut off and run again. The new base is first as it
+    // is; second has ripgrep and ab-cut-second of its own.
     cut_off_combine(&mut sys, &format!("{first} file:/usr/share/ab-cut-clash"))?;
     refused(&mut sys, "recab boot-other", &[])?;
     refused(&mut sys, "recab copy", &["'recab combine' did not finish"])?;
@@ -238,6 +263,8 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
     for program in ["jq", "micro", "rg"] {
         ensure!(has(&mut sys, "", program)?, "after the finished combine and a restart, {program} is missing");
     }
+    reads(&mut sys, "/usr/share/ab-hand", "made by hand")?;
+    reads(&mut sys, "/usr/share/ab-clash", "of the first root")?;
     reads(&mut sys, "/usr/share/ab-cut-first", "of the first root")?;
     reads(&mut sys, "/usr/share/ab-cut-second", "of the second root")?;
     reads(&mut sys, "/usr/share/ab-cut-clash", "of the first root")?;
