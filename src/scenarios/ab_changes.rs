@@ -9,7 +9,8 @@
 //!
 //! 1. `recipe --system install jq` into the second root, which is started.
 //! 2. With `recab copy-when days 30` (Recipe copies nothing before a change),
-//!    `recipe --system install micro` goes into the first root, so each root
+//!    `recipe --system install micro` pauses: exit 21, naming jq, and nothing
+//!    written. With `--without-copy` it goes into the first root, so each root
 //!    has a program the other lacks. `recab boot-other` refuses the older root
 //!    and names jq; `recab copy` refuses and names micro. `recab boot-other
 //!    --older` starts the first root: micro, no jq.
@@ -26,7 +27,9 @@
 //!    here on. jq goes into the second root, with a file by hand, and the
 //!    program's file under `/usr` is changed by hand there; it is started. The
 //!    first root gets micro, `ab-program` 0.2, a file made by hand, and other
-//!    content for the second root's file.
+//!    content for the second root's file. The files by hand make both roots
+//!    have changes, so Recipe pauses (exit 21) and goes on with
+//!    `--without-copy`; step 3's ripgrep does the same.
 //! 2. `recab combine` refuses the two clashes, one of them `package:ab-program`;
 //!    `--take` keeps the first root's side of both. Before the restart into the
 //!    first root it gets two files by hand. After it, it has jq, micro, the
@@ -89,12 +92,25 @@ fn install(sys: &mut Sys, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// ab-combine's program at `version`, into the other root.
-fn install_program(sys: &mut Sys, version: &str) -> Result<()> {
+/// `recipe --system install` of `name` must pause, saying each of `says`, and
+/// write nothing; with `--without-copy` it then goes into the other root as it
+/// is. Standard input is closed: the console is a terminal, where Recipe asks.
+fn install_without_copy(sys: &mut Sys, name: &str, says: &[&str]) -> Result<()> {
+    let receipt = levitate_recipe::system::RECEIPT;
+    let written = format!("sha256sum {OTHER_JSON} {}/{receipt}", recab::OTHER_MOUNT);
+    let before = sys.sh(&written)?;
+    refused(sys, &format!("recipe --system install {name} </dev/null"), says)?;
+    let after = sys.sh(&written)?;
+    ensure!(before == after, "the paused install of {name} wrote:\nbefore:\n{before}\nafter:\n{after}");
+    install(sys, &format!("--without-copy {name}"))
+}
+
+/// The recipe of ab-combine's program at `version`, written in the guest: its path.
+fn program(sys: &mut Sys, version: &str) -> Result<String> {
     let path = format!("/run/{PROGRAM}.rhai");
     let recipe = PROGRAM_RECIPE.replace("@VERSION@", version);
     sys.sh(&format!("printf '%s' {} > {path}", shell_quote(&recipe)))?;
-    install(sys, &path)
+    Ok(path)
 }
 
 /// Whether the root at `root` ("" for the running one) has the program.
@@ -152,7 +168,7 @@ pub(super) fn run_older_root(h: &Harness, run: &InstallRun, run_dir: &Path) -> R
 
     // 2. micro, only in the first root.
     sys.sh("recab copy-when days 30 2>&1")?;
-    install(&mut sys, "micro")?;
+    install_without_copy(&mut sys, "micro", &["does not have everything", "jq", "--without-copy"])?;
     ensure!(!has(&mut sys, mount, "jq")?, "root {first} has jq: it was copied over although `copy-when days 30` was set");
     let changes = recab_json(&mut sys, "changes")?;
     ensure!(changes["relation"] == "both", "each root has a program of its own, but `recab changes` says: {changes}");
@@ -228,7 +244,8 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
     // 1. The program's 0.1 goes into the root that is not running, which is
     // started and is first from here on.
     network(sys.console()?)?;
-    install_program(&mut sys, "0.1")?;
+    let path = program(&mut sys, "0.1")?;
+    install(&mut sys, &path)?;
     sys.sh("recab boot-other 2>&1")?;
     let mut sys = restart(&mut machine, sys, first)?;
 
@@ -249,8 +266,9 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
     // the program's 0.2 go into first as it is.
     write(&mut sys, &format!("{mount}/usr/share/ab-hand"), "made by hand")?;
     write(&mut sys, &format!("{mount}/usr/share/ab-clash"), "of the first root")?;
-    install(&mut sys, "micro")?;
-    install_program(&mut sys, "0.2")?;
+    install_without_copy(&mut sys, "micro", &["each have changes", "--without-copy"])?;
+    let path = program(&mut sys, "0.2")?;
+    install_without_copy(&mut sys, &path, &["each have changes", "--without-copy"])?;
     ensure!(!has(&mut sys, mount, "jq")?, "root {first} was copied over before the installs into it");
 
     // 2. Combine into first, with the clashes answered. The new base is second
@@ -291,7 +309,7 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
     // then ripgrep goes into it as it is.
     write(&mut sys, &format!("{mount}/usr/share/ab-cut-second"), "of the second root")?;
     write(&mut sys, &format!("{mount}/usr/share/ab-cut-clash"), "of the second root")?;
-    install(&mut sys, "ripgrep")?;
+    install_without_copy(&mut sys, "ripgrep", &["each have changes", "--without-copy"])?;
     ensure!(!has(&mut sys, mount, "micro")?, "root {second} was copied over before the install of ripgrep");
 
     // Combine into second, cut off and run again. The new base is first as it
