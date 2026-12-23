@@ -282,7 +282,7 @@ pub fn ssh_diagnostics(guest: &mut dyn Guest, variant: &Variant) -> String {
                 e = recinit::live::BOOT_INJECTION_ENV
             ),
         ),
-        ("sshd auth settings", "sshd -T | grep -E 'permitrootlogin|pubkeyauthentication|authorizedkeysfile'".to_string()),
+        ("sshd auth settings", "sshd -T | grep -Ei 'permitrootlogin|pubkeyauthentication|authorizedkeysfile'".to_string()),
         ("Port 22 listeners", "ss -lntp | grep ':22'".to_string()),
     ];
     for (title, command) in probes {

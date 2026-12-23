@@ -66,15 +66,17 @@ if [ -f /etc/pam.d/system-auth ]; then
         ssh-keygen -q -t ed25519 -N '' -f "$k" || { rm -f "$k" "$k.pub"; return 1; }
         out=$(sshd -T -h "$k" 2>&1) || { rm -f "$k" "$k.pub"; printf '%s\n' "$out"; return 1; }
         rm -f "$k" "$k.pub"
-        printf '%s\n' "$out" | grep -Eq '^permitrootlogin (prohibit-password|without-password)$' &&
-            printf '%s\n' "$out" | grep -Eq '^maxauthtries 4$' &&
-            printf '%s\n' "$out" | grep -Eq '^permitemptypasswords no$' &&
-            printf '%s\n' "$out" | grep -Eq '^passwordauthentication yes$' &&
-            printf '%s\n' "$out" | grep -Eq '^x11forwarding no$' &&
-            printf '%s\n' "$out" | grep -Eq '^kbdinteractiveauthentication no$' &&
-            printf '%s\n' "$out" | grep -Eq '^clientaliveinterval 300$' &&
-            printf '%s\n' "$out" | grep -Eq '^clientalivecountmax 2$' &&
-            printf '%s\n' "$out" | grep -Eq '^logingracetime 30$'
+        # OpenSSH 10.6 prints the option names in CamelCase; older versions print lowercase, so match case-insensitively.
+        printf '%s\n' "$out" | grep -Eiq '^permitrootlogin (prohibit-password|without-password)$' &&
+            printf '%s\n' "$out" | grep -Eiq '^maxauthtries 4$' &&
+            printf '%s\n' "$out" | grep -Eiq '^permitemptypasswords no$' &&
+            printf '%s\n' "$out" | grep -Eiq '^passwordauthentication yes$' &&
+            printf '%s\n' "$out" | grep -Eiq '^x11forwarding no$' &&
+            printf '%s\n' "$out" | grep -Eiq '^kbdinteractiveauthentication no$' &&
+            printf '%s\n' "$out" | grep -Eiq '^clientaliveinterval 300$' &&
+            printf '%s\n' "$out" | grep -Eiq '^clientalivecountmax 2$' &&
+            printf '%s\n' "$out" | grep -Eiq '^logingracetime 30$' ||
+            { printf '%s\n' "$out"; return 1; }
     }
     test_command "sshd accepts the hardening drop-in" "sshd_config_ok"
     test_command "Kernel module signatures are enforced at boot" "[ \"\$(cat /sys/module/module/parameters/sig_enforce)\" = Y ] || [ \"\$(cat /sys/module/module/parameters/sig_enforce)\" = 1 ]"
