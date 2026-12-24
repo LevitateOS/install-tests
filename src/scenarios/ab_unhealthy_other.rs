@@ -20,20 +20,35 @@
 //!    other-written` (what the finished run sends) clears it and boot-other
 //!    works.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::Value;
 use std::path::Path;
 
 use super::ab_trial::{put_file, settled_startup, slot, status};
-use super::guest_shell::json as parse_json;
+use super::guest_shell::{json as parse_json, run as run_code};
 use super::machine_state::{Machine, Sys, require_mode};
 use super::{Harness, InstallMode, InstallRun, ScenarioId};
 use crate::budget::Budget;
+use crate::qemu::Console;
 
 /// Where the e2fsck stand-in lives, and the file it appends its calls to.
 const SPY_DIR: &str = "/run/ab-unhealthy-spy";
 const SPY_CALLS: &str = "/run/ab-unhealthy-spy/calls";
 /// The command the unfinished write names.
 const UNFINISHED: &str = "recipe --system install ab-unfinished";
+
+/// [`settled_startup`], once the other root's checks are in too
+/// (`other_healthy` is no longer `null`): `recab started` writes the verdict
+/// before it checks the other root.
+fn checked_other(console: &mut Console) -> Result<Value> {
+    settled_startup(console)?;
+    let wait = "(i=0; while [ $i -lt 140 ]; do recab --json status 2>/dev/null | grep -Eq '\"other_healthy\": *(true|false)' && exit 0; i=$((i+1)); sleep 2; done; exit 1)";
+    if run_code(console, wait, Budget::Started)?.0 != 0 {
+        let now = status(console)?;
+        bail!("recab-started did not record the other root's checks in time (other_healthy is still {}): {now}", now["other_healthy"]);
+    }
+    status(console)
+}
 
 /// `recab boot-other` (with `env`) must refuse with exit 21 and `text`.
 fn expect_boot_other_refused(sys: &mut Sys, env: &str, text: &str, why: &str) -> Result<String> {
@@ -75,7 +90,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     sys.reboot()?;
     let mut sys = machine.boot()?;
     sys.expect_booted(first, "after root B's filesystem was broken")?;
-    let now = settled_startup(sys.console()?)?;
+    let now = checked_other(sys.console()?)?;
     ensure!(now["other_mount"].is_null(), "root {other}'s broken filesystem was mounted: {now}");
     // Fail-before: recab before topic 14 has no other_healthy in its status.
     ensure!(

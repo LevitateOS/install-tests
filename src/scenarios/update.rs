@@ -5,10 +5,10 @@
 //! The input is the newest local release build (the release the systems update to; its serial
 //! must be above the published ones it updates from). The releases it updates from are
 //! published releases of this OS, downloaded once into `.artifacts/releases-cache/` and checked
-//! against the committed production keys (`crate::release_cache`): by default serial 1 (the
-//! first release) and the serial the public channel names now; `--from-release <os>-<serial>`
-//! names one. A published release whose serial is not below this build's is left out; when
-//! every one is, the scenario does not apply.
+//! against the committed production keys (`crate::release_cache`): by default the serial the
+//! public channel names now, and on EmberOS and AcornOS also serial 1 (the first release);
+//! `--from-release <os>-<serial>` names one. A published release whose serial is not below
+//! this build's is left out; when every one is, the scenario does not apply.
 //!
 //! ```sh
 //! cargo xtask test update acorn --mode ab
@@ -202,7 +202,8 @@ impl ToBase {
     }
 }
 
-/// The published releases to update from: `--from-release`, else serial 1 and the channel's.
+/// The published releases to update from: `--from-release`, else the channel's, and serial 1
+/// except on LevitateOS.
 fn from_serials(h: &Harness, os_id: &str, to: u64) -> Result<Vec<u64>> {
     let repo = &h.variant.repo_root;
     let mut serials = match h.selection.from_release {
@@ -211,7 +212,8 @@ fn from_serials(h: &Harness, os_id: &str, to: u64) -> Result<Vec<u64>> {
             let channel = release_cache::channel_serial(repo, os_id).with_context(|| {
                 format!("reading the public channel of {os_id}; to update from one published release without it, pass --from-release {os_id}-<serial>")
             })?;
-            vec![1, channel]
+            // LevitateOS updates start at 1.2: nobody has 1.0 (serial 1).
+            if os_id == "levitateos" { vec![channel] } else { vec![1, channel] }
         }
     };
     serials.sort_unstable();
