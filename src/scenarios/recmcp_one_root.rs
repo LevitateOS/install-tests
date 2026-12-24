@@ -1,6 +1,10 @@
 //! recmcp-one-root: what an agent may do on an installation with one root,
 //! where every change goes into the running system.
 //!
+//! On AcornOS the commands are doas's and OpenRC's, and recmcp's own log
+//! stands for the journal. There a service is also stopped and started, and one
+//! that starts with the computer and is stopped is listed as such.
+//!
 //! On a mutable base install (a disposable overlay, kept for both boots), with
 //! an account in `wheel` made for the test:
 //!
@@ -23,7 +27,7 @@ use recqemu::Guest;
 use serde_json::json;
 
 use super::machine_state::{Machine, require_mode};
-use super::mcp::{Mcp, Person, RECIPE_LOCK, Writer, code, journal_has, masked, named_command, picture, sh, shipped_command, system_is_true, unchanged, wait_for};
+use super::mcp::{Host, Mcp, Person, RECIPE_LOCK, Writer, code, journal_has, masked, named_command, picture, sh, shipped_command, system_is_true, unchanged, wait_for};
 use super::{Harness, InstallMode, InstallRun, ScenarioId, guest_shell};
 use crate::budget::Budget;
 
@@ -42,6 +46,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
 fn one_root(machine: &mut Machine) -> Result<String> {
     let log = machine.run_dir.join("mcp.log");
     let me = Person::new("morning", PASSWORD);
+    let host = Host(machine.init());
     let mut sys = machine.boot()?;
     guest_shell::network(sys.console()?)?;
     me.add(sys.console()?, true)?;
@@ -49,7 +54,10 @@ fn one_root(machine: &mut Machine) -> Result<String> {
     let guest = sys.console()?;
     let command = shipped_command(guest)?;
     let mut mcp = Mcp::open(guest, &me, &command, &log)?;
-    refused_before(guest, &mut mcp, &me)?;
+    refused_before(guest, &mut mcp, &me, host)?;
+    if host.openrc() {
+        services_change(guest, &mut mcp)?;
+    }
     installs(guest, &mut mcp)?;
     restart_waits_for_recipe(guest, &mut mcp)?;
     mcp.yes(guest, "restart", json!({}), "Restart the computer")?;
@@ -73,14 +81,14 @@ fn one_root(machine: &mut Machine) -> Result<String> {
 }
 
 /// Steps 1 and 2; the person has the grant `change` afterwards.
-fn refused_before(guest: &mut dyn Guest, mcp: &mut Mcp, me: &Person) -> Result<()> {
+fn refused_before(guest: &mut dyn Guest, mcp: &mut Mcp, me: &Person, host: Host) -> Result<()> {
     system_is_true(guest, mcp, "look")?;
     let refusal = mcp.refused(guest, "install", json!({ "names": [PROGRAM], "for": "everyone" }))?;
     let change = named_command(&refusal)?;
 
     let before = picture(guest)?;
-    let (ended, said) = me.sudo(guest, "sudo recmcp allow prepare")?;
-    ensure!(ended != 0, "`sudo recmcp allow prepare` ended well on an installation with one root:\n{said}");
+    let (ended, said) = me.sudo(guest, &host.root("recmcp allow prepare"))?;
+    ensure!(ended != 0, "`recmcp allow prepare` ended well on an installation with one root:\n{said}");
     ensure!(named_command(&said)? == change, "`allow prepare` must name `{change}`:\n{said}");
     me.has_grant(guest, "none")?;
     unchanged(&before, &picture(guest)?, "the refused `allow prepare`")?;
@@ -88,8 +96,32 @@ fn refused_before(guest: &mut dyn Guest, mcp: &mut Mcp, me: &Person) -> Result<(
         mcp.refused(guest, tool, json!({ "what": what }))?;
     }
 
-    me.types_what_it_names(guest, &refusal, "sudo recmcp allow change")?;
+    me.types_what_it_names(guest, &refusal, &host.root("recmcp allow change"))?;
     me.has_grant(guest, "change")
+}
+
+/// With `change` on OpenRC: a service is started and stopped, and one that
+/// starts with the computer and is down is listed as `stopped-or-failed`, for
+/// with one root nothing records which.
+fn services_change(guest: &mut dyn Guest, mcp: &mut Mcp) -> Result<()> {
+    let runs = code(guest, "rc-service sshd status", Budget::Command)?.0 == 0;
+    let order = if runs { ["stop", "start"] } else { ["start", "stop"] };
+    for action in order {
+        mcp.yes(guest, "service", json!({ "action": action, "name": "sshd" }), "sshd")?;
+        let running = code(guest, "rc-service sshd status", Budget::Command)?.0 == 0;
+        ensure!(running == (action == "start"), "after `{action}` sshd runs: {running}");
+    }
+    mcp.yes(guest, "service", json!({ "action": "stop", "name": "chronyd.service" }), "chronyd")?;
+    let said = mcp.plain(guest, "system", json!({ "part": "services" }))?;
+    let listed = &said["parts"]["services"]["services"];
+    let chronyd = listed.as_array().into_iter().flatten().find(|each| each["unit"] == "chronyd");
+    ensure!(
+        chronyd.is_some_and(|each| each["active"] == "inactive" && each["sub"] == "stopped-or-failed"),
+        "a stopped service that starts with the computer is listed as {chronyd:?}"
+    );
+    mcp.yes(guest, "service", json!({ "action": "start", "name": "chronyd" }), "chronyd")?;
+    sh(guest, "rc-service chronyd status")?;
+    Ok(())
 }
 
 /// Step 3.
