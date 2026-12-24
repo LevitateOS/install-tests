@@ -2296,7 +2296,7 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
         ScenarioId::BootOtherNoEfivars => &[
             "recab boot-other took a failed EFI variable write for success (exit 0)",
             "recab update did not report next_boot choose-in-menu with read-only variables",
-            "systemd-boot's menu is not on the serial console, or its timeout is 0",
+            "systemd-boot's menu is not on the serial console, or Space did not open the menu",
             "recab started did not write the default into loader.conf when the variables are read-only",
         ],
         ScenarioId::EspPrivate => &[

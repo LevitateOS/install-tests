@@ -107,7 +107,12 @@ fn pick_in_menu(vm: &mut crate::qemu::session::Vm, titles: &[String], wanted: &s
     let mut screen = String::new();
     let start = Instant::now();
     let mut stopped: Option<Instant> = None;
+    let mut last_space = Instant::now() - Duration::from_millis(250);
     loop {
+        if stopped.is_none() && last_space.elapsed() >= Duration::from_millis(200) {
+            let _ = key("KEY_SPACE");
+            last_space = Instant::now();
+        }
         if let Some(line) = console.recv_line(Duration::from_millis(200))? {
             screen.push_str(&strip_ansi_codes(&line));
             screen.push('\n');
