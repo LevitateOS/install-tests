@@ -151,7 +151,7 @@ fn start_with_jq(machine: &mut Machine, mut sys: Sys, other: Slot) -> Result<Sys
     network(sys.console()?)?;
     sys.ok("recab copy 2>&1", Budget::Stage)?;
     install(&mut sys, "jq")?;
-    sys.sh("recab boot-other 2>&1")?;
+    sys.ok("recab boot-other 2>&1", Budget::Stage)?;
     restart(machine, sys, other)
 }
 
@@ -182,8 +182,8 @@ pub(super) fn run_older_root(h: &Harness, run: &InstallRun, run_dir: &Path) -> R
     ensure!(has(&mut sys, "", "micro")? && !has(&mut sys, "", "jq")?, "root {first} should have micro and not jq");
 
     // 3. A hand change in the previous system.
-    sys.sh("recab copy --discard-changes 2>&1")?;
-    sys.sh("recab boot-other 2>&1")?;
+    sys.ok("recab copy --discard-changes 2>&1", Budget::Stage)?;
+    sys.ok("recab boot-other 2>&1", Budget::Stage)?;
     let mut sys = restart(&mut machine, sys, second)?;
     let record = sys.json(&format!("cat {OTHER_JSON}"))?;
     ensure!(record["holds"] == "previous", "root {first} should be recorded as the previous system: {record}");
@@ -246,7 +246,7 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
     network(sys.console()?)?;
     let path = program(&mut sys, "0.1")?;
     install(&mut sys, &path)?;
-    sys.sh("recab boot-other 2>&1")?;
+    sys.ok("recab boot-other 2>&1", Budget::Stage)?;
     let mut sys = restart(&mut machine, sys, first)?;
 
     // Booted: first. After the copy both are the base, each with the program.
@@ -257,7 +257,7 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
     install(&mut sys, "jq")?;
     write(&mut sys, &format!("{mount}/usr/share/ab-clash"), "of the second root")?;
     write(&mut sys, &format!("{mount}{PROGRAM_FILE}"), "changed by hand")?;
-    sys.sh("recab boot-other 2>&1")?;
+    sys.ok("recab boot-other 2>&1", Budget::Stage)?;
     let mut sys = restart(&mut machine, sys, second)?;
 
     // Booted: second, which has jq, ab-clash and the program's file of its
@@ -295,7 +295,7 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
     write(&mut sys, &format!("{mount}/usr/share/ab-cut-first"), "of the first root")?;
     write(&mut sys, &format!("{mount}/usr/share/ab-cut-clash"), "of the first root")?;
     // Second, running, has nothing that first lacks.
-    sys.sh("recab boot-other 2>&1")?;
+    sys.ok("recab boot-other 2>&1", Budget::Stage)?;
     let mut sys = restart(&mut machine, sys, first)?;
     for program in ["jq", "micro"] {
         ensure!(has(&mut sys, "", program)?, "after combine and a restart, {program} is missing");
@@ -322,7 +322,7 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
         finished["changed"] == true && finished["notes"].to_string().contains("did not finish"),
         "the second `recab combine` should finish the first: {finished}"
     );
-    sys.sh("recab boot-other 2>&1")?;
+    sys.ok("recab boot-other 2>&1", Budget::Stage)?;
     let mut sys = restart(&mut machine, sys, second)?;
     for program in ["jq", "micro", "rg"] {
         ensure!(has(&mut sys, "", program)?, "after the finished combine and a restart, {program} is missing");
