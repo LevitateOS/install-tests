@@ -6,9 +6,9 @@
 //!
 //! 1. Root A boots as the default: its entries are plain, root B's carry
 //!    `rd.emergency=reboot`, and the start lists cleanly.
-//! 2. Root B's initramfs on the ESP becomes one built for another kernel
-//!    release: the release its `/init` checks is replaced in place by another
-//!    of the same length. `recab boot-other`, restart: B's initramfs stops
+//! 2. Root B's initramfs on the ESP becomes one for another kernel release:
+//!    an archive added to it brings an `/init` that names another one.
+//!    `recab boot-other`, restart: B's initramfs stops
 //!    with "Kernel and initramfs releases differ" and restarts by itself (no
 //!    power cut); the next boot is root A, the default, with nothing picked.
 //! 3. `recab copy` gives B the booted root's boot files again; `recab
@@ -32,72 +32,39 @@ use super::machine_state::{Machine, require_mode};
 use super::{Harness, InstallMode, InstallRun, ScenarioId};
 use crate::budget::Budget;
 
-/// The guest script that patches the initramfs: steps over the uncompressed
-/// early-microcode archive it starts with (an image without one starts with
-/// the gzip stream), walks the gzip-compressed newc archive's headers to
-/// `/init`, replaces the kernel release in it with another of the same length
-/// (so no offset moves) and writes the microcode archive, unchanged, and the
-/// compressed archive back over the file. Arguments: the initramfs, its
-/// release, the other release.
+/// The guest script that makes the initramfs one for another kernel release:
+/// it adds a second archive whose `/init` takes the place of the first one's
+/// and starts the same recinit-boot, naming the other release. The kernel
+/// reads archives one after another, so what the first is compressed with
+/// does not matter; one that is not compressed starts at a multiple of 4.
+/// Arguments: the initramfs, the other release.
 const PATCH_SCRIPT: &str = r#"#!/bin/sh
 INITRD=$1
-RELEASE=$2
-OTHER=$3
+OTHER=$2
 WORK=/run/ab-bad-initrd
 rm -rf "$WORK" && mkdir -p "$WORK" || exit 1
 
-# Read the newc header at offset $off of file $1: name, data, filesize, next.
-entry() {
-    head=$(dd if="$1" bs=1 skip="$off" count=110 2>/dev/null)
-    case "$head" in
-        070701*|070702*) ;;
-        *) echo "no newc header at offset $off of $1"; exit 1 ;;
-    esac
-    filesize=$((0x$(printf '%s' "$head" | cut -c55-62)))
-    namesize=$((0x$(printf '%s' "$head" | cut -c95-102)))
-    name=$(dd if="$1" bs=1 skip=$((off + 110)) count=$((namesize - 1)) 2>/dev/null)
-    data=$(( (off + 110 + namesize + 3) / 4 * 4 ))
-    next=$(( (data + filesize + 3) / 4 * 4 ))
+pad() { while [ $(( $(wc -c < "$1") % 4 )) -ne 0 ]; do printf '\0' >> "$1" || exit 1; done; }
+
+# add NAME MODE FILE: one newc entry at the end of the archive.
+add() {
+    printf '070701%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%s\0' \
+        1 "$2" 0 0 1 0 "$(wc -c < "$3")" 0 0 0 0 $((${#1} + 1)) 0 "$1" >> "$WORK/archive" || exit 1
+    pad "$WORK/archive"
+    cat "$3" >> "$WORK/archive" || exit 1
+    pad "$WORK/archive"
 }
 
-# The microcode archive ends with its trailer; the gzip stream follows at once.
-off=0
-if [ "$(dd if="$INITRD" bs=1 count=6 2>/dev/null | tr -d '\0')" = 070701 ]; then
-    name=
-    while [ "$name" != 'TRAILER!!!' ]; do
-        entry "$INITRD"
-        off=$next
-    done
-fi
-head -c "$off" "$INITRD" > "$WORK/microcode" || exit 1
-tail -c +$((off + 1)) "$INITRD" | gzip -dc > "$WORK/archive" || { echo "$INITRD has no gzip stream at offset $off"; exit 1; }
-
-size=$(wc -c < "$WORK/archive")
-off=0
-while [ "$off" -lt "$size" ]; do
-    entry "$WORK/archive"
-    case "$name" in
-        'TRAILER!!!') echo "the archive has no /init"; exit 1 ;;
-        init|./init)
-            dd if="$WORK/archive" bs=1 skip="$data" count="$filesize" of="$WORK/init" 2>/dev/null || exit 1
-            grep -qF "\"$RELEASE\"" "$WORK/init" || { echo "/init does not check for release $RELEASE"; exit 1; }
-            pattern=$(printf '%s' "$RELEASE" | sed 's/[].[*^$/\\]/\\&/g')
-            sed "s/$pattern/$OTHER/g" "$WORK/init" > "$WORK/init.other" || exit 1
-            grep -qF "\"$OTHER\"" "$WORK/init.other" || { echo "the release in /init was not replaced"; exit 1; }
-            [ "$(wc -c < "$WORK/init.other")" -eq "$filesize" ] || { echo "the patched /init changed its size"; exit 1; }
-            dd if="$WORK/init.other" of="$WORK/archive" bs=1 seek="$data" conv=notrunc 2>/dev/null || exit 1
-            cp "$WORK/microcode" "$WORK/initramfs.img" || exit 1
-            gzip -c "$WORK/archive" >> "$WORK/initramfs.img" || exit 1
-            cat "$WORK/initramfs.img" > "$INITRD" && sync || exit 1
-            rm -rf "$WORK"
-            echo patched
-            exit 0
-            ;;
-    esac
-    off=$next
-done
-echo "the archive ended without a trailer"
-exit 1
+printf '#!/bin/busybox sh\nexport RECINIT_KERNEL_RELEASE="%s"\nexec /usr/sbin/recinit-boot\n' "$OTHER" > "$WORK/init"
+: > "$WORK/empty"
+add init $((0100755)) "$WORK/init"
+add 'TRAILER!!!' 0 "$WORK/empty"
+cat "$INITRD" > "$WORK/initramfs.img" || exit 1
+pad "$WORK/initramfs.img"
+cat "$WORK/archive" >> "$WORK/initramfs.img" || exit 1
+cat "$WORK/initramfs.img" > "$INITRD" && sync || exit 1
+rm -rf "$WORK"
+echo patched
 "#;
 
 /// A release of the same length that differs in its last character.
@@ -133,7 +100,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     put_file(sys.console()?, "/run/ab-bad-initrd.sh", PATCH_SCRIPT, 0o755)?;
     let patched = sys
         .ok(
-            &format!("sh /run/ab-bad-initrd.sh {} {} {} 2>&1", shell_quote(&initrd), shell_quote(&release), shell_quote(&wrong)),
+            &format!("sh /run/ab-bad-initrd.sh {} {} 2>&1", shell_quote(&initrd), shell_quote(&wrong)),
             Budget::Stage,
         )
         .with_context(|| format!("giving root {other}'s initramfs {initrd} the release {wrong}"))?;

@@ -2213,7 +2213,7 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
         ScenarioId::AbBadBootFiles => &[
             "recab wrote the other root's entry without rd.emergency=reboot (entry.rs TRIAL_OPTION, boot.rs copy_slot), or the default root's with it",
             "the installed initramfs's fail() did not reboot on rd.emergency=reboot (recinit init_installed.template)",
-            "the installed initramfs has no /init checking the kernel release, or the archive is not gzip newc",
+            "recinit-boot is missing in the installed initramfs, or the kernel did not read the archive the script added to it",
             "recab started reconciled the trial option although no A/B root is the bootable default (boot.rs reconcile_trial)",
         ],
         ScenarioId::AbHeldBack => &[
