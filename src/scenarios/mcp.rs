@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use distro_contract::profile::InitSystem;
 use recqemu::{Guest, Outcome, shell_quote};
 use serde_json::{Value, json};
 
@@ -54,6 +55,51 @@ pub(super) fn sh(guest: &mut dyn Guest, command: &str) -> Result<String> {
     Ok(run(guest, &format!("`{command}`"), command, Budget::Command)?.trim().to_owned())
 }
 
+// ------------------------------------------------------------------ the system's words
+
+/// What differs between the systems in what a person types and in what stands
+/// under recmcp: systemd with sudo, or AcornOS's OpenRC with doas.
+#[derive(Clone, Copy)]
+pub(super) struct Host(pub InitSystem);
+
+impl Host {
+    pub fn openrc(self) -> bool {
+        self.0 == InitSystem::Openrc
+    }
+
+    /// `command` as a person types it who has to be root for it.
+    pub fn root(self, command: &str) -> String {
+        format!("{} {command}", if self.openrc() { "doas" } else { "sudo" })
+    }
+
+    /// Root's helper, as the rule of a grant allows it.
+    pub fn helper(self) -> String {
+        self.root("-n /usr/bin/recmcp root-helper")
+    }
+
+    /// The command a refused `action` on a service names.
+    pub fn service(self, action: &str, name: &str) -> String {
+        if !self.openrc() {
+            return self.root(&format!("systemctl {action} {name}"));
+        }
+        let name = name.strip_suffix(".service").unwrap_or(name);
+        self.root(&match action {
+            "enable" => format!("rc-update add {name} default"),
+            "disable" => format!("rc-update del {name} default"),
+            _ => format!("rc-service {name} {action}"),
+        })
+    }
+
+    /// On AcornOS no text for a person names what it does not have.
+    pub fn speaks(self, text: &str) -> Result<()> {
+        ensure!(
+            !self.openrc() || !(text.contains("sudo") || text.contains("systemctl")),
+            "a text of AcornOS names sudo or systemctl: {text}"
+        );
+        Ok(())
+    }
+}
+
 // ------------------------------------------------------------------ the person
 
 /// An account of the system, and what its owner knows.
@@ -73,10 +119,11 @@ impl Person {
         sh(
             guest,
             &format!(
-                "useradd -m -s /bin/bash {} {} && printf '%s\\n' {} | chpasswd 2>&1",
-                if admin { "-G wheel" } else { "" },
-                self.name,
-                shell_quote(&format!("{}:{}", self.name, self.password))
+                "if command -v useradd >/dev/null 2>&1; then useradd -m -s /bin/bash {group} {name}; else adduser -D -s /bin/bash {name}{wheel}; fi && printf '%s\\n' {secret} | chpasswd 2>&1",
+                group = if admin { "-G wheel" } else { "" },
+                name = self.name,
+                wheel = if admin { format!(" && addgroup {} wheel", self.name) } else { String::new() },
+                secret = shell_quote(&format!("{}:{}", self.name, self.password))
             ),
         )
         .with_context(|| format!("making the account {}", self.name))?;
@@ -102,8 +149,30 @@ impl Person {
         Ok(output.trim().to_owned())
     }
 
-    /// Type a `sudo …` command, word for word, and the password it asks for.
+    /// Type a `doas …` command and the password it asks for. doas reads it from
+    /// a terminal only and drops what was typed before it asked.
+    fn doas(&self, guest: &mut dyn Guest, command: &str) -> Result<(i32, String)> {
+        const DIR: &str = "/run/mcp-doas";
+        let typed = shell_quote(&format!("{}; echo $? > {DIR}/rc", self.line(&format!("{command} 2>&1"))));
+        let script = format!(
+            "d={DIR}; rm -rf $d; mkdir -m 700 $d; : > $d/out\n\
+             {{ i=0; while [ $i -lt 600 ] && [ ! -e $d/rc ] && ! grep -q 'password:' $d/out; do sleep 0.1; i=$((i+1)); done\n\
+             [ -e $d/rc ] || {{ sleep 0.5; printf '%s\\n' {password}; }}\n\
+             i=0; while [ $i -lt 600 ] && [ ! -e $d/rc ]; do sleep 0.1; i=$((i+1)); done; }} | script -qc {typed} /dev/null > $d/out 2>&1\n\
+             cat $d/out; r=$(cat $d/rc); rm -rf $d; exit ${{r:-1}}\n",
+            password = shell_quote(&self.password)
+        );
+        write_file(guest, &script, "/run/mcp-doas.sh")?;
+        let (status, said) = code(guest, "sh /run/mcp-doas.sh", Budget::Evidence)?;
+        Ok((status, said.replace('\r', "")))
+    }
+
+    /// Type a `sudo …` or `doas …` command, word for word, and the password it
+    /// asks for.
     pub fn sudo(&self, guest: &mut dyn Guest, command: &str) -> Result<(i32, String)> {
+        if command.starts_with("doas ") {
+            return self.doas(guest, command);
+        }
         let rest = command.strip_prefix("sudo ").with_context(|| format!("`{command}` is no sudo command"))?;
         let line = self.line(&format!("sudo -k; sudo -S -p '' {rest} 2>&1"));
         code(guest, &format!("printf '%s\\n' {} | {line}", shell_quote(&self.password)), Budget::Evidence)
@@ -142,13 +211,19 @@ impl Person {
     }
 }
 
-/// The one `sudo …` command between backticks in an answer.
+/// The one `sudo …` or `doas …` command between backticks in an answer.
 pub(super) fn named_command(answer: &str) -> Result<String> {
-    let mut named: Vec<&str> = answer.split('`').skip(1).step_by(2).filter(|each| each.starts_with("sudo ")).collect();
+    let mut named: Vec<&str> =
+        answer.split('`').skip(1).step_by(2).filter(|each| each.starts_with("sudo ") || each.starts_with("doas ")).collect();
     named.sort_unstable();
     named.dedup();
     match named[..] {
-        [one] => Ok(one.to_owned()),
+        [one] => {
+            if one.starts_with("doas ") {
+                Host(InitSystem::Openrc).speaks(answer)?;
+            }
+            Ok(one.to_owned())
+        }
         _ => bail!("the answer must name exactly one command for the person, it names {}: {answer}", named.len()),
     }
 }
@@ -172,6 +247,12 @@ if [ -d /run/systemd/system ]; then
         part $unit systemctl --no-pager show -p LoadState,ActiveState,MainPID,UnitFileState,InvocationID $unit.service
     done
     echo "== enabled"; systemctl list-unit-files --state=enabled --no-legend --no-pager
+fi
+if [ -d /run/openrc ]; then
+    echo "== services"; ls /run/openrc/started /run/openrc/inactive /run/openrc/failed 2>&1
+    for name in sshd firewalld chronyd; do [ -f /run/$name.pid ] && part $name-pid cat /run/$name.pid; done
+    echo "== enabled"; ls /etc/runlevels/* 2>&1
+    echo "== doas"; ls -l /etc/doas.d 2>&1; sha256sum /etc/doas.conf /etc/doas.d/* /etc/init.d/* /etc/conf.d/* 2>&1
 fi
 if command -v firewall-cmd >/dev/null 2>&1; then
     part firewall firewall-cmd --list-all
@@ -473,6 +554,25 @@ impl Mcp {
         ids.into_iter().map(|id| read_answer(&self.result(guest, id, CALL)?)).collect()
     }
 
+    /// The words of a call's answer, refused or not.
+    pub fn words(&mut self, guest: &mut dyn Guest, tool: &str, arguments: Value) -> Result<String> {
+        let result = self.request(guest, "tools/call", json!({ "name": tool, "arguments": arguments }))?;
+        let words: Vec<&str> = result["content"].as_array().into_iter().flatten().filter_map(|each| each["text"].as_str()).collect();
+        Ok(words.join("\n"))
+    }
+
+    /// A call that is done, after the person's yes where it asks for one.
+    pub fn consented(&mut self, guest: &mut dyn Guest, tool: &str, arguments: Value) -> Result<Value> {
+        let answer = match self.call(guest, tool, &arguments)? {
+            Answer::Asked(asked) => self.choose(guest, tool, &arguments, &asked, true)?,
+            other => other,
+        };
+        match answer {
+            Answer::Done(answer) => Ok(answer),
+            other => bail!("`{tool}` with {arguments} was not done: {other:?}"),
+        }
+    }
+
     pub fn call(&mut self, guest: &mut dyn Guest, tool: &str, arguments: &Value) -> Result<Answer> {
         read_answer(&self.request(guest, "tools/call", json!({ "name": tool, "arguments": arguments }))?)
             .with_context(|| format!("calling `{tool}` with {arguments}"))
@@ -716,9 +816,12 @@ pub(super) fn system_is_true(guest: &mut dyn Guest, mcp: &mut Mcp, level: &str) 
 }
 
 /// The journal of recmcp for this start (0) or the one before (-1) has a line
-/// with each of `wanted`.
+/// with each of `wanted`. Without a journal, recmcp's own log has them, which
+/// keeps every start.
 pub(super) fn journal_has(guest: &mut dyn Guest, boot: i32, wanted: &[&str]) -> Result<()> {
-    let command = format!("journalctl -b {boot} -t recmcp -o cat --no-pager");
+    let command = format!(
+        "if command -v journalctl >/dev/null 2>&1; then journalctl -b {boot} -t recmcp -o cat --no-pager; else cat /var/log/recmcp.log; fi"
+    );
     let lines = run(guest, "reading recmcp's lines in the journal", &command, Budget::Evidence)?;
     for each in wanted {
         ensure!(lines.lines().any(|line| line.contains(each)), "`{command}` has no line with '{each}':\n{lines}");

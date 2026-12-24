@@ -9,7 +9,8 @@
 //!    `recipe --system install jq` started next takes recab's lock and then
 //!    waits on its change lock: the run stays in the middle for as long as
 //!    the scenario wants. The lock file's holder line names it.
-//! 2. `recab copy` started then prints the waiting line naming
+//! 2. `recab copy --discard-changes` started then (what Recipe installs is a
+//!    change of the other root, which a plain copy keeps) prints the waiting line naming
 //!    `recipe --system install jq` and does not finish while Recipe runs.
 //! 3. The change lock is let go: Recipe installs into the other root and
 //!    ends, then copy runs. Both exit 0, and `recab compare` finds the other
@@ -151,7 +152,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
 
     // 2. recab copy waits, naming Recipe.
     sys.sh(&format!(
-        "setsid sh -c \"recab copy > {COPY_LOG} 2>&1; echo \\$? > {COPY_RC}\" </dev/null >/dev/null 2>&1 &"
+        "setsid sh -c \"recab copy --discard-changes > {COPY_LOG} 2>&1; echo \\$? > {COPY_RC}\" </dev/null >/dev/null 2>&1 &"
     ))?;
     if !wait_for(&mut sys, &format!("grep -q 'recab: waiting for' {COPY_LOG}"), 60, Budget::Command)? {
         let log = sys.probe(&format!("cat {COPY_LOG} {COPY_RC}"))?;
@@ -266,7 +267,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
         .with_context(|| format!("{RECAB_LOCK} was not free at once after the Recipe build ended"))?;
     // The next copy takes the lock at once: no waiting line, and it finishes.
     sys.sh(&format!(
-        "setsid sh -c \"recab copy > {LINGER_COPY_LOG} 2>&1; echo \\$? > {LINGER_COPY_RC}\" </dev/null >/dev/null 2>&1 &"
+        "setsid sh -c \"recab copy --discard-changes > {LINGER_COPY_LOG} 2>&1; echo \\$? > {LINGER_COPY_RC}\" </dev/null >/dev/null 2>&1 &"
     ))?;
     sys.sh("sleep 5")?;
     if !wait_for(&mut sys, &format!("[ -e {LINGER_COPY_RC} ] || grep -q . {LINGER_COPY_LOG}"), 60, Budget::Command)? {

@@ -1,6 +1,7 @@
 //! other-root-guard (docs/production-readiness-designs/01-per-machine-state.md,
 //! "Verification" (the other-root steps) and sections 7 and 8): recab never
-//! overwrites a hand-changed other root without `--discard-changes`.
+//! overwrites changes of the other root, made by hand or by Recipe, without
+//! `--discard-changes`.
 //!
 //! Inputs: an A/B install and the newest local release build. The build is
 //! served from the host with its serial set to the booted root's (so recab
@@ -17,7 +18,8 @@
 //!    `--discard-changes` copies.
 //! 4. A hand edit, then `recipe --system install jq`: the install works, and
 //!    `recab copy` still refuses. `--discard-changes`; then
-//!    `recipe --system install micro` alone: `recab copy` copies.
+//!    `recipe --system install micro` alone: `recab copy` refuses too, naming
+//!    micro, until `--discard-changes`.
 //! 5. `recab --json update` with nothing newer: one `done` line with
 //!    `up_to_date: true`, exit 0, and `other.json`'s fingerprint and time are
 //!    unchanged. `--reinstall` applies the release (`other.json` holds
@@ -45,9 +47,9 @@ use super::release_1_0::booted_serial;
 use super::{Harness, InstallMode, InstallRun, ScenarioId};
 use crate::budget::Budget;
 
-/// The start of recab's refusal of a hand-changed other root.
+/// The start of recab's refusal to copy over changes of root `slot`.
 fn refusal(slot: Slot) -> String {
-    format!("Root {slot} was changed after recab or Recipe last wrote it (recorded ")
+    format!("Root {slot} has changes that root {} does not have, and a copy would remove them:", slot.other())
 }
 
 /// `recab copy` (with `flags`) must refuse with exit 21 and the refusal text.
@@ -158,8 +160,12 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     expect_refusal(&mut sys, other, "", "after a hand edit and then a Recipe system install")?;
     copy(&mut sys, "--discard-changes")?;
     sys.ok("recipe --system install micro 2>&1", Budget::Stage)?;
-    copy(&mut sys, "")
-        .context("recab copy after a Recipe system install alone must not refuse")?;
+    let (code, output) = sys.code("recab copy 2>&1", Budget::Stage)?;
+    ensure!(
+        code == 21 && output.contains(&refusal(other)) && output.contains("micro"),
+        "after a Recipe system install alone, `recab copy` must refuse with exit 21 and name micro; it exited {code}:\n{output}"
+    );
+    copy(&mut sys, "--discard-changes")?;
 
     // 5. Nothing newer; --reinstall.
     manifest["serial"] = json!(booted_serial(sys.console()?)?);
@@ -228,7 +234,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     sys.poweroff()?;
 
     Ok(format!(
-        "{} boots: recab copy refused a hand-changed root {other} (a new file, an edit hidden by touch -r, an edit followed by a Recipe install) with exit 21 and copied with --discard-changes; Recipe alone did not trigger it; recab update with nothing newer exited 0 and left the record; --reinstall applied; a file in place of proc was refused without mkfs, then recreated; --fresh recreated; a killed copy and a killed update left no entry of root {other}, and the next copy restored both; root {booted} restarted with /var clean",
+        "{} boots: recab copy refused a hand-changed root {other} (a new file, an edit hidden by touch -r, an edit followed by a Recipe install) and one a Recipe install alone had changed with exit 21 and copied with --discard-changes; recab update with nothing newer exited 0 and left the record; --reinstall applied; a file in place of proc was refused without mkfs, then recreated; --fresh recreated; a killed copy and a killed update left no entry of root {other}, and the next copy restored both; root {booted} restarted with /var clean",
         machine.boots
     ))
 }

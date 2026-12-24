@@ -234,6 +234,15 @@ pub(super) fn run(h: &Harness, install: Option<&InstallRun>, iso: &Path, run_dir
         );
         Ok(())
     };
+    // The 1.0 tools left no record of a copy, so recab cannot tell which root
+    // made which difference: the first copy must be told to drop them.
+    super::uefi::wait_default(sys.console()?)?;
+    let (code, output) = sys.code("recab copy 2>&1", Budget::Stage)?;
+    ensure!(
+        code == 21 && output.contains("no record of the last copy"),
+        "after the 1.0 update, `recab copy` must refuse with exit 21 for want of a record; it exited {code}:\n{output}"
+    );
+    sys.ok("recab copy --discard-changes 2>&1", Budget::Stage)?;
     let (mut sys, evidence) = machine_state::body(&mut machine, sys, &settings, &mut on_other, retired_paths(init))?;
 
     // 5. The groups the 1.0 Recipe left.

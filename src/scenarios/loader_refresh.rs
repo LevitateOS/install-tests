@@ -10,7 +10,7 @@
 //!   build's loader in `EFI/<ID>/`, 1.0's as its `.previous`, the main and
 //!   previous firmware entries first and in that order, `EFI/systemd/` gone,
 //!   `EFI/BOOT/BOOTX64.EFI` the new loader. Then the older loader must not
-//!   come back: on A/B by `recab boot-other` into the 1.0 root; on mutable
+//!   come back: on A/B by `recab boot-other --older` into the 1.0 root; on mutable
 //!   (one root) by `recboot refresh` with 1.0's loader put into the root.
 //! - loader-refresh-same-version (4): the served base carries 1.0's own
 //!   systemd-boot. The loader is in `EFI/<ID>/`, every firmware entry names a
@@ -252,7 +252,8 @@ fn not_downgraded(
         InstallMode::Ab => {
             let console = vm.console()?;
             let other = recab_status(console)?["other"].clone();
-            console_ok(console, "recab boot-other")?;
+            // The 1.0 root lacks what the update brought, so it is asked for.
+            console_ok(console, "recab boot-other --older")?;
             vm.shutdown_from_guest("reboot")?;
             drop(vm);
             let mut vm = disk.boot()?;
