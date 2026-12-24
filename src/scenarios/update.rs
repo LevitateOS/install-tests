@@ -31,7 +31,9 @@
 //! 4. The daily notice (the OpenRC periodic job with its random wait cut short, or the systemd
 //!    service) writes `available.json` naming this build.
 //! 5. The update itself: `recab update --json` on A/B, `recupdate apply --json` on mutable, the
-//!    old system's own programs; what they print goes to `update.log`. Then a reboot.
+//!    old system's own programs; what they print goes to `update.log`. Then a reboot. From
+//!    LevitateOS 1.2 (serial 4) on mutable, a first run that ends for lack of disk space
+//!    (`update-first.log`) is followed by the second one it asks for.
 //! 6. From serial 1 the update has a second step (`super::finish_update`): the published 1.0's
 //!    Recipe wrote the new base alone. The system boots the new base; every set-user-ID and
 //!    set-group-ID file has its bit (the 1.0 Recipe loses them, and the new initramfs has them
@@ -668,7 +670,27 @@ fn update_from(
             InstallMode::Mutable => format!("env {env} recupdate apply --json 2>&1"),
         };
         eprintln!("    -> Update {}-{} to serial {} ({update})", from.os, from.serial, to.serial);
-        let (code, output) = run_code(console, &update, Budget::Setup)?;
+        let (mut code, mut output) = run_code(console, &update, Budget::Setup)?;
+        // The Recipe of the published LevitateOS 1.2 (serial 4) keeps one copy of desktop-libs
+        // per group it updates until all are written, which does not fit on this 40 GB disk. A
+        // published release cannot be changed: its first run ends after the new base is written
+        // and says to run the command again, and that run has the new base's Recipe, which
+        // keeps one copy. Only that failure, of that release, gets the second run it asks for.
+        let no_space = output.contains("No space left on device") || output.contains("free on /, and");
+        if code != 0
+            && from.os == "levitateos"
+            && from.serial == 4
+            && mode == InstallMode::Mutable
+            && no_space
+            && output.contains("Running the same command again finishes the update")
+        {
+            fs::write(dir.join("update-first.log"), &output)?;
+            eprintln!(
+                "    -> {}-{}'s own Recipe ran out of disk space after writing the new base (exit {code}, update-first.log); running the same command again, now with the new Recipe",
+                from.os, from.serial
+            );
+            (code, output) = run_code(console, &update, Budget::Setup)?;
+        }
         fs::write(dir.join("update.log"), &output)?;
         ensure!(code == 0, "ran `{update}`; it exited {code}. It printed:\n{output}");
         other = (mode == InstallMode::Ab).then(|| recab_status(console)).transpose()?.map(|s| s["other"].clone());
