@@ -653,7 +653,7 @@ fn the_log(guest: &mut dyn Guest, mcp: &mut Mcp, me: &Person, other: &Person, co
     );
     theirs.close(guest)?;
 
-    journal_has(guest, 0, &["grant given, level change", "grant taken back", "refused", "services.do"])?;
+    journal_has(guest, 0, &["grant given, level change", "grant taken back", "refused for lack of a grant", "services.do begins"])?;
     sh(guest, &format!("test \"$(stat -c %U {RECORD})\" = root"))?;
     for who in [me, other] {
         let (ended, said) = who.code(guest, &format!("echo mcptest >> {RECORD}"), Budget::Command)?;

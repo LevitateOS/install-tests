@@ -17,7 +17,9 @@
 //! On AcornOS the events come from OpenRC's state and recab's file. OpenRC does
 //! not say when a service failed, so `service_failed` has no cursor there and
 //! step 3 is different: with the stream still open, the program of the second
-//! service is killed. The first one fails to start. A line
+//! service is killed. The first one fails to start while `openrc default` runs:
+//! OpenRC marks no failed start by hand, which gives no event, and forgets the
+//! mark when that run ends. A line
 //! forged into the log gives no event, and the file of the fall back is there
 //! after the restart for the ordinary account to read.
 //!
@@ -161,12 +163,24 @@ fn services_fail(guest: &mut dyn Guest, me: &Person, command: &str, log: &Path, 
         me.ok(guest, "logger -t openrc -p daemon.err 'ERROR: mcptest-forged failed to start'", Budget::Command)?;
         nothing_more(guest, &mut mcp, stream, "after a forged log line")?;
     }
-    fail(guest, "mcptest-one", host)?;
+    if host.openrc() {
+        fail_by_hand(guest, "mcptest-one")?;
+        nothing_more(guest, &mut mcp, stream, "after a start by hand that failed")?;
+        sh(guest, "rc-update add mcptest-one default >/dev/null && { openrc default >/dev/null 2>&1; true; }")?;
+    } else {
+        fail(guest, "mcptest-one")?;
+    }
     let told = next_event(guest, &mut mcp, stream, SOON)?.context("service_failed did not arrive")?;
     is_about(&told, "mcptest-one", "start-failed", host)?;
+    if host.openrc() {
+        sh(guest, "rc-update del mcptest-one default >/dev/null")?;
+    }
     nothing_more(guest, &mut mcp, stream, "after the one service that failed")?;
-    let said = mcp.plain(guest, "system", json!({}))?["attention"].to_string();
-    ensure!(said.contains("mcptest-one"), "`system` does not name the service that failed: {said}");
+    // AcornOS with two roots does not keep that this one did not start.
+    if !host.openrc() {
+        let said = mcp.plain(guest, "system", json!({}))?["attention"].to_string();
+        ensure!(said.contains("mcptest-one"), "`system` does not name the service that failed: {said}");
+    }
     if host.openrc() {
         kill_program(guest, "mcptest-two")?;
         let told = next_event(guest, &mut mcp, stream, WITHIN_A_MINUTE)?.context("service_failed did not arrive for the killed program")?;
@@ -179,7 +193,7 @@ fn services_fail(guest: &mut dyn Guest, me: &Person, command: &str, log: &Path, 
     }
     mcp.close(guest)?;
 
-    fail(guest, "mcptest-two", host)?;
+    fail(guest, "mcptest-two")?;
     let mut mcp = Mcp::open(guest, me, command, log)?;
     let (stream, _) = open_stream(guest, &mut mcp, "service_failed", Some(&cursor(&told)?))?;
     let told = next_event(guest, &mut mcp, stream, SOON)?.context("the service that failed while nobody listened did not arrive")?;
@@ -202,14 +216,16 @@ fn kill_program(guest: &mut dyn Guest, name: &str) -> Result<()> {
     wait_for(guest, "OpenRC seeing the program gone", &format!("rc-status --crashed 2>/dev/null | grep -qw {name}"), 30)
 }
 
-/// A service of this start alone, which fails. The init system must say so.
-fn fail(guest: &mut dyn Guest, name: &str, host: Host) -> Result<()> {
-    if host.openrc() {
-        let file = format!("/etc/init.d/{name}");
-        write_file(guest, "#!/sbin/openrc-run\nstart() {\n\treturn 1\n}\n", &file)?;
-        sh(guest, &format!("chmod 755 {file} && ! rc-service {name} start >/dev/null 2>&1 && test -e /run/openrc/failed/{name}"))?;
-        return Ok(());
-    }
+/// A service of OpenRC that does not start, started by hand.
+fn fail_by_hand(guest: &mut dyn Guest, name: &str) -> Result<()> {
+    let file = format!("/etc/init.d/{name}");
+    write_file(guest, "#!/sbin/openrc-run\nstart() {\n\treturn 1\n}\n", &file)?;
+    sh(guest, &format!("chmod 755 {file} && ! rc-service {name} start >/dev/null 2>&1"))?;
+    Ok(())
+}
+
+/// A service of this start alone, which fails. systemd must say so.
+fn fail(guest: &mut dyn Guest, name: &str) -> Result<()> {
     let file = format!("/run/systemd/system/{name}.service");
     sh(
         guest,

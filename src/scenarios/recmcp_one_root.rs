@@ -3,7 +3,8 @@
 //!
 //! On AcornOS the commands are doas's and OpenRC's, and recmcp's own log
 //! stands for the journal. There a service is also stopped and started, and one
-//! that starts with the computer and is stopped is listed as such.
+//! that starts with the computer and is stopped is listed as such, and one that
+//! does not start is answered with the error.
 //!
 //! On a mutable base install (a disposable overlay, kept for both boots), with
 //! an account in `wheel` made for the test:
@@ -30,6 +31,7 @@ use super::machine_state::{Machine, require_mode};
 use super::mcp::{Host, Mcp, Person, RECIPE_LOCK, Writer, code, journal_has, masked, named_command, picture, sh, shipped_command, system_is_true, unchanged, wait_for};
 use super::{Harness, InstallMode, InstallRun, ScenarioId, guest_shell};
 use crate::budget::Budget;
+use crate::guest::write_file;
 
 const PASSWORD: &str = "morning-test-only";
 /// What the agent installs, and what the person installs meanwhile.
@@ -121,6 +123,14 @@ fn services_change(guest: &mut dyn Guest, mcp: &mut Mcp) -> Result<()> {
     );
     mcp.yes(guest, "service", json!({ "action": "start", "name": "chronyd" }), "chronyd")?;
     sh(guest, "rc-service chronyd status")?;
+
+    // One that does not start: the tool answers with the error.
+    const BROKEN: &str = "/etc/init.d/mcptest-broken";
+    write_file(guest, "#!/sbin/openrc-run\nstart() {\n\treturn 1\n}\n", BROKEN)?;
+    sh(guest, &format!("chmod 755 {BROKEN}"))?;
+    mcp.refused_after_yes(guest, "service", json!({ "action": "start", "name": "mcptest-broken" }))?;
+    journal_has(guest, 0, &["services.do begins", "services.do went wrong"])?;
+    sh(guest, &format!("rm {BROKEN} && rc-update -u >/dev/null 2>&1"))?;
     Ok(())
 }
 
