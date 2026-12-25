@@ -2219,7 +2219,6 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
         ScenarioId::AbHeldBack => &[
             "recab started made the root the default although a service failed that did not fail on the default root (ab.rs started, proven.rs new_failures)",
             "no /var/lib/recab/last-good.json from the default root's start: the baseline was never written",
-            "copy, update or Recipe's other-check did not call require_proven (proven.rs)",
             "recab keep wrote the baseline while startup still ran, or started dropped kept",
             "the guest has no route to the internet for the Recipe install (its default gateway, DNS)",
         ],
@@ -2259,16 +2258,17 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "the guest has no route to the internet for the Recipe install (its default gateway, DNS)",
         ],
         ScenarioId::AbOlderRoot => &[
-            "`recab copy-when days 30` did not stop Recipe from copying the running system over the older root before the install (recab other-prepare)",
-            "boot-other picked the older root without --older, or copy removed a change without --discard-changes (tools/recab src/guard.rs)",
-            "a dropped change came back: Recipe did not forget what recab's base records as discarded_before (tools/recipe system_route.rs)",
+            "something copied the running system over the older root before Recipe's install into it",
+            "boot-other picked the older root without --older (tools/recab src/ab.rs require_not_older)",
+            "recab copy did not put the other root's own program back (tools/recab src/copy.rs)",
+            "a change dropped with --fresh came back: a leftover in /var/lib/recab/combine, or Recipe wrote it again",
             "the guest has no route to the internet for the Recipe installs (its default gateway, DNS)",
         ],
         ScenarioId::AbCombine => &[
-            "recab combine did not compare both roots with the base, or merged a clash without --take (tools/recab src/combine.rs)",
-            "a program's file changed by hand did not make its update in the other root a clash, or the answer did not put the update back (tools/recab src/combine.rs in_the_way)",
+            "recab copy did not compare both roots with the base, or merged a clash without --take (tools/recab src/copy.rs)",
+            "a program's file changed by hand did not make its update in the other root a clash, or the answer did not put the update back (tools/recab src/copy.rs in_the_way)",
             "recipe replay did not wait on the change lock, so the kill did not land in it",
-            "the second recab combine did not finish from the saved plan in /var/lib/recab/combine",
+            "the second recab copy did not finish from the saved plan in /var/lib/recab/combine",
             "the guest has no route to the internet for the Recipe installs (its default gateway, DNS)",
         ],
         ScenarioId::FirmwareEntryPrepopulated => &[
@@ -2305,7 +2305,7 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "the new recab's fstab::for_slot did not rewrite the /boot line on the second A/B update",
         ],
         ScenarioId::OtherRootGuard => &[
-            "recab copy or update planned or recreated before the hand-change guard",
+            "recab copy or update did not put back what the other root had of its own (tools/recab src/copy.rs)",
             "Recipe did not call recab other-check and other-written around its writes",
             "recab update did not compare the channel's serial before step 1",
             "the guest has no route to the internet for the Recipe installs (its default gateway, DNS)",

@@ -1,38 +1,33 @@
-//! other-root-guard (docs/production-readiness-designs/01-per-machine-state.md,
-//! "Verification" (the other-root steps) and sections 7 and 8): recab never
-//! overwrites changes of the other root, made by hand or by Recipe, without
-//! `--discard-changes`.
+//! other-root-guard (tools/recab/REQUIREMENTS.md, REQ-5, REQ-7 and REQ-11): recab
+//! keeps the changes of the other root, made by hand or by Recipe, in every copy
+//! and update, and drops them only with `--fresh`.
 //!
 //! Inputs: an A/B install and the newest local release build. The build is
 //! served from the host with its serial set to the booted root's (so recab
 //! finds nothing newer), signed with a throwaway key the guest alone trusts.
-//! The Recipe installs reach the internet (jq and micro from GitHub).
+//! The Recipe installs reach the internet (jq from GitHub).
 //!
 //! On root A:
 //!
 //! 1. `recab copy` writes `/var/lib/recab/other.json` (`holds: copy`).
-//! 2. A file written by hand into `/run/recab/other`: `recab copy` refuses
-//!    with exit 21 and the refusal text; `--discard-changes` copies.
+//! 2. A file written by hand into `/run/recab/other`: `recab copy` keeps it,
+//!    `recab copy --fresh` drops it.
 //! 3. A shipped file of the other root changed in place with the same size
-//!    and its old mtime put back (`touch -r`): `recab copy` still refuses.
-//!    `--discard-changes` copies.
-//! 4. A hand edit, then `recipe --system install jq`: the install works, and
-//!    `recab copy` still refuses. `--discard-changes`; then
-//!    `recipe --system install micro` alone: `recab copy` refuses too, naming
-//!    micro, until `--discard-changes`.
+//!    and its old mtime put back (`touch -r`): `recab copy` still finds and
+//!    keeps it. `--fresh` drops it.
+//! 4. A hand edit, then `recipe --system install jq`: `recab copy` keeps both.
 //! 5. `recab --json update` with nothing newer: one `done` line with
 //!    `up_to_date: true`, exit 0, and `other.json`'s fingerprint and time are
 //!    unchanged. `--reinstall` applies the release (`other.json` holds
-//!    `update`).
-//! 6. A hand edit plus a file where the mount-point folder `proc` should be:
-//!    `recab copy` refuses (exit 21), the other root's filesystem UUID is
-//!    unchanged (no mkfs) and the file is still there. `recab copy
-//!    --discard-changes` recreates the filesystem (`recreated: true`) and
-//!    `proc` is a folder again. `recab copy --fresh` recreates it too.
+//!    `update`), and the updated root still has jq and the hand edit.
+//! 6. A file where the mount-point folder `proc` should be, beside the hand
+//!    edit: `recab copy` recreates the filesystem (`recreated: true`), `proc` is
+//!    a folder again and the hand edit is there. `recab copy --fresh` recreates
+//!    it too, without the hand edit and jq.
 //! 7. A copy and an update killed with SIGKILL (the process group, children
 //!    included) once the other root's entries are gone and writing has begun:
 //!    afterwards `loader/entries` holds neither entry of the other root.
-//!    `recab copy --discard-changes` then makes it whole, with both entries.
+//!    `recab copy` then makes it whole, with both entries.
 //! 8. A restart boots root A (the shutdown check runs at each boot).
 
 use anyhow::{Context, Result, bail, ensure};
@@ -47,21 +42,16 @@ use super::release_1_0::booted_serial;
 use super::{Harness, InstallMode, InstallRun, ScenarioId};
 use crate::budget::Budget;
 
-/// The start of recab's refusal to copy over changes of root `slot`.
-fn refusal(slot: Slot) -> String {
-    format!("Root {slot} has changes that root {} does not have, and a copy would remove them:", slot.other())
-}
+/// The hand edit in the other root, as recab names it.
+const HAND: &str = "file:/usr/share/ms-hand-edit";
 
-/// `recab copy` (with `flags`) must refuse with exit 21 and the refusal text.
-fn expect_refusal(sys: &mut Sys, other: Slot, flags: &str, why: &str) -> Result<()> {
-    let command = format!("recab copy {flags} 2>&1");
-    let (code, output) = sys.code(&command, Budget::Stage)?;
-    ensure!(
-        code == 21 && output.contains(&refusal(other)),
-        "{why}: `{command}` must refuse with exit 21 and '{}…'; it exited {code}:\n{output}",
-        refusal(other)
-    );
-    Ok(())
+/// `recab copy` must put back exactly `ids`.
+fn expect_kept(sys: &mut Sys, ids: &[&str], why: &str) -> Result<Value> {
+    let copied = copy(sys, "")?;
+    let mut kept: Vec<&str> = copied["put_back"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    kept.sort_unstable();
+    ensure!(kept == ids, "{why}: `recab copy` must put back {ids:?}: {copied}");
+    Ok(copied)
 }
 
 /// `recab --json copy` (with `flags`), which must succeed: its result.
@@ -138,10 +128,10 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
 
     // 2. A file written by hand.
     sys.sh(&format!("printf 'by hand\\n' > {hand} && sync"))?;
-    expect_refusal(&mut sys, other, "", "after a hand-written file in the other root")?;
-    copy(&mut sys, "--discard-changes")?;
-    sys.sh(&format!("test ! -e {hand}"))
-        .context("recab copy --discard-changes left the hand-written file")?;
+    expect_kept(&mut sys, &[HAND], "after a hand-written file in the other root")?;
+    sys.sh(&format!("test -f {hand}")).context("recab copy lost the hand-written file")?;
+    copy(&mut sys, "--fresh")?;
+    sys.sh(&format!("test ! -e {hand}")).context("recab copy --fresh left the hand-written file")?;
 
     // 3. touch -r does not hide an edit.
     let shells = format!("{mount}/etc/shells");
@@ -150,22 +140,16 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     ))?;
     let same = sys.probe(&format!("stat -c '%s %Y' /run/ms-ref {shells} | uniq | wc -l"))?;
     ensure!(same == "1", "the edit of {shells} changed its size or mtime; the check needs both kept");
-    expect_refusal(&mut sys, other, "", "after an edit whose mtime was put back with touch -r")?;
-    copy(&mut sys, "--discard-changes")?;
+    expect_kept(&mut sys, &["file:/etc/shells"], "after an edit whose mtime was put back with touch -r")?;
+    copy(&mut sys, "--fresh")?;
 
-    // 4. Recipe after a hand edit; Recipe alone.
+    // 4. Recipe after a hand edit.
     sys.sh(&format!("printf 'by hand\\n' > {hand} && sync"))?;
     sys.ok("recipe --system install jq 2>&1", Budget::Stage)
         .context("recipe --system install after a hand edit of the other root")?;
-    expect_refusal(&mut sys, other, "", "after a hand edit and then a Recipe system install")?;
-    copy(&mut sys, "--discard-changes")?;
-    sys.ok("recipe --system install micro 2>&1", Budget::Stage)?;
-    let (code, output) = sys.code("recab copy 2>&1", Budget::Stage)?;
-    ensure!(
-        code == 21 && output.contains(&refusal(other)) && output.contains("micro"),
-        "after a Recipe system install alone, `recab copy` must refuse with exit 21 and name micro; it exited {code}:\n{output}"
-    );
-    copy(&mut sys, "--discard-changes")?;
+    expect_kept(&mut sys, &[HAND, "package:jq"], "after a hand edit and then a Recipe system install")?;
+    let own = format!("test -f {hand} && test -e {mount}/usr/lib/recipe/profile/bin/jq");
+    sys.sh(&own).context("recab copy lost jq or the hand-written file")?;
 
     // 5. Nothing newer; --reinstall.
     manifest["serial"] = json!(booted_serial(sys.console()?)?);
@@ -193,35 +177,31 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
         "after recab update --reinstall root {other} is not picked for the next boot"
     );
 
+    sys.sh(&own).context("recab update lost jq or the hand-written file")?;
+
     // 6. A file where a mount-point folder should be.
-    let uuid_cmd = format!("blkid -s UUID -o value $(findmnt -n -o SOURCE {mount})");
-    let uuid = sys.sh(&uuid_cmd)?;
-    ensure!(!uuid.is_empty(), "blkid gives the other root no filesystem UUID");
-    sys.sh(&format!("printf 'by hand\\n' > {hand} && rmdir {mount}/proc && : > {mount}/proc && sync"))?;
-    expect_refusal(&mut sys, other, "", "after a hand edit and a file in place of the mount point proc")?;
-    let still = sys.sh(&uuid_cmd)?;
-    ensure!(still == uuid, "the refused copy made a new filesystem on the other root (UUID {uuid} became {still})");
-    sys.sh(&format!("test -f {mount}/proc"))
-        .context("the refused copy changed the other root")?;
-    let copied = copy(&mut sys, "--discard-changes")?;
+    sys.sh(&format!("rmdir {mount}/proc && : > {mount}/proc && sync"))?;
+    let copied = copy(&mut sys, "")?;
     ensure!(
         copied["recreated"] == true,
-        "with a file in place of proc, recab copy --discard-changes did not recreate the other root: {copied}"
+        "with a file in place of proc, recab copy did not recreate the other root: {copied}"
     );
-    sys.sh(&format!("test -d {mount}/proc"))
-        .context("after the recreated copy, proc is not a folder")?;
+    sys.sh(&format!("test -d {mount}/proc && {own}"))
+        .context("after the recreated copy, proc is not a folder, or jq or the hand-written file is gone")?;
     let fresh = copy(&mut sys, "--fresh")?;
     ensure!(fresh["recreated"] == true, "recab copy --fresh did not make a new filesystem: {fresh}");
 
+    sys.sh(&format!("! {{ {own}; }}")).context("recab copy --fresh kept the other root's own changes")?;
+
     // 7. Interrupted copy and update.
-    interrupt(&mut sys, &os_id, other, "recab copy --fresh --discard-changes")?;
+    interrupt(&mut sys, &os_id, other, "recab copy --fresh")?;
     let left = other_entries(&mut sys, &os_id, other)?;
     ensure!(left.is_empty(), "after recab copy was killed mid-write, the ESP still holds entries of root {other}:\n{left}");
-    interrupt(&mut sys, &os_id, other, &format!("env {env} recab update --reinstall --discard-changes"))?;
+    interrupt(&mut sys, &os_id, other, &format!("env {env} recab update --reinstall"))?;
     let left = other_entries(&mut sys, &os_id, other)?;
     ensure!(left.is_empty(), "after recab update was killed mid-write, the ESP still holds entries of root {other}:\n{left}");
     drop(channel);
-    copy(&mut sys, "--discard-changes")
+    copy(&mut sys, "")
         .context("recab copy after the interrupted runs")?;
     let back = other_entries(&mut sys, &os_id, other)?;
     ensure!(back.lines().count() == 2, "after a full copy root {other} does not have both entries:\n{back}");
@@ -234,7 +214,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     sys.poweroff()?;
 
     Ok(format!(
-        "{} boots: recab copy refused a hand-changed root {other} (a new file, an edit hidden by touch -r, an edit followed by a Recipe install) and one a Recipe install alone had changed with exit 21 and copied with --discard-changes; recab update with nothing newer exited 0 and left the record; --reinstall applied; a file in place of proc was refused without mkfs, then recreated; --fresh recreated; a killed copy and a killed update left no entry of root {other}, and the next copy restored both; root {booted} restarted with /var clean",
+        "{} boots: recab copy kept a hand-written file, an edit hidden by touch -r and a Recipe install in root {other}, and --fresh dropped them; recab update with nothing newer exited 0 and left the record; --reinstall applied and kept jq and the hand-written file; a file in place of proc made copy recreate the filesystem and keep both; a killed copy and a killed update left no entry of root {other}, and the next copy restored both; root {booted} restarted with /var clean",
         machine.boots
     ))
 }

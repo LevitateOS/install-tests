@@ -1,7 +1,7 @@
 //! ab-held-back (docs/production-readiness-designs/14-ab-rollback-robustness.md,
 //! "Verification", RAB-05 and RAB-06): a root that finishes starting with a
 //! service failing that did not fail on the default root is not made the
-//! default, and nothing writes the default root meanwhile.
+//! default. The other root is open all the same.
 //!
 //! On the install run's disk (a disposable overlay, kept for every boot):
 //!
@@ -12,19 +12,15 @@
 //!    through the init backend's `svc_add_failing`). `recab boot-other`,
 //!    restart: B finishes starting, `startup` is `held_back`, `new_failures`
 //!    names the service and A stays the boot default.
-//! 3. While held back: `recab copy` and `recab update` refuse with exit 21
-//!    and the held-back text (update with a `recupdate` on PATH that reports
-//!    a newer release, so recab gets as far as the write rule and nothing is
-//!    downloaded); `recipe --system install jq` refuses with exit 21 and
-//!    recab's text;
-//!    `recipe --system installed` still prints its report.
-//! 4. Restart: A starts, the default.
+//! 3. While held back, `recipe --system install jq` puts jq into root A, the
+//!    boot default, without a question.
+//! 4. Restart: A starts, the default, with jq.
 //! 5. A service that runs `recab keep` while startup runs (and saves
 //!    `started.json` and `last-good.json` right after it) is added to B.
 //!    `recab boot-other`, restart: keep made B the default during startup
 //!    without writing the baseline (`kept`, verdict `starting`, the baseline
-//!    still A's); once startup ended, B is the default, the baseline is B's
-//!    of this boot, and `recab copy` works.
+//!    still A's); once startup ended, B is the default, and the baseline is
+//!    B's of this boot. `recab copy` keeps jq in root A.
 
 use anyhow::{Context, Result, ensure};
 use distro_contract::profile::InitSystem;
@@ -44,14 +40,8 @@ const KEEPER: &str = "ab-held-back-keep";
 const KEEP_OUT: &str = "/run/ab-keep.out";
 const KEEP_STARTED: &str = "/run/ab-keep-started.json";
 const KEEP_LAST_GOOD: &str = "/run/ab-keep-last-good.json";
-/// A `recupdate` that answers only `check`, with a newer release.
-const STUB_DIR: &str = "/run/ab-held-back-stub";
-const STUB_RECUPDATE: &str = r#"#!/bin/sh
-case "$1" in
-    check) printf '%s\n' '{"installed":{"version":"ab-held-back","serial":1},"available":{"version":"ab-held-back-newer","serial":999999}}' ;;
-    *) echo "ab-held-back's recupdate stand-in answers only check; recab must refuse before step 1" >&2; exit 1 ;;
-esac
-"#;
+/// jq, installed for everyone.
+const JQ: &str = "/usr/lib/recipe/profile/bin/jq";
 
 /// What the keeper runs: wait for recab-started to begin, keep, save the
 /// state, then stay in startup a while longer.
@@ -86,16 +76,6 @@ fn add_keeper(sys: &mut Sys, init: InitSystem, root: &str) -> Result<()> {
             ))?;
         }
     }
-    Ok(())
-}
-
-/// `command` must exit 21, recab's refusal by the write rule, and print `text`.
-fn expect_refused(sys: &mut Sys, command: &str, text: &str, budget: Budget) -> Result<()> {
-    let (code, output) = sys.code(command, budget)?;
-    ensure!(
-        code == 21 && output.contains(text),
-        "while root is held back, `{command}` must refuse (exit 21) with '{text}'; it exited {code}:\n{output}"
-    );
     Ok(())
 }
 
@@ -136,26 +116,12 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     );
     ensure!(slot(&now["boot_default"]) == Some(first), "the held-back root {other} changed the boot default: {now}");
 
-    // 3. Nothing writes the default root meanwhile.
-    let held = format!("Root {other} was not made the boot default");
-    // Fail-before: recab before topic 14 copied over the default root here (exit 0).
-    expect_refused(&mut sys, "recab copy 2>&1", &held, Budget::Stage)?;
-    put_file(sys.console()?, &format!("{STUB_DIR}/recupdate"), STUB_RECUPDATE, 0o755)?;
-    // Fail-before: recab before topic 14 went on to step 1 and failed at the
-    // stand-in's fetch, not with exit 21.
-    expect_refused(&mut sys, &format!("env PATH={STUB_DIR}:$PATH recab update 2>&1"), &held, Budget::Stage)?;
-    // Recipe fetches what it installs first and asks recab before its first
-    // write, so it needs the network to get as far as the refusal.
+    // 3. The other root is open.
     super::guest_shell::network(sys.console()?)?;
-    // Recipe prints recab's refusal as-is and exits with its status. Fail-before: Recipe
-    // before topic 14 ran no recab other-check and installed into the default root.
-    expect_refused(&mut sys, "recipe --system install jq 2>&1", &held, Budget::Stage)?;
-    let report = sys
-        .ok("recipe --system installed 2>&1", Budget::Stage)
-        .context("recipe --system installed must still report while the root is held back")?;
-    ensure!(!report.trim().is_empty(), "recipe --system installed printed nothing while the root is held back");
+    sys.ok("recipe --system install jq 2>&1", Budget::Stage)
+        .context("installing jq into the other root while the booted one is held back")?;
     let now = status(sys.console()?)?;
-    ensure!(slot(&now["boot_default"]) == Some(first), "a refused command changed the boot default: {now}");
+    ensure!(slot(&now["boot_default"]) == Some(first), "the install changed the boot default: {now}");
     sys.reboot()?;
 
     // 4. The next start goes back.
@@ -163,10 +129,12 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     sys.expect_booted(first, "the start after the held-back trial")?;
     let now = settled_startup(sys.console()?)?;
     ensure!(slot(&now["boot_default"]) == Some(first), "root {first} is not the default after the held-back trial: {now}");
+    sys.sh(&format!("test -e {JQ}")).with_context(|| format!("root {first} does not have the jq installed during the trial"))?;
 
     // 5. recab keep while startup runs.
     add_keeper(&mut sys, init, mount)?;
-    sys.sh("recab boot-other 2>&1")?;
+    // The other root lacks jq: that is the one warning.
+    sys.sh("recab boot-other --older 2>&1")?;
     sys.reboot()?;
     let mut sys = machine.boot()?;
     sys.expect_booted(other, "the second trial")?;
@@ -199,10 +167,11 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     );
     sys.ok("recab copy 2>&1", Budget::Stage)
         .context("recab copy after recab keep")?;
+    sys.sh(&format!("test -e {mount}{JQ}")).with_context(|| format!("recab copy lost root {first}'s jq"))?;
     sys.poweroff()?;
 
     Ok(format!(
-        "{} boots: root {other} with {FAILING} failing was held back (A stayed the default); copy and update refused with exit 21, Recipe with recab's text, the report still printed; the next start went back to root {first}; recab keep during startup made root {other} the default, and the baseline was written only when startup ended",
+        "{} boots: root {other} with {FAILING} failing was held back (A stayed the default); jq went into root {first} meanwhile; the next start went back to root {first} with jq; recab keep during startup made root {other} the default, and the baseline was written only when startup ended",
         machine.boots
     ))
 }

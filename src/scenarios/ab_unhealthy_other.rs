@@ -12,7 +12,7 @@
 //!    `e2fsck` stand-in first on PATH that records each call, status calls
 //!    it never, while `recab boot-other` (which runs the checks again) does
 //!    and refuses (exit 21) with the way forward. `recab boot-other
-//!    --unchecked` picks B; the pick is cancelled. `recab copy` recreates B,
+//!    --unchecked` picks B; the pick is cancelled. `recab copy --fresh` recreates B,
 //!    after which `recab boot-other` picks it.
 //! 2. `recab other-check --by "recipe --system install ab-unfinished"`
 //!    records a write that never finishes (what an interrupted Recipe run
@@ -129,9 +129,9 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
         "recab boot-other --unchecked must pick root {other} and say what it skipped: {picked}"
     );
     sys.sh("recab boot-other --cancel 2>&1")?;
-    let command = "recab --json copy --discard-changes 2>/dev/null";
+    let command = "recab --json copy --fresh 2>/dev/null";
     let copied = parse_json(command, &sys.ok(command, Budget::Stage)?)?;
-    ensure!(copied["recreated"] == true, "recab copy did not create root {other}'s broken filesystem anew: {copied}");
+    ensure!(copied["recreated"] == true, "recab copy --fresh did not create root {other}'s broken filesystem anew: {copied}");
     let now = status(sys.console()?)?;
     ensure!(now["other_mount"].as_str() == Some(mount), "after recab copy root {other} is not mounted at {mount}: {now}");
     expect_boot_other_works(&mut sys, other, "after recab copy recreated the other root")?;

@@ -1015,8 +1015,8 @@ pub(super) fn run(h: &Harness, iso: &Path, run_dir: &Path) -> Result<String> {
         "the updated system's /usr/bin/recupdate has SHA-256 {got}; the new base's has {wanted}"
     );
     if mode == InstallMode::Ab {
-        // recab's write rule needs the updated root to be the boot default before the checks
-        // below run `recab update` again.
+        // The updated root must be the boot default before the checks below run `recab update`
+        // again.
         let command = "recab --json status";
         let status = parse_json(command, &ok(console, command, Budget::Command)?)?;
         let booted = status["booted"]
