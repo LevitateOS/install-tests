@@ -30,9 +30,11 @@
 //!    starts, the walls of `look` from both sides, the limits, the messages and
 //!    every way to end it. A stand-in agent takes the place of a real one, and a
 //!    stand-in for recmcp sends the events, but for one that really happens.
-//! 2. With OpenRC: a mark made by hand, who can get into it, reaching a marked
-//!    process, what doas does in it and what `cgroup.kill` ends. Facts only,
-//!    but for the person not getting in.
+//! 2. With OpenRC (`lib/agent-mark/without-systemd.sh`) recagent makes the marks and the
+//!    walls itself, so nothing is made by hand: the image's own programs, the launcher, the
+//!    record, `list`, `stop` and its ledger, the notice, the rules, every way out of `look`,
+//!    the real recmcp without rights, and the service. The `container` scenario runs the same
+//!    script in AcornOCI.
 //!
 //! The script measures: each probe writes a verdict (`holds`, `broken`,
 //! `hole N`, `unknown`) to its report, saved as `agent-mark-report.txt` in the
@@ -71,13 +73,12 @@ use crate::release_cache::{self, Want};
 use crate::story::mask;
 
 const PASSWORD: &str = "agent-mark-test-only";
-const SCRIPTS: [&str; 5] = [
-    "agent-mark.sh",
-    "lib/agent-mark/systemd.sh",
-    "lib/agent-mark/launcher.sh",
-    "lib/agent-mark/events.sh",
-    "lib/agent-mark/openrc.sh",
-];
+const SCRIPTS: [&str; 4] =
+    ["agent-mark.sh", "lib/agent-mark/systemd.sh", "lib/agent-mark/launcher.sh", "lib/agent-mark/events.sh"];
+/// The scripts where recagent makes the marks itself.
+pub(super) const WITHOUT_SYSTEMD: [&str; 2] = ["agent-mark.sh", "lib/agent-mark/without-systemd.sh"];
+/// The ways out of `look` that [`WITHOUT_SYSTEMD`] tries, one file for rustc.
+const DOORS: &str = "testing/install-tests/test-scripts/lib/agent-mark/look-doors.rs";
 /// Where they go in the guest. The script's own folder is /run/agent-mark, which it empties.
 const GUEST_DIR: &str = "/run/scenario-tests";
 /// The check as the images of the systems with systemd carry it, and what it is built for
@@ -233,19 +234,46 @@ const SYSTEMD: &[(&str, Need)] = &[
     ("rules-gone", Holds),
 ];
 
-/// AcornOS comes later (section 12, step 7).
-const OPENRC: &[(&str, Need)] = &[
-    ("cgroup-v2", Told),
-    ("join-write", Holds),
-    ("ptrace-scope", Told),
-    ("environ-outside", Told),
-    ("mem-outside", Told),
-    ("mem-userns", Told),
-    ("doas-pam", Told),
-    ("doas-in-mark", Told),
-    ("doas-child-lands", Told),
-    ("doas-child-killed", Told),
+/// AcornOS and AcornOCI.
+const SHARED: &[(&str, Need)] = &[
+    ("run-root", Holds),
+    ("run-exact", Holds),
+    ("mark-closed", Holds),
+    ("run-ends", Holds),
+    ("run-refuses", Holds),
+    ("list", Holds),
+    ("stop", Holds),
+    ("stop-others", Holds),
+    ("notice", Holds),
+    ("events-real", Holds),
+    ("rules-root", Holds),
+    ("rules-events", Holds),
+    ("event-look", Holds),
+    ("look-walls", Holds),
+    ("event-fix", Holds),
+    ("event-limits", Holds),
+    ("rules-stop", Holds),
 ];
+
+/// AcornOS alone.
+const OPENRC: &[(&str, Need)] = &[
+    ("environ-outside", Told),
+    ("mem-outside", Holds),
+    ("ptrace-scope", Holds),
+    ("own-sudo", Holds),
+    ("stop-ledger", Holds),
+    ("recmcp-in-mark", Holds),
+    ("service", Holds),
+];
+
+/// The probes of a system with this init, or of the container.
+fn expected(init: Option<InitSystem>) -> Vec<(&'static str, Need)> {
+    match init {
+        Some(InitSystem::Systemd) => SYSTEMD.to_vec(),
+        Some(InitSystem::Openrc) => [SHARED, OPENRC].concat(),
+        None => SHARED.to_vec(),
+    }
+}
 
 /// This checkout's static musl build of recagent's `program`.
 fn binary(repo: &Path, program: &str) -> PathBuf {
@@ -279,16 +307,33 @@ pub(super) fn build_programs(repo: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Compiles [`DOORS`] into `folder`.
+pub(super) fn build_doors(repo: &Path, folder: &Path) -> Result<PathBuf> {
+    let program = folder.join("look-doors");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let build = Command::new(&rustc)
+        .args(["--edition", "2021", "-O", "-C", "strip=symbols", "--target", TARGET, "-o"])
+        .arg(&program)
+        .arg(repo.join(DOORS))
+        .output()
+        .context("running rustc for look-doors")?;
+    ensure!(build.status.success(), "rustc failed on {DOORS}:\n{}", String::from_utf8_lossy(&build.stderr));
+    Ok(program)
+}
+
 /// Copies this checkout's `program` to `path` in the guest.
 fn copy_program(guest: &mut dyn Guest, repo: &Path, program: &str, path: &str) -> Result<()> {
-    let binary = binary(repo, program);
-    let content = fs::read(&binary).with_context(|| format!("reading {}", binary.display()))?;
+    copy_file(guest, &binary(repo, program), path)
+}
+
+fn copy_file(guest: &mut dyn Guest, binary: &Path, path: &str) -> Result<()> {
+    let content = fs::read(binary).with_context(|| format!("reading {}", binary.display()))?;
     write_file(guest, &STANDARD.encode(&content), &format!("{path}.b64"))?;
     let copied = sh(guest, &format!("base64 -d {path}.b64 > {path} && rm {path}.b64 && chmod 755 {path} && sha256sum {path}"))?;
     let wanted = format!("{:x}", Sha256::digest(&content));
     ensure!(
         copied.split_whitespace().next() == Some(wanted.as_str()),
-        "the copy of {program} in the guest differs from {}: {copied}",
+        "the copy at {path} in the guest differs from {}: {copied}",
         binary.display()
     );
     Ok(())
@@ -376,27 +421,38 @@ fn measure(machine: &mut Machine) -> Result<String> {
     let guest = sys.console()?;
     me.add(guest, true)?;
     other.add(guest, false)?;
-    for name in SCRIPTS {
+    let names: &[&str] = match init {
+        InitSystem::Systemd => &SCRIPTS,
+        InitSystem::Openrc => &WITHOUT_SYSTEMD,
+    };
+    for name in names {
         let source = scripts.join(name);
         let content = fs::read_to_string(&source).with_context(|| format!("reading {}", source.display()))?;
         write_file(guest, &content, &format!("{GUEST_DIR}/{name}"))?;
     }
 
-    // The OpenRC script tries doas, which has no such check yet.
-    let (check, sudoers, launcher) = match init {
+    let repo = &machine.h.variant.repo_root;
+    let own = match init {
         InitSystem::Systemd => {
-            let repo = &machine.h.variant.repo_root;
             let source = repo.join(SUDOERS);
             let content = fs::read_to_string(&source).with_context(|| format!("reading {}", source.display()))?;
             let sudoers = format!("{GUEST_DIR}/agent-mark.sudoers");
             write_file(guest, &content, &sudoers)?;
-            (guest_check(guest, repo)?, sudoers, guest_launcher(guest, repo)?)
+            format!("MARK_CHECK={} MARK_SUDOERS={sudoers} MARK_LAUNCHER={}", guest_check(guest, repo)?, guest_launcher(guest, repo)?)
         }
-        InitSystem::Openrc => (String::new(), String::new(), String::new()),
+        InitSystem::Openrc => {
+            ensure!(
+                code(guest, &format!("test -x {SHIPPED_LAUNCHER} && test -u /usr/bin/sudo && test -x /etc/init.d/recagent"), Budget::Command)?.0 == 0,
+                "this image was built before recagent and sudo came to AcornOS: build a new one"
+            );
+            let doors = format!("{GUEST_DIR}/look-doors");
+            copy_file(guest, &build_doors(repo, machine.run_dir)?, &doors)?;
+            format!("MARK_DOORS={doors}")
+        }
     };
 
     let command = format!(
-        "env SCENARIO_INIT={} MARK_CHECK={check} MARK_SUDOERS={sudoers} MARK_LAUNCHER={launcher} MARK_PERSON={} MARK_OTHER={} MARK_PASSWORD={PASSWORD} timeout -k 30 {LIMIT} sh {GUEST_DIR}/{} 2>&1",
+        "env SCENARIO_INIT={} {own} MARK_PERSON={} MARK_OTHER={} MARK_PASSWORD={PASSWORD} timeout -k 30 {LIMIT} sh {GUEST_DIR}/{} 2>&1",
         init.as_str(),
         me.name,
         other.name,
@@ -413,17 +469,14 @@ fn measure(machine: &mut Machine) -> Result<String> {
     });
     let (status, said) = ended?;
     let report = report.with_context(|| format!("agent-mark.sh exited {status} and printed:\n{said}"))?;
-    let summary = judge(init, &report).with_context(|| format!("agent-mark.sh exited {status}"))?;
+    let summary = judge(Some(init), &report).with_context(|| format!("agent-mark.sh exited {status}"))?;
     sys.poweroff()?;
     Ok(summary)
 }
 
 /// The summary of `report`, or an error with what fails the scenario and the summary.
-fn judge(init: InitSystem, report: &str) -> Result<String> {
-    let expected = match init {
-        InitSystem::Systemd => SYSTEMD,
-        InitSystem::Openrc => OPENRC,
-    };
+pub(super) fn judge(init: Option<InitSystem>, report: &str) -> Result<String> {
+    let expected = expected(init);
     // `== ID VERDICT HOLE`, then `why:`. What a probe observed is indented.
     let mut found: BTreeMap<&str, (String, &str)> = BTreeMap::new();
     let mut wrong = Vec::new();
@@ -451,7 +504,7 @@ fn judge(init: InitSystem, report: &str) -> Result<String> {
 
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut told = String::new();
-    for &(id, need) in expected {
+    for &(id, need) in &expected {
         let (verdict, why) = found.get(id).map_or(("missing", "the report does not have it"), |(v, w)| (v.as_str(), w));
         let kind = if verdict.starts_with("hole ") { "hole" } else { verdict };
         *counts.entry(kind).or_default() += 1;

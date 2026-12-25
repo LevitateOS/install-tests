@@ -2,8 +2,10 @@
 //!
 //! No VM: the OCI layout tar must match its recorded manifest digest, load in
 //! Podman to that digest, and run the container system the AcornOS contract
-//! describes (os-release, recmcp, Recipe, the acorn account).
+//! describes (os-release, recmcp, Recipe, the acorn account). A second container, made as
+//! docs/ai-accounts.md section 15 says, runs the probes of agent-mark without systemd.
 
+use super::agent_mark::{WITHOUT_SYSTEMD, build_doors, judge};
 use super::{ContainerRun, Harness, NotRunHere};
 use anyhow::{Context, Result, bail, ensure};
 use colored::Colorize;
@@ -148,6 +150,51 @@ fn probe_recmcp(container: &str) -> Result<usize> {
     result
 }
 
+/// recagent in a container that can make marks: the report of agent-mark's script, judged.
+fn probe_recagent(repo: &Path, image: &str, run_dir: &Path) -> Result<String> {
+    const FOLDER: &str = "/run/scenario-tests";
+    const LOG: &str = "/run/podman-logs";
+    let name = format!("acornoci-recagent-{}", std::process::id());
+    let _guard = RemoveContainer(name.clone());
+    podman(&["run", "-d", "--systemd=always", "--name", &name, image, "recagent", "serve"], "starting the AcornOCI container with recagent")?;
+    podman(
+        &["exec", &name, "sh", "-c", &format!("mkdir -p {FOLDER}/lib/agent-mark && adduser -D markother && touch {LOG}")],
+        "preparing the container for the recagent probes",
+    )?;
+    let doors = build_doors(repo, run_dir)?;
+    let scripts = repo.join("testing/install-tests/test-scripts");
+    let files = WITHOUT_SYSTEMD.map(|file| (scripts.join(file), format!("{name}:{FOLDER}/{file}")));
+    for (from, to) in files.into_iter().chain([(doors, format!("{name}:{FOLDER}/look-doors"))]) {
+        podman(&["cp", &from.to_string_lossy(), &to], "copying the recagent probes")?;
+    }
+    podman(&["exec", &name, "chmod", "755", FOLDER, &format!("{FOLDER}/look-doors")], "preparing the recagent probes")?;
+
+    // The script reads there what `podman logs` says.
+    let mut logs = Command::new("sh")
+        .args(["-c", "podman logs -f \"$1\" 2>&1 | podman exec -i \"$1\" sh -c \"cat >>$2\"", "sh", &name, LOG])
+        .stdin(Stdio::null())
+        .spawn()
+        .context("following the log of the container")?;
+    let log = format!("MARK_LOG={LOG}");
+    let look = format!("MARK_DOORS={FOLDER}/look-doors");
+    let script = format!("{FOLDER}/{}", WITHOUT_SYSTEMD[0]);
+    let ended = podman(
+        &[
+            "exec", "-e", "SCENARIO_INIT=container", "-e", "MARK_PERSON=acorn", "-e", "MARK_OTHER=markother", "-e", "MARK_PASSWORD=none",
+            "-e", &log, "-e", &look, &name, "timeout", "1500", "sh", &script,
+        ],
+        "running the recagent probes",
+    );
+    let report = podman(&["exec", &name, "cat", "/run/agent-mark/report"], "reading the report of the recagent probes");
+    drop(_guard);
+    let _ = logs.wait();
+    let report = report?;
+    fs::write(run_dir.join("agent-mark-report.txt"), &report)?;
+    let summary = judge(None, &report)?;
+    ended?;
+    Ok(summary)
+}
+
 pub(super) fn run(h: &Harness, input: &ContainerRun, run_dir: &Path) -> Result<String> {
     let variant = &h.variant;
     ensure!(
@@ -288,10 +335,11 @@ pub(super) fn run(h: &Harness, input: &ContainerRun, run_dir: &Path) -> Result<S
     );
 
     let tool_count = probe_recmcp(&name)?;
+    let recagent = probe_recagent(&variant.repo_root, &loaded, run_dir)?;
     let evidence = format!(
         "AcornOCI {} manifest {digest} (tar SHA-256 {}), loaded by {podman_version} with the same digest; \
          /etc/os-release is NAME={} ID={} VERSION_ID={}, the image carries recipe and recmcp, \
-         acorn can write /work and /var/home/acorn, and recmcp answers initialize and tools/list ({tool_count} tools)",
+         acorn can write /work and /var/home/acorn, and recmcp answers initialize and tools/list ({tool_count} tools); recagent: {recagent}",
         identity.os_version,
         crate::release_cache::sha256_file(tar)?,
         distro_builder::container::NAME,

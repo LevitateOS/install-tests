@@ -284,8 +284,13 @@ The last probes (`test-scripts/lib/agent-mark/launcher.sh`) start programs with
 them and nothing wrapped. Where the image has no launcher, its programs and the
 files of `tools/recagent/dist` are copied in too, over the read-only root.
 
-The report with every probe is `agent-mark-report.txt` in the run folder. It is
-not in the gate.
+On AcornOS recagent makes the marks and the walls of `look` itself, so
+`test-scripts/lib/agent-mark/without-systemd.sh` makes nothing by hand and needs an
+image with recagent and sudo. The `container` scenario runs the same script in
+AcornOCI. `look-doors.rs` beside it, compiled with `rustc` for the run, tries the ways
+out of `look`.
+
+The report with every probe is `agent-mark-report.txt` in the run folder.
 
 Without a test ISO, `--from-release <os>-<serial>` installs that published
 release A/B from its own ISO (a desktop install) and runs the same probes on it:

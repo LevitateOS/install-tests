@@ -20,7 +20,9 @@
 # MARK_PASSWORD (of MARK_PERSON). The harness made both accounts. With systemd also
 # MARK_CHECK, the recagent-check the harness found in the image or copied in,
 # MARK_SUDOERS, the repository's sudoers file of marked processes, and MARK_LAUNCHER, the
-# folder of the launcher the harness copied in, or nothing when the image has it.
+# folder of the launcher the harness copied in, or nothing when the image has it. Without
+# systemd MARK_DOORS (lib/agent-mark/without-systemd.sh). SCENARIO_INIT is systemd, openrc or
+# container.
 
 : "${SCENARIO_INIT:?}" "${MARK_PERSON:?}" "${MARK_OTHER:?}" "${MARK_PASSWORD:?}"
 
@@ -258,6 +260,9 @@ reach_group() {
 # ---------------------------------------------------------------- the system's own part
 
 # It defines clean_up, start_marked and unmarked, and runs the probes.
-. "$HERE/lib/agent-mark/$SCENARIO_INIT.sh"
+case $SCENARIO_INIT in
+    systemd) . "$HERE/lib/agent-mark/systemd.sh" ;;
+    *) . "$HERE/lib/agent-mark/without-systemd.sh" ;;
+esac
 
 echo "== end complete -" >>"$REPORT"
