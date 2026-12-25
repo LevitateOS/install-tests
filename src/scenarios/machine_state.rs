@@ -34,12 +34,14 @@
 //!    writes the other root's root line into it).
 //!
 //! The shutdown check runs at every boot of this and the other topic-01
-//! scenarios: the installed initramfs's `e2fsck -p` of `/var` printed
-//! `<label>: clean,` and replayed no journal, so the previous shutdown left
-//! `/var` clean. That line goes to /dev/console, the last `console=` of the boot
-//! entry. An install made through the install screen names the screen last, so
-//! there the line is not in the serial log and the check reads the same facts
-//! from `/var`'s superblock on the disk image, as they were before the boot.
+//! scenarios: the previous shutdown left `/var` clean. The installed initramfs
+//! (`recinit-boot`) runs `e2fsck -p` of `/var` only when the superblock does
+//! not say clean, so normally there is no line about it. A line must say
+//! `<label>: clean,` and replay no journal. It goes to /dev/console, the last
+//! `console=` of the boot entry; an install made through the install screen
+//! names the screen last, so there it is not in the serial log. With no line in
+//! the log, the check reads the facts from `/var`'s superblock on the disk
+//! image, as they were before the boot.
 //!
 //! This module also holds what the other topic-01 scenarios share: the
 //! machine booted again and again, the serial-shell session, the settings
@@ -422,10 +424,12 @@ impl Sys {
         &mut self.vm
     }
 
-    /// The shutdown check: this boot's initramfs ran `e2fsck -p` on `/var`,
-    /// which found it clean and replayed no journal. A system without a
-    /// separate `/var` (a mutable install) has nothing to check. When
-    /// /dev/console is not the serial port, the disk before the boot answers.
+    /// The shutdown check: the previous shutdown left `/var` clean. A line of
+    /// this boot's `e2fsck -p` about `/var` must say `clean,` and replay no
+    /// journal. The initramfs runs e2fsck only when the superblock does not say
+    /// clean, so without a line, or when /dev/console is not the serial port,
+    /// the disk before the boot answers. A system without a separate `/var` (a
+    /// mutable install) has nothing to check.
     pub fn check_var_clean(&mut self) -> Result<()> {
         let var = self.probe("findmnt -n -o SOURCE /var")?;
         let root = self.probe("findmnt -n -o SOURCE /")?;
@@ -435,25 +439,28 @@ impl Sys {
         // The last one listed is /dev/console, where e2fsck prints.
         let consoles = self.sh("cat /sys/class/tty/console/active")?;
         if consoles.split_whitespace().last().is_none_or(|last| !last.starts_with("ttyS")) {
-            return self.check_var_clean_on_disk(&var, &consoles);
+            return self.check_var_clean_on_disk(&var, &format!("e2fsck's line went to the screen (consoles: {consoles})"));
         }
         // e2fsck names a filesystem by its label when it has one, as the installer gives it.
         let label = Role::State.label().context("recpart labels no /var")?;
         let names = [format!("{label}:"), format!("{var}:")];
         let of_var = |line: &str| names.iter().any(|name| line.contains(name.as_str()));
+        // A line is printed before the login prompt: only the log's writer may lag.
         let mut text = String::new();
-        for _ in 0..20 {
+        for _ in 0..4 {
             text = fs::read_to_string(&self.log).unwrap_or_default();
             if text.lines().any(of_var) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(250));
         }
-        let fsck: Vec<&str> = text
-            .lines()
-            .filter(|l| l.contains("clean,") || l.contains("recovering journal") || l.contains("e2fsck"))
-            .collect();
         let lines: Vec<&str> = text.lines().filter(|l| of_var(l)).collect();
+        if lines.is_empty() {
+            return self.check_var_clean_on_disk(
+                &var,
+                "the serial log has no e2fsck line about /var (the initramfs runs e2fsck only when the superblock does not say clean)",
+            );
+        }
         ensure!(
             !lines.iter().any(|l| l.contains("recovering journal")),
             "the initramfs's e2fsck replayed the journal of /var ({var}) at this boot: the previous shutdown did not leave /var unmounted or read-only and clean. Its lines in {}:\n{}",
@@ -462,20 +469,18 @@ impl Sys {
         );
         ensure!(
             lines.iter().any(|l| l.contains(": clean,")),
-            "the boot log {} has no 'clean,' line about /var (as '{}' or '{}') from the initramfs's e2fsck -p. The e2fsck lines it has:\n{}",
+            "the initramfs's e2fsck -p did not find /var ({var}) clean: no 'clean,' line about it in {}. Its lines:\n{}",
             self.log.display(),
-            names[0],
-            names[1],
-            fsck.join("\n")
+            lines.join("\n")
         );
         Ok(())
     }
 
-    /// The shutdown check without e2fsck's line: `/var`'s superblock before this
-    /// boot. Nothing in the booted system tells any more: e2fsck replays a
+    /// The shutdown check without e2fsck's line (`why` there is none):
+    /// `/var`'s superblock before this boot. Nothing in the booted system tells any more: e2fsck replays a
     /// journal before the kernel mounts `/var`, and the mount rewrites the
     /// superblock.
-    fn check_var_clean_on_disk(&mut self, var: &str, consoles: &str) -> Result<()> {
+    fn check_var_clean_on_disk(&mut self, var: &str, why: &str) -> Result<()> {
         // Only a partition has the file; an encrypted /var is a mapping.
         let number = self.probe(&format!(
             "cat /sys/class/block/$(basename $(readlink -f {}))/partition 2>/dev/null",
@@ -483,15 +488,15 @@ impl Sys {
         ))?;
         if number.is_empty() {
             eprintln!(
-                "note: not checked: whether the previous shutdown left /var clean. e2fsck's line went to the screen (consoles: {consoles}), and /var ({var}) is not a plain partition, so its superblock cannot be read from the disk image"
+                "note: not checked: whether the previous shutdown left /var clean. {why}, and /var ({var}) is not a plain partition, so its superblock cannot be read from the disk image"
             );
             return Ok(());
         }
         let partition: usize = number
             .parse()
             .with_context(|| format!("the partition number of /var ({var}): '{number}'"))?;
-        let before = self.before.as_ref().map_err(|why| {
-            anyhow!("e2fsck's line about /var went to the screen (consoles: {consoles}), and the disk could not be read before this boot: {why}")
+        let before = self.before.as_ref().map_err(|unread| {
+            anyhow!("{why}, and the disk could not be read before this boot: {unread}")
         })?;
         let state = before
             .iter()
@@ -499,14 +504,14 @@ impl Sys {
             .with_context(|| format!("partition {partition} ({var}, /var) held no ext4 filesystem before this boot"))?;
         ensure!(
             !state.needs_recovery,
-            "before this boot the journal of /var ({var}) was waiting for a replay: the previous shutdown did not leave /var unmounted or read-only and clean (read from the superblock on the disk image; e2fsck's line went to the screen)"
+            "before this boot the journal of /var ({var}) was waiting for a replay: the previous shutdown did not leave /var unmounted or read-only and clean (read from the superblock on the disk image; {why})"
         );
         ensure!(
             state.valid,
-            "before this boot the superblock of /var ({var}) was not marked valid or recorded an error (read from the disk image; e2fsck's line went to the screen)"
+            "before this boot the superblock of /var ({var}) was not marked valid or recorded an error (read from the disk image; {why})"
         );
         eprintln!(
-            "note: /var ({var}) was clean before this boot, by its superblock on the disk image: e2fsck's line went to the screen (consoles: {consoles})"
+            "note: /var ({var}) was clean before this boot, by its superblock on the disk image: {why}"
         );
         Ok(())
     }

@@ -134,6 +134,17 @@ fn host(program: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// `recupdate after-update` recorded a wholly complete release of `serial`:
+/// `checked-serial` holds the serial and the receipt's stamp.
+pub(super) fn expect_checked_serial(checked: &str, serial: u64) -> Result<()> {
+    let mut words = checked.split_whitespace();
+    ensure!(
+        words.next() == Some(serial.to_string().as_str()) && words.next().is_some(),
+        "{STATE_DIR}/checked-serial is {checked:?}; it was to be the installed serial {serial} followed by the receipt's stamp"
+    );
+    Ok(())
+}
+
 /// The value of `key` in an os-release text, without quotes.
 fn os_release_value(text: &str, key: &str) -> Option<String> {
     text.lines()
@@ -819,7 +830,7 @@ fn update_from(
         bail!("the base-move check (recupdate after-update) could not run on serial {}: {error}", to.serial);
     }
     let checked = ok(console, &format!("cat {STATE_DIR}/checked-serial"), Budget::Command)?;
-    ensure!(checked == to.serial.to_string(), "{STATE_DIR}/checked-serial is {checked:?}, the installed serial is {}", to.serial);
+    expect_checked_serial(&checked, to.serial)?;
     let listed = report["entries"]
         .as_array()
         .into_iter()

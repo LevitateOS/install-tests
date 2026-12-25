@@ -293,11 +293,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
         bail!("the base-move check (recupdate after-update) could not run on serial {}: {error}", next.serial);
     }
     let checked = sys.sh(&format!("cat {STATE_DIR}/checked-serial"))?;
-    ensure!(
-        checked == next.serial.to_string(),
-        "{STATE_DIR}/checked-serial is {checked:?}, the installed serial is {}",
-        next.serial
-    );
+    super::update::expect_checked_serial(&checked, next.serial)?;
 
     // The init system reports nothing failed.
     match init {
