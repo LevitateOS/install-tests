@@ -11,9 +11,10 @@
 //!    naming root B. `recab status` reads the cached checks: with an
 //!    `e2fsck` stand-in first on PATH that records each call, status calls
 //!    it never, while `recab boot-other` (which runs the checks again) does
-//!    and refuses (exit 21) with the way forward. `recab boot-other
-//!    --unchecked` picks B; the pick is cancelled. `recab copy --fresh` recreates B,
-//!    after which `recab boot-other` picks it.
+//!    and refuses (exit 21) with the way forward.
+//!    `recab boot-other --unchecked --older` picks B; the pick is cancelled.
+//!    `recab copy --fresh` recreates B, after which `recab boot-other`
+//!    picks it.
 //! 2. `recab other-check --by "recipe --system install ab-unfinished"`
 //!    records a write that never finishes (what an interrupted Recipe run
 //!    leaves): `recab boot-other` refuses naming that command. `recab
@@ -121,12 +122,14 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     )?;
     sys.sh(&format!("test -s {SPY_CALLS}"))
         .context("recab boot-other did not run e2fsck on the unmounted other root, so the stand-in proves nothing about status")?;
-    let command = "recab --json boot-other --unchecked";
+    // --unchecked skips the checks only. A root that cannot be read cannot
+    // be compared either, and --older is what starts it all the same.
+    let command = "recab --json boot-other --unchecked --older";
     let picked = parse_json(command, &sys.sh(command)?)?;
     ensure!(
         slot(&picked["next_boot_once"]) == Some(other)
             && picked["notes"].as_array().is_some_and(|n| n.iter().any(|v| v.as_str().is_some_and(|s| s.contains("--unchecked")))),
-        "recab boot-other --unchecked must pick root {other} and say what it skipped: {picked}"
+        "recab boot-other --unchecked --older must pick root {other} and say what it skipped: {picked}"
     );
     sys.sh("recab boot-other --cancel 2>&1")?;
     let command = "recab --json copy --fresh 2>/dev/null";

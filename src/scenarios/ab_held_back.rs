@@ -165,6 +165,8 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
         slot(&base_now["slot"]) == Some(other) && base_now["boot_id"].as_str() == Some(boot_id.as_str()),
         "once startup ended the baseline must be root {other}'s start of this boot: {base_now}"
     );
+    // The copy installs jq again from its recipe, which downloads it.
+    super::guest_shell::network(sys.console()?)?;
     sys.ok("recab copy 2>&1", Budget::Stage)
         .context("recab copy after recab keep")?;
     sys.sh(&format!("test -e {mount}{JQ}")).with_context(|| format!("recab copy lost root {first}'s jq"))?;
