@@ -77,6 +77,15 @@ pub fn backend(guest: &mut dyn Guest, variant: &Variant, call: &str, budget: Bud
     guest.exec(&format!(". {file} && {call}"), budget.get())
 }
 
+/// What the backend's `svc_failed` lists; empty on a healthy boot.
+pub fn failed_services(guest: &mut dyn Guest, variant: &Variant) -> Result<String> {
+    install_lib(guest, variant)?;
+    match backend(guest, variant, "svc_failed", Budget::Command)? {
+        Outcome::Exited { code: 0, output, .. } => Ok(output.trim().to_owned()),
+        outcome => bail!("asking the init system for failed services failed ({}): {}", outcome.describe(), outcome.output().trim()),
+    }
+}
+
 /// The facts every evidence script gets.
 fn facts(variant: &Variant) -> Vec<(&'static str, String)> {
     let contract = &variant.contract;

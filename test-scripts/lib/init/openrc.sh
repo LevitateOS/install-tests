@@ -11,10 +11,18 @@ svc_enabled() { svc_level "$1"; }
 svc_running() { rc-service "$1" status >/dev/null 2>&1; }
 svc_start() { rc-service "$1" start; }
 svc_stop() { rc-service "$1" stop; }
-# The boot and default services that crashed or are not started, one per line.
+svc_states() { rc-status --format ini sysinit boot default 2>/dev/null; }
+# The sysinit, boot and default services that crashed or are not started, one per line.
+# Services start in parallel and the console takes a login while some still do,
+# so wait for them first (90 s, inside the harness's command budget).
 svc_failed() {
+    i=0
+    while [ "$i" -lt 90 ] && svc_states | grep -q ' = *starting'; do
+        sleep 1
+        i=$((i + 1))
+    done
     rc-status --crashed 2>/dev/null
-    rc-status --format ini boot default 2>/dev/null | awk -F' = ' '$2 ~ /stopped|crashed|failed/ { print $1 }'
+    svc_states | awk -F' = ' '$2 ~ /starting|stopped|crashed|failed/ { print $1 }'
 }
 svc_boot_done() { [ "$(rc-status --runlevel 2>/dev/null)" = default ]; }
 svc_pid1() { echo init; }

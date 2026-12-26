@@ -53,34 +53,46 @@ test_command "sshd is off by default" "! svc_running sshd"
 test_command "sshd starts" "svc_start sshd && svc_running sshd"
 test_command "sshd stops again" "svc_stop sshd && ! svc_running sshd"
 
+section_header "Security baseline"
+# The RPM systems have one PAM stack; AcornOS has Alpine's base-* files.
 if [ -f /etc/pam.d/system-auth ]; then
-    section_header "Security baseline"
-    test_command "Kernel auditing is enabled from boot" "tr ' ' '\\n' < /proc/cmdline | grep -qx audit=1"
-    test_command "auditd is running" "systemctl is-active --quiet auditd.service"
-    test_command "PAM faillock is configured" "grep -q 'pam_faillock.so' /etc/pam.d/system-auth"
-    test_command "PAM password quality is configured" "grep -q 'pam_pwquality.so' /etc/pam.d/system-auth"
-    test_command "Baseline audit rules are installed" "grep -q '/etc/passwd' /etc/audit/audit.rules"
-    test_command "SSH hardening drop-in is installed" "grep -q '^PermitRootLogin prohibit-password' /etc/ssh/sshd_config.d/10-hardening.conf"
-    sshd_config_ok() {
-        k=$(mktemp -u /var/tmp/sshd-testkey.XXXXXX) || return 1
-        ssh-keygen -q -t ed25519 -N '' -f "$k" || { rm -f "$k" "$k.pub"; return 1; }
-        out=$(sshd -T -h "$k" 2>&1) || { rm -f "$k" "$k.pub"; printf '%s\n' "$out"; return 1; }
-        rm -f "$k" "$k.pub"
-        # OpenSSH 10.6 prints the option names in CamelCase; older versions print lowercase, so match case-insensitively.
-        printf '%s\n' "$out" | grep -Eiq '^permitrootlogin (prohibit-password|without-password)$' &&
-            printf '%s\n' "$out" | grep -Eiq '^maxauthtries 4$' &&
-            printf '%s\n' "$out" | grep -Eiq '^permitemptypasswords no$' &&
-            printf '%s\n' "$out" | grep -Eiq '^passwordauthentication yes$' &&
-            printf '%s\n' "$out" | grep -Eiq '^x11forwarding no$' &&
-            printf '%s\n' "$out" | grep -Eiq '^kbdinteractiveauthentication no$' &&
-            printf '%s\n' "$out" | grep -Eiq '^clientaliveinterval 300$' &&
-            printf '%s\n' "$out" | grep -Eiq '^clientalivecountmax 2$' &&
-            printf '%s\n' "$out" | grep -Eiq '^logingracetime 30$' ||
-            { printf '%s\n' "$out"; return 1; }
-    }
-    test_command "sshd accepts the hardening drop-in" "sshd_config_ok"
-    test_command "Kernel module signatures are enforced at boot" "[ \"\$(cat /sys/module/module/parameters/sig_enforce)\" = Y ] || [ \"\$(cat /sys/module/module/parameters/sig_enforce)\" = 1 ]"
-    test_command "kexec is disabled at boot" "[ \"\$(cat /proc/sys/kernel/kexec_load_disabled)\" = 1 ]"
+    pam_auth=/etc/pam.d/system-auth pam_account=/etc/pam.d/system-auth pam_password=/etc/pam.d/system-auth
+else
+    pam_auth=/etc/pam.d/base-auth pam_account=/etc/pam.d/base-account pam_password=/etc/pam.d/base-password
+fi
+test_command "Kernel auditing is enabled from boot" "tr ' ' '\\n' < /proc/cmdline | grep -qx audit=1"
+test_command "auditd is running" "svc_running auditd"
+test_command "PAM faillock is configured" "grep -q 'pam_faillock.so' $pam_auth && grep -q 'pam_faillock.so' $pam_account"
+test_command "PAM password quality is configured" "grep -q 'pam_pwquality.so' $pam_password"
+test_command "Baseline audit rules are installed" "grep -q '/etc/passwd' /etc/audit/audit.rules"
+test_command "SSH hardening drop-in is installed" "grep -q '^PermitRootLogin prohibit-password' /etc/ssh/sshd_config.d/10-hardening.conf"
+sshd_config_ok() {
+    k=$(mktemp -u /var/tmp/sshd-testkey.XXXXXX) || return 1
+    ssh-keygen -q -t ed25519 -N '' -f "$k" || { rm -f "$k" "$k.pub"; return 1; }
+    out=$(sshd -T -h "$k" 2>&1) || { rm -f "$k" "$k.pub"; printf '%s\n' "$out"; return 1; }
+    rm -f "$k" "$k.pub"
+    # OpenSSH 10.6 prints the option names in CamelCase; older versions print lowercase, so match case-insensitively.
+    printf '%s\n' "$out" | grep -Eiq '^permitrootlogin (prohibit-password|without-password)$' &&
+        printf '%s\n' "$out" | grep -Eiq '^maxauthtries 4$' &&
+        printf '%s\n' "$out" | grep -Eiq '^permitemptypasswords no$' &&
+        printf '%s\n' "$out" | grep -Eiq '^passwordauthentication yes$' &&
+        printf '%s\n' "$out" | grep -Eiq '^x11forwarding no$' &&
+        printf '%s\n' "$out" | grep -Eiq '^kbdinteractiveauthentication no$' &&
+        printf '%s\n' "$out" | grep -Eiq '^clientaliveinterval 300$' &&
+        printf '%s\n' "$out" | grep -Eiq '^clientalivecountmax 2$' &&
+        printf '%s\n' "$out" | grep -Eiq '^logingracetime 30$' ||
+        { printf '%s\n' "$out"; return 1; }
+}
+test_command "sshd accepts the hardening drop-in" "sshd_config_ok"
+test_command "Kernel module signatures are enforced at boot" "[ \"\$(cat /sys/module/module/parameters/sig_enforce)\" = Y ] || [ \"\$(cat /sys/module/module/parameters/sig_enforce)\" = 1 ]"
+test_command "kexec is disabled at boot" "[ \"\$(cat /proc/sys/kernel/kexec_load_disabled)\" = 1 ]"
+
+if grep -q '^ID=acornos$' /etc/os-release; then
+    section_header "AcornOS"
+    test_command "Compressed swap in RAM is active" "grep -q '^/dev/zram' /proc/swaps"
+    test_command "The swap service is on" "svc_enabled swap && svc_running swap"
+    # auditctl stops at the first rule it cannot load; this watch comes late in the file.
+    test_command "The audit rules are loaded" "auditctl -l | grep -Eq '(-w |dir=|path=)/etc/audit/? ' || { auditctl -l; false; }"
 fi
 
 if grep -q '^ID=emberos$' /etc/os-release; then

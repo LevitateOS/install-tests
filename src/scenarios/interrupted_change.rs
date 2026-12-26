@@ -42,6 +42,7 @@
 //! when the program was installed).
 
 use anyhow::{Context, Result, bail, ensure};
+use distro_contract::Variant;
 use distro_contract::profile::InitSystem;
 use recqemu::shell_quote;
 use serde_json::Value;
@@ -285,15 +286,11 @@ fn recover_after(sys: &mut Sys, point: Point, before: &str, after: &str) -> Resu
 }
 
 /// The init system reports nothing failed.
-fn services_clean(sys: &mut Sys, init: InitSystem, when: &str) -> Result<()> {
+fn services_clean(sys: &mut Sys, variant: &Variant, init: InitSystem, when: &str) -> Result<()> {
     match init {
         InitSystem::Openrc => {
-            // rc-status --crashed exits 1 when it lists none, 0 when it lists some.
-            let (code, crashed) = sys.code("rc-status --crashed 2>&1", Budget::Command)?;
-            ensure!(
-                code == 1 && crashed.trim().is_empty(),
-                "{when}: OpenRC reports crashed services (rc-status exited {code}):\n{crashed}"
-            );
+            let failed = crate::guest::failed_services(sys.console()?, variant)?;
+            ensure!(failed.is_empty(), "{when}: OpenRC reports services that did not start:\n{failed}");
         }
         InitSystem::Systemd => {
             let (_, state) = sys.code("systemctl is-system-running --wait 2>&1", Budget::Started)?;
@@ -332,7 +329,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
         let (next, before) = cut_at(&mut machine, sys, point)?;
         sys = next;
         let word = recover_after(&mut sys, point, &before, &after)?;
-        services_clean(&mut sys, init, &format!("after the cut {} and recover", point.describe()))?;
+        services_clean(&mut sys, &h.variant, init, &format!("after the cut {} and recover", point.describe()))?;
         answers.push(format!("{}: {word}", point.word()));
         remove_program(&mut sys)?;
     }

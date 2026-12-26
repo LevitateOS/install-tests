@@ -11,7 +11,7 @@
 //!    the host name are set (`timedatectl`/`hostnamectl` on systemd, the files
 //!    on OpenRC), a NetworkManager connection is saved (`nmcli connection
 //!    add`, where NetworkManager is installed), a CUPS queue is added
-//!    (`lpadmin`, LevitateOS only, where CUPS is installed) and the login
+//!    (`lpadmin`, only where CUPS is installed) and the login
 //!    screen's guest entry is switched off in `/etc/reclogin.conf` (where the
 //!    login screen is installed). What an install does not have is named in
 //!    the evidence, never passed silently.
@@ -553,6 +553,10 @@ pub(super) fn shipped_entry(os_id: &str, slot: Slot) -> String {
     format!("{}-shipped.conf", recab::layout_name(os_id, Some(slot)))
 }
 
+/// OpenRC starts cupsd after the login screen and the console login does not
+/// wait for it: give it 60 s (nothing on systemd, where its socket is waited on).
+const WAIT_CUPSD: &str = "if command -v rc-service >/dev/null; then i=0; while [ $i -lt 60 ] && ! LC_ALL=C lpstat -r 2>&1 | grep -q 'is running'; do sleep 1; i=$((i+1)); done; fi";
+
 /// The settings every topic-01 scenario changes.
 pub(super) struct Settings {
     pub user: String,
@@ -632,8 +636,9 @@ impl Settings {
             ))
             .context("saving a NetworkManager connection")?;
         }
-        let cups = init == InitSystem::Systemd && !sys.probe("command -v lpadmin")?.is_empty();
+        let cups = !sys.probe("command -v lpadmin")?.is_empty();
         if cups {
+            sys.sh(WAIT_CUPSD)?;
             sys.sh(&format!(
                 "lpadmin -p {} -v socket://127.0.0.1:9100 -E 2>&1",
                 self.queue
@@ -695,6 +700,7 @@ impl Settings {
             );
         }
         if applied.cups {
+            sys.sh(WAIT_CUPSD)?;
             let (code, out) = sys.code(&format!("lpstat -v {} 2>&1", self.queue), Budget::Command)?;
             ensure!(code == 0, "{when}: CUPS does not know the queue {} (lpstat exit {code}):\n{out}", self.queue);
             // cupsd writes printers.conf lazily (DirtyCleanInterval, 30 s by

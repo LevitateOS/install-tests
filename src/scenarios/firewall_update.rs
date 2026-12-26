@@ -61,7 +61,7 @@ pub(super) fn run(h: &Harness, iso: &Path, run_dir: &Path) -> Result<String> {
     let repo = &h.variant.repo_root;
     ensure!(
         h.variant.contract.profile.init == InitSystem::Systemd,
-        "no AcornOS release with firewalld is published"
+        "AcornOS updates are supported from 1.2 on, and no AcornOS release of 1.2 or later has firewalld"
     );
     let from_serial = match h.selection.from_release {
         Some(serial) => serial,

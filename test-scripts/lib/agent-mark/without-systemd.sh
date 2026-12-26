@@ -42,7 +42,10 @@ clean_up() {
     done >/dev/null 2>&1
     [ ! -e "$OFF" ] || $CLIENT resume --user "$PERSON" >/dev/null 2>&1
     rm -rf "$W"/out/*
+    unlock
 }
+# A refused password counts for pam_faillock, which would lock the account after five.
+unlock() { faillock --user "$PERSON" --reset >/dev/null 2>&1; faillock --user "$OTHER" --reset >/dev/null 2>&1; }
 running() { ls -d "$MARKS/agent-$PERSON_UID"-* "$LOOKS/look-$PERSON_UID"-* 2>/dev/null; }
 records() { wc -l <"$RECORDS" 2>/dev/null || echo 0; }
 clean() { tr -d '\r' >"$1"; }

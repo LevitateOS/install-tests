@@ -145,6 +145,12 @@ case "$SCENARIO_SUSPENDLOCK_PHASE" in
         section_header "Locked"
         test_command "The $SCENARIO_DESKTOP desktop still runs" "eventually desktop_runs"
         test_command "The session is locked" "is_locked"
+        # XScreenSaver's daemon maps no window: without xscreensaver-gfx the
+        # desktop stays visible behind the lock. A check of its own, so that
+        # "not locked" above cannot pass for a lock that covers nothing.
+        if [ "$SCENARIO_DESKTOP" = lxqt ]; then
+            test_command "xscreensaver-gfx covers the screen" "eventually 'runs xscreensaver-gfx \"$USER_ID\"'"
+        fi
         ;;
     *)
         test_command "SCENARIO_SUSPENDLOCK_PHASE is unlocked or locked" "false"

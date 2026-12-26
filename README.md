@@ -134,7 +134,9 @@ them, so updates replace them. A mutable install has no `recab-started` service,
 no `usr/lib/recab` and no recab app launcher; an A/B install has no Updater
 launcher. `test-installed-boot` checks, on an A/B install, that the booted root is
 read-only and the other root mounted read-write at `/run/recab/other`, and on a
-mutable install that recab is there and refuses its A/B commands.
+mutable install that recab is there and refuses its A/B commands. It also checks the security
+baseline (auditing, PAM, the sshd drop-in, module signatures, kexec) and, on
+AcornOS, zram swap, the swap service and the loaded audit rules.
 
 `other-root` boots an existing A/B install through an overlay several times
 (`src/scenarios/other_root.rs`): a file written into the unlocked other root
@@ -337,7 +339,7 @@ update` (A/B) or `recupdate apply` (mutable), and checks the updated system
 command again for its groups. `src/scenarios/finish_update.rs` does and checks
 the second one, here and in `machine-state-1.0`, `late-update-from-1.0` and
 `update-bridge`. Without `--from-release` it runs from
-serial 1 and from the serial the public channel names; a published release
+the serial the public channel names, and on EmberOS also from serial 1; a published release
 whose serial is not below the build's is left out, and when every one is, the
 scenario does not apply. It is not part of `test all`; `docs/release-runbook.md`
 runs it for every release in both modes:
@@ -457,8 +459,7 @@ X and lxqt-session and lxqt-panel), PipeWire and WirePlumber with their sockets
 tool must ask for the password and take it. sudo is asked live, with the password
 piped to `sudo -S`. doas reads a password only from a terminal, so on AcornOS
 this is shown by its rule, not by a live prompt: read as root, `/etc/doas.conf`
-has `permit persist :wheel` and no general `nopass` rule (Recipe's restricted
-guard has its own command-scoped `nopass` rule), and the user is in `wheel`. After
+has `permit persist :wheel` and no `nopass` rule, and the user is in `wheel`. After
 `loginctl terminate-user` and a wrong password no session starts and
 the login screen is still up. Screenshots `1-greeter.png` to `4-refused.png` go
 into the run folder.
@@ -471,7 +472,8 @@ scenario's domain XML only). After the wake it checks the session is locked:
 LevitateOS `loginctl show-session -p LockedHint` says `yes` with
 `kscreenlocker_greet` running as the user; AcornOS `xscreensaver-command -time`
 run as the user with the `DISPLAY` and `XAUTHORITY` of its `lxqt-session` says
-the screen is locked. A wrong password typed through the keyboard leaves it
+the screen is locked, and `xscreensaver-gfx`, which covers the screen, runs as
+the user. A wrong password typed through the keyboard leaves it
 locked; the right one unlocks it with the same session id, the same desktop
 process ids as before the sleep, and PipeWire still running. A lock asked for
 by the person (`loginctl lock-session` on the user's session; the configured `lock_command` run as

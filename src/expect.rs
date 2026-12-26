@@ -34,7 +34,7 @@ const BOOT_FATAL: &[&str] = &[
 ];
 
 /// Console lines that mean a boot failed under one init system: its own
-/// rescue paths. Service failures are not judged on the console: the
+/// rescue or abort paths. Service failures are not judged on the console: the
 /// installed system's init is asked for them after login
 /// (`test-scripts/lib/init/*.sh`, `svc_failed`), the same on every variant.
 fn init_fatal(init: InitSystem) -> &'static [&'static str] {
@@ -47,7 +47,8 @@ fn init_fatal(init: InitSystem) -> &'static [&'static str] {
             "rescue.target",
             "Timed out waiting for device",
         ],
-        InitSystem::Openrc => &[],
+        // OpenRC has no rescue shell: these are what a failed fsck prints.
+        InitSystem::Openrc => &["rc: Aborting!", "Filesystem errors left uncorrected, aborting", "Filesystems couldn't be fixed"],
     }
 }
 

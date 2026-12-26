@@ -6,7 +6,7 @@
 //! must be above the published ones it updates from). The releases it updates from are
 //! published releases of this OS, downloaded once into `.artifacts/releases-cache/` and checked
 //! against the committed production keys (`crate::release_cache`): by default the serial the
-//! public channel names now, and on EmberOS and AcornOS also serial 1 (the first release);
+//! public channel names now, and on EmberOS also serial 1 (the first release);
 //! `--from-release <os>-<serial>` names one. A published release whose serial is not below
 //! this build's is left out; when every one is, the scenario does not apply.
 //!
@@ -96,8 +96,8 @@ const HOME_FILE: &str = "/home/update-scenario/kept.txt";
 const STATE_DIR: &str = "/var/lib/recupdate";
 /// Where `recupdate fetch` keeps a release, one folder per serial.
 const RECUPDATE_CACHE: &str = "/var/cache/recupdate";
-/// The OpenRC daily notice job.
-const PERIODIC_NOTICE: &str = "/etc/periodic/daily/recupdate-notice";
+/// The OpenRC daily notice job: run every hour, it does its work once a day.
+const PERIODIC_NOTICE: &str = "/etc/periodic/hourly/recupdate-notice";
 /// The systemd daily notice service.
 const NOTICE_SERVICE: &str = "recupdate-notice.service";
 /// What a program prints when the loader cannot find a library (glibc, musl).
@@ -216,7 +216,7 @@ impl ToBase {
 }
 
 /// The published releases to update from: `--from-release`, else the channel's, and serial 1
-/// except on LevitateOS.
+/// on EmberOS.
 fn from_serials(h: &Harness, os_id: &str, to: u64) -> Result<Vec<u64>> {
     let repo = &h.variant.repo_root;
     let mut serials = match h.selection.from_release {
@@ -225,8 +225,8 @@ fn from_serials(h: &Harness, os_id: &str, to: u64) -> Result<Vec<u64>> {
             let channel = release_cache::channel_serial(repo, os_id).with_context(|| {
                 format!("reading the public channel of {os_id}; to update from one published release without it, pass --from-release {os_id}-<serial>")
             })?;
-            // LevitateOS updates start at 1.2: nobody has 1.0 (serial 1).
-            if os_id == "levitateos" { vec![channel] } else { vec![1, channel] }
+            // LevitateOS and AcornOS updates start at 1.2: nobody has their 1.0 (serial 1).
+            if os_id == "levitateos" || os_id == "acornos" { vec![channel] } else { vec![1, channel] }
         }
     };
     serials.sort_unstable();
@@ -570,8 +570,10 @@ fn daily_notice(console: &mut Console, init: InitSystem, env: &str, to: u64) -> 
     ok(console, &format!("rm -f {STATE_DIR}/available.json"), Budget::Command)?;
     match init {
         InitSystem::Openrc => {
-            // The job waits a random time of up to one hour first: a `sleep` that returns at once
-            // stands in for that wait only.
+            // The job does nothing within a day of its last success, so its stamp goes first. It
+            // waits a random time of up to one hour: a `sleep` that returns at once stands in for
+            // that wait only.
+            ok(console, &format!("rm -f {STATE_DIR}/notice.stamp"), Budget::Command)?;
             ok(
                 console,
                 &format!(
@@ -911,12 +913,8 @@ fn update_from(
     // The init system reports nothing failed.
     match init {
         InitSystem::Openrc => {
-            // rc-status --crashed exits 1 when it lists none, 0 when it lists some.
-            let (code, crashed) = run_code(console, "rc-status --crashed 2>&1", Budget::Command)?;
-            ensure!(
-                code == 1 && crashed.trim().is_empty(),
-                "OpenRC reports crashed services on the updated system (rc-status exited {code}):\n{crashed}"
-            );
+            let failed = crate::guest::failed_services(console, variant)?;
+            ensure!(failed.is_empty(), "OpenRC reports services that did not start on the updated system:\n{failed}");
         }
         InitSystem::Systemd => {
             let (_, state) = run_code(console, "systemctl is-system-running --wait 2>&1", Budget::Started)?;
