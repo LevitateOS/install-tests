@@ -92,10 +92,12 @@ if grep -q '^ID=emberos$' /etc/os-release; then
         section_header "EmberOS server"
         test_command "NetworkManager is enabled and active" "systemctl is-enabled NetworkManager.service && systemctl is-active --quiet NetworkManager.service"
         test_command "Wired networking is visible to NetworkManager" "nmcli -t -f TYPE device | grep -qx ethernet"
-        test_command "firewalld is enabled and active" "systemctl is-enabled firewalld.service && systemctl is-active --quiet firewalld.service"
-        test_command "The public zone allows SSH" "firewall-cmd --zone=public --query-service=ssh"
-        test_command "The public zone leaves port 9090 closed" "! firewall-cmd --zone=public --query-port=9090/tcp"
-        test_command "The web console service definition is installed" "test -f /usr/lib/firewalld/services/recweb.xml"
+        # recfirewall is enabled with a link in /usr, not in /etc.
+        test_command "recfirewall is enabled and active" "test -L /usr/lib/systemd/system/sysinit.target.wants/recfirewall.service && systemctl is-active --quiet recfirewall.service"
+        test_command "The firewall's rules are in force and locked" "s=\$(recfirewall state --json) && printf '%s' \"\$s\" | grep -Eq '\"active\": ?\"matches\"' && printf '%s' \"\$s\" | grep -Eq '\"locked\": ?true'"
+        test_command "The firewall opens SSH" "s=\$(recfirewall check 22/tcp --json) && ! printf '%s' \"\$s\" | grep -Eq '\"cause\": ?\"no_opening\"'"
+        test_command "The firewall leaves port 9090 closed" "! grep -q '9090' /etc/recfirewall.toml"
+        test_command "firewalld is gone" "test ! -e /usr/lib/firewalld && ! command -v firewall-cmd"
         test_command "recweb socket is enabled and recweb is not running yet" "systemctl is-enabled recweb.socket && systemctl is-active --quiet recweb.socket && ! systemctl is-active --quiet recweb.service"
         test_command "restic is installed" "command -v restic >/dev/null && restic version >/dev/null"
         restic_roundtrip() {

@@ -110,6 +110,8 @@ pub(super) struct Machine<'a> {
     vars: PathBuf,
     pub run_dir: &'a Path,
     pub boots: usize,
+    /// Forward the guest's SSH port to the host.
+    pub ssh: bool,
     /// root's password as the next boot's settings hold it.
     pub root_password: String,
 }
@@ -138,6 +140,7 @@ impl<'a> Machine<'a> {
             vars,
             run_dir,
             boots: 0,
+            ssh: false,
             root_password: crate::expect::root_password(&h.variant).to_owned(),
         }
     }
@@ -160,6 +163,7 @@ impl<'a> Machine<'a> {
             flavour: self.flavour,
             vars: Vars::Existing(&self.vars),
             serial_log: Some(&log),
+            ssh: if self.ssh { session::Ssh::Free } else { session::Ssh::None },
             ..VmSpec::new(&self.h.variant, self.scenario)
         })?;
         Ok((vm, log))

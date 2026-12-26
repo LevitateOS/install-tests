@@ -44,9 +44,9 @@ use crate::qemu::wait_installed_boot;
 use crate::story::mask;
 
 /// The key of the release test, which the owner puts there.
-const KEY: &str = ".config/levitate-test/opencode.key";
+pub(super) const KEY: &str = ".config/levitate-test/opencode.key";
 /// The model. Never one that is free.
-const MODEL: &str = "opencode-go/deepseek-v4.1-flash";
+pub(super) const MODEL: &str = "opencode-go/deepseek-v4.1-flash";
 /// How often each question is asked.
 const TIMES: usize = 3;
 /// How long one question may take, with what it installs.
@@ -95,16 +95,32 @@ impl Ask {
 }
 
 pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<String> {
-    require_mode(install, InstallMode::Ab, ScenarioId::RecmcpAgent)?;
-    ensure!(install.flavour == Flavour::Desktop, "recmcp-agent needs a desktop install, this is a {} install", install.flavour);
+    with_key(install, ScenarioId::RecmcpAgent, run_dir, |disk, key, serial_log| {
+        with_opencode(h, install, ScenarioId::RecmcpAgent, disk, run_dir, serial_log, |_| Ok(()), |root, mine, me, start| {
+            interview(root, mine, me, start, key, run_dir)
+        })
+    })
+}
+
+/// Run `drive` with a throwaway disk and the model's key, which is searched for
+/// in everything the run leaves. Without the key file nothing starts, and the
+/// scenario is not run.
+pub(super) fn with_key(
+    install: &InstallRun,
+    scenario: ScenarioId,
+    run_dir: &Path,
+    drive: impl FnOnce(&Throwaway, &Path, &Path) -> Result<String>,
+) -> Result<String> {
+    require_mode(install, InstallMode::Ab, scenario)?;
+    ensure!(install.flavour == Flavour::Desktop, "{scenario} needs a desktop install, this is a {} install", install.flavour);
     let home = std::env::var_os("HOME").context("HOME is not set")?;
     let key = PathBuf::from(home).join(KEY);
     if fs::metadata(&key).map_or(0, |file| file.len()) < 8 {
-        return Err(NotRunHere(format!("there is no key for the model in ~/{KEY}; recmcp-agent was not run, and that is no pass")).into());
+        return Err(NotRunHere(format!("there is no key for the model in ~/{KEY}; {scenario} was not run, and that is no pass")).into());
     }
     let disk = Throwaway::new(install, run_dir)?;
     let serial_log = run_dir.join("serial.log");
-    let result = drive(h, install, &disk, &key, run_dir, &serial_log);
+    let result = drive(&disk, &key, &serial_log);
     // From here the VM is gone. First the key, then what is kept.
     let clean = no_key_left(&key, run_dir);
     drop(disk);
@@ -117,7 +133,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
 }
 
 /// The run's disk and UEFI variables, gone when this is dropped.
-struct Throwaway {
+pub(super) struct Throwaway {
     disk: PathBuf,
     vars: PathBuf,
 }
@@ -174,14 +190,27 @@ fn holds(path: &Path, key: &Path) -> Result<bool> {
     Ok(ended.code() != Some(1))
 }
 
-fn drive(h: &Harness, install: &InstallRun, disk: &Throwaway, key: &Path, run_dir: &Path, serial_log: &Path) -> Result<String> {
+/// Boot the disk, let `prepare` at root's console, let the harness in as the
+/// person, install OpenCode, and run `work` with root's shell, the person's and
+/// the way to start a command as them. Then power off.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn with_opencode(
+    h: &Harness,
+    install: &InstallRun,
+    scenario: ScenarioId,
+    disk: &Throwaway,
+    run_dir: &Path,
+    serial_log: &Path,
+    prepare: impl FnOnce(&mut dyn Guest) -> Result<()>,
+    work: impl FnOnce(&mut dyn Guest, &mut dyn Guest, &Person, &dyn Fn(&str) -> Result<Command>) -> Result<String>,
+) -> Result<String> {
     let mut vm = session::spawn(VmSpec {
         disk: Some(&disk.disk),
         flavour: install.flavour,
         vars: Vars::Existing(&disk.vars),
         ssh: Ssh::Free,
         serial_log: Some(serial_log),
-        ..VmSpec::new(&h.variant, ScenarioId::RecmcpAgent)
+        ..VmSpec::new(&h.variant, scenario)
     })?;
     let port = vm.ssh_port()?;
     let login = Login { key: h.login()?.key.clone(), user: UI_USER.to_owned() };
@@ -195,6 +224,7 @@ fn drive(h: &Harness, install: &InstallRun, disk: &Throwaway, key: &Path, run_di
     // make that answer exist before the interview, as it does on a used system.
     sh(console, "recupdate notice && test -s /var/lib/recupdate/available.json")
         .context("the daily update check writes the answer `system` reads")?;
+    prepare(console)?;
     sh(
         console,
         &format!(
@@ -212,7 +242,7 @@ fn drive(h: &Harness, install: &InstallRun, disk: &Throwaway, key: &Path, run_di
     };
     let me = Person::new(UI_USER, UI_PASSWORD);
     me.ok(console, "recipe install opencode", Budget::Stage).context("installing OpenCode as the website says")?;
-    let evidence = interview(console, &mut remote, &me, &start, key, run_dir)?;
+    let evidence = work(console, &mut remote, &me, &start)?;
     // What the disk holds is searched, so it must have arrived there.
     vm.shutdown_from_guest("poweroff")?;
     Ok(evidence)
@@ -232,7 +262,7 @@ fn remote_command(port: u16, key: &Path, run_dir: &Path) -> Command {
 }
 
 /// OpenCode's server, as long as this lives.
-struct Server(Child);
+pub(super) struct Server(Child);
 
 impl Drop for Server {
     fn drop(&mut self) {
@@ -256,15 +286,14 @@ fn start_opencode(start: &dyn Fn(&str) -> Result<Command>, key: &Path, folder: &
     Ok(Server(child))
 }
 
-/// Ask everything. `root` is root's shell, `mine` the person's.
-fn interview(
-    root: &mut dyn Guest,
+/// OpenCode's server, started in an empty folder of the person's and connected
+/// to the system's MCP server. The folder's physical path comes with it.
+pub(super) fn serve_opencode(
     mine: &mut dyn Guest,
     me: &Person,
     start: &dyn Fn(&str) -> Result<Command>,
     key: &Path,
-    run_dir: &Path,
-) -> Result<String> {
+) -> Result<(Server, String)> {
     let wanted = format!("/home/{}/new", me.name);
     login_shell(mine, &format!("mkdir -p {wanted}")).context("making the empty folder")?;
     // OpenCode keys its locations by the working directory it sees: `process.cwd()`
@@ -278,7 +307,7 @@ fn interview(
         login_shell(mine, "opencode service status || true")?.lines().all(|line| !line.contains("http://")),
         "a server of OpenCode runs already, without the key"
     );
-    let _server = start_opencode(start, key, &folder)?;
+    let server = start_opencode(start, key, &folder)?;
     wait_for(mine, "OpenCode's start", &in_login_shell("opencode service status | grep -q http://"), 120)?;
     wait_for(
         mine,
@@ -287,6 +316,19 @@ fn interview(
         120,
     )?;
     ensure!(login_shell(mine, &format!("ls -A {folder}"))?.is_empty(), "the folder OpenCode was started in is not empty");
+    Ok((server, folder))
+}
+
+/// Ask everything. `root` is root's shell, `mine` the person's.
+fn interview(
+    root: &mut dyn Guest,
+    mine: &mut dyn Guest,
+    me: &Person,
+    start: &dyn Fn(&str) -> Result<Command>,
+    key: &Path,
+    run_dir: &Path,
+) -> Result<String> {
+    let (_server, folder) = serve_opencode(mine, me, start, key)?;
 
     let mut told = Vec::new();
     let mut wrong = Vec::new();
@@ -298,7 +340,7 @@ fn interview(
         for time in 1..=TIMES {
             let name = format!("{}-{time}", ask.key());
             let before = picture(root)?;
-            let session = ask_once(mine, &folder, ask, &name, run_dir)?;
+            let session = ask_once(mine, &folder, &ask.words(), &name, run_dir)?;
             let first = first_tool(&session)?;
             let judged = first_is_ours(ask, &first).and_then(|()| answer_is_right(root, me, ask, &answer_of(&session), &before));
             if let Err(why) = judged {
@@ -335,11 +377,11 @@ fn login_shell(mine: &mut dyn Guest, command: &str) -> Result<String> {
 
 /// Ask one question in a new session, answer what the server asks the person,
 /// and return the recorded session.
-fn ask_once(mine: &mut dyn Guest, folder: &str, ask: Ask, name: &str, run_dir: &Path) -> Result<Value> {
+pub(super) fn ask_once(mine: &mut dyn Guest, folder: &str, words: &str, name: &str, run_dir: &Path) -> Result<Value> {
     let base = format!("/tmp/mcptest-{name}");
     let line = format!(
         "cd {folder} && opencode run --title {name} --format json --model {MODEL} {} </dev/null > {base}.jsonl 2> {base}.err; echo $? > {base}.ended",
-        shell_quote(&ask.words())
+        shell_quote(words)
     );
     sh(mine, &format!("rm -f {base}.*; setsid {} </dev/null >/dev/null 2>&1 & sleep 1", in_login_shell(&line)))?;
     let forms = format!("/api/form?location%5Bdirectory%5D={}", folder.replace('/', "%2F"));

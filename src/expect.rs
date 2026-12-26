@@ -154,6 +154,10 @@ impl Evidence {
             | ScenarioId::RecmcpLimits
             | ScenarioId::RecmcpEvents
             | ScenarioId::RecmcpAgent
+            | ScenarioId::Firewall
+            | ScenarioId::FirewallUpdate
+            | ScenarioId::FirewallContainers
+            | ScenarioId::FirewallAgent
             | ScenarioId::AgentMark
             | ScenarioId::AgentLook
             | ScenarioId::ChannelTrust

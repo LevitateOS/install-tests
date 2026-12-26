@@ -18,7 +18,8 @@
 //!    with a program of root's runs. `enable` is asked for every service the
 //!    image ships, without saying yes, and every refusal must be one this test
 //!    expects. The list is enable.txt in the run folder.
-//! 5. A port opens, and is still open after `firewall-cmd --reload`.
+//! 5. `firewall_change` opens a port for private addresses, and it is still open
+//!    after `recfirewall load`.
 //! 6. /etc/motd is set back for the next start. /etc/reclogin.conf and
 //!    /etc/sudoers are refused and stay.
 //! 7. A restart is refused while `recipe --system install` or `recab copy`
@@ -53,6 +54,7 @@ use recqemu::{Guest, shell_quote};
 use serde_json::{Value, json};
 
 use super::ab_trial::clean_listing;
+use super::firewall_net;
 use super::install::{UI_PASSWORD, UI_USER};
 use super::machine_state::{BOOTED, Machine, require_mode};
 use super::mcp::{
@@ -98,7 +100,7 @@ fn changes(host: Host) -> Vec<(&'static str, Value, String)> {
         ("undo_settings", json!({ "path": "/etc/motd" }), CHANGE),
         ("service", json!({ "action": "stop", "name": "sshd.service" }), CHANGE),
         ("service", json!({ "action": "start", "name": "sshd.service" }), CHANGE),
-        ("firewall", json!({ "action": "open", "port": PORT }), CHANGE),
+        ("firewall_change", open_port(), CHANGE),
         ("restart", json!({}), CHANGE),
     ];
     all.into_iter()
@@ -112,8 +114,8 @@ const KEPT_OPENRC: [(&str, &str); 16] = [
     ("stop", "syslog"),
     ("restart", "klogd"),
     ("stop", "udev"),
-    ("stop", "firewalld"),
-    ("disable", "firewalld"),
+    ("stop", "recfirewall"),
+    ("disable", "recfirewall"),
     ("stop", "polkit"),
     ("restart", "polkit"),
     ("stop", "reclogin"),
@@ -133,8 +135,8 @@ const KEPT: [(&str, &str); 16] = [
     ("stop", "systemd-journald.service"),
     ("restart", "systemd-logind.service"),
     ("stop", "systemd-udevd.service"),
-    ("stop", "firewalld.service"),
-    ("disable", "firewalld.service"),
+    ("stop", "recfirewall.service"),
+    ("disable", "recfirewall.service"),
     ("stop", "polkit.service"),
     ("restart", "polkit.service"),
     ("stop", "reclogin.service"),
@@ -743,27 +745,30 @@ fn every_service(guest: &mut dyn Guest, mcp: &mut Mcp, run_dir: &Path) -> Result
     Ok(format!("{refused} refused as meant, {allowed} not"))
 }
 
-/// The port is open in the running firewall and in what it starts with, or in neither.
+fn open_port() -> Value {
+    json!({ "action": "open", "port": PORT, "from": "private", "why": "A test of recmcp's limits" })
+}
+
+/// The port is in the firewall's file or not, and the rules in force are the file's.
 fn port_is(guest: &mut dyn Guest, open: bool, when: &str) -> Result<()> {
-    for what in ["", "--permanent "] {
-        let zones = sh(guest, &format!("firewall-cmd {what}--list-all-zones"))?;
-        ensure!(
-            zones.contains(PORT) == open,
-            "{when}: `firewall-cmd {what}--list-all-zones` shows {PORT} as {}",
-            if open { "closed" } else { "open" }
-        );
-    }
+    let state = firewall_net::state(guest)?;
+    ensure!(state["active"] == "matches", "{when}: the rules in force are not the file's: {state}");
+    ensure!(
+        firewall_net::openings(&state)?.contains_key(PORT) == open,
+        "{when}: `recfirewall state` shows {PORT} as {}: {state}",
+        if open { "closed" } else { "open" }
+    );
     Ok(())
 }
 
 /// Step 5.
 fn port_opens(guest: &mut dyn Guest, mcp: &mut Mcp) -> Result<()> {
     port_is(guest, false, "before")?;
-    mcp.no(guest, "firewall", json!({ "action": "open", "port": PORT }), PORT)?;
-    mcp.yes(guest, "firewall", json!({ "action": "open", "port": PORT }), PORT)?;
+    mcp.no(guest, "firewall_change", open_port(), PORT)?;
+    mcp.yes(guest, "firewall_change", open_port(), PORT)?;
     port_is(guest, true, "after opening it")?;
-    sh(guest, "firewall-cmd --reload")?;
-    port_is(guest, true, "after `firewall-cmd --reload`")
+    sh(guest, "recfirewall load")?;
+    port_is(guest, true, "after `recfirewall load`")
 }
 
 /// Step 6.
@@ -801,12 +806,12 @@ fn after_the_restart(guest: &mut dyn Guest, mcp: &mut Mcp, host: Host) -> Result
         sh(guest, &format!("grep -qxF '{MARK}' {file}")).with_context(|| format!("{file} is not as the person made it"))?;
     }
     sh(guest, "test ! -e /run/mcptest-home").context("the script in the person's home ran as root at the start")?;
-    wait_for(guest, "the firewall", "firewall-cmd --state", 120)?;
+    wait_for(guest, "the firewall", "recfirewall state --json | grep -Eq '\"locked\": ?true'", 120)?;
     port_is(guest, true, "after the restart")?;
-    mcp.yes(guest, "firewall", json!({ "action": "close", "port": PORT }), PORT)?;
+    mcp.yes(guest, "firewall_change", json!({ "action": "close", "port": PORT }), PORT)?;
     port_is(guest, false, "after closing it")?;
-    sh(guest, "firewall-cmd --reload")?;
-    port_is(guest, false, "after closing it and `firewall-cmd --reload`")?;
+    sh(guest, "recfirewall load")?;
+    port_is(guest, false, "after closing it and `recfirewall load`")?;
     journal_has(
         guest,
         -1,
@@ -816,10 +821,10 @@ fn after_the_restart(guest: &mut dyn Guest, mcp: &mut Mcp, host: Host) -> Result
             "grant taken back",
             "refused for lack of a grant",
             "services.do begins",
-            "network.port begins",
+            "firewall.change begins",
             "recab.settings-reset begins",
             "system.restart begins",
         ],
     )?;
-    journal_has(guest, 0, &["network.port begins"])
+    journal_has(guest, 0, &["firewall.change begins"])
 }

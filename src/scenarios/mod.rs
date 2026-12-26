@@ -50,6 +50,10 @@ mod uefi;
 mod boot_other_no_efivars;
 mod esp_checks;
 mod esp_private;
+mod firewall;
+mod firewall_agent;
+mod firewall_net;
+mod firewall_update;
 mod firmware_entry_prepopulated;
 mod loader_refresh;
 mod shared_esp_foreign_fallback;
@@ -172,7 +176,7 @@ impl Inputs {
         let container = (scenario == ScenarioId::Container)
             .then(|| resolve_container(repo, distro_id))
             .transpose()?;
-        let channel_serial = (scenario == ScenarioId::Update && options.from_release.is_none())
+        let channel_serial = (matches!(scenario, ScenarioId::Update | ScenarioId::FirewallUpdate) && options.from_release.is_none())
             .then(|| {
                 let os_id = load_variant(repo, distro_id)?.contract.identity.os_id;
                 release_cache::channel_serial(repo, &os_id)
@@ -534,6 +538,7 @@ pub fn run(
                 | ScenarioId::ChannelTrust
                 | ScenarioId::ChannelCompat10
                 | ScenarioId::Container
+                | ScenarioId::FirewallContainers
         )
     });
     let harness = Harness::new(repo, distro_id, options, boots)?;
@@ -613,6 +618,7 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Outcome> {
                 | ScenarioId::RecmcpMorning
                 | ScenarioId::RecmcpLimits
                 | ScenarioId::RecmcpAgent
+                | ScenarioId::FirewallAgent
         )
     {
         let why = format!(
@@ -771,6 +777,18 @@ fn run_one(h: &Harness, scenario: ScenarioId, force: bool) -> Result<Outcome> {
             ScenarioId::RecmcpLimits => recmcp_limits::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::RecmcpEvents => recmcp_events::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::RecmcpAgent => recmcp_agent::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::Firewall => firewall::run(h, inputs.install(scenario)?, &run.dir),
+            ScenarioId::FirewallUpdate => firewall_update::run(h, inputs.iso(scenario)?, &run.dir),
+            // Published ports and guests are what the real programs make of them;
+            // a stand-in would prove nothing. recfirewall's own side of bridges,
+            // with br_netfilter loaded, is in `firewall`.
+            ScenarioId::FirewallContainers => Err(NotRunHere(
+                "no recipe installs Podman, Docker or libvirt on LevitateOS, EmberOS or AcornOS, so the real programs \
+                 cannot be tried (docs/recfirewall.md, section 8); firewall-containers was not run, and that is no pass"
+                    .to_string(),
+            )
+            .into()),
+            ScenarioId::FirewallAgent => firewall_agent::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::AgentLook => agent_look::run(h, inputs.install(scenario)?, &run.dir),
             ScenarioId::AgentMark => {
                 agent_mark::run(h, inputs.install.as_ref(), inputs.from_release, &run.dir)
@@ -1693,7 +1711,7 @@ fn scenario_input_fingerprint(
         parts.push("driver:ui".to_string());
     }
     parts.push(format!("scenario:{scenario};flavour:{}", inputs.flavour));
-    if scenario == ScenarioId::Update {
+    if matches!(scenario, ScenarioId::Update | ScenarioId::FirewallUpdate) {
         parts.push(format!("from-release:{:?};channel:{:?}", inputs.from_release, inputs.channel_serial));
     }
     if !inputs.injection.is_empty() {
@@ -2335,6 +2353,19 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "the account cannot read the system's journal",
             "recab says what became of a root in other words than recmcp reads",
             "mcp.log in the run folder has every request and answer",
+        ],
+        ScenarioId::Firewall => &[
+            "docs/recfirewall.md says what recfirewall does at each step; mcp.log in the run folder has every request and answer",
+            "the guest has no `ip netns`, veth or br_netfilter: the other machines are namespaces in the guest",
+        ],
+        ScenarioId::FirewallUpdate => &[
+            "update.log in the run folder has what the update printed",
+            "recfirewall's taking over (tools/recfirewall/src/firewalld.rs) or recipes/firewall.rhai",
+        ],
+        ScenarioId::FirewallContainers => &["no recipe installs a container program"],
+        ScenarioId::FirewallAgent => &[
+            "improve recmcp's tool descriptions or recfirewall's answers, never the question",
+            "the sessions are kept in the run folder",
         ],
         ScenarioId::RecmcpAgent => &[
             "the model looked around by itself first: improve recmcp's instructions or its tool descriptions, never the question",

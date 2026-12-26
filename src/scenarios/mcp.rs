@@ -243,20 +243,20 @@ part programs ls /usr/lib/recipe/profile/bin
 part spare-programs ls $o/usr/lib/recipe/profile/bin
 echo "== grants"; (cd /var/lib/recmcp/grants 2>/dev/null && sha256sum *) 2>&1; ls -l /etc/sudoers.d 2>&1
 if [ -d /run/systemd/system ]; then
-    for unit in sshd firewalld chronyd NetworkManager reclogin recab-started systemd-journald mcptest-home mcptest-pulls mcptest-plain; do
+    for unit in sshd recfirewall chronyd NetworkManager reclogin recab-started systemd-journald mcptest-home mcptest-pulls mcptest-plain; do
         part $unit systemctl --no-pager show -p LoadState,ActiveState,MainPID,UnitFileState,InvocationID $unit.service
     done
     echo "== enabled"; systemctl list-unit-files --state=enabled --no-legend --no-pager
 fi
 if [ -d /run/openrc ]; then
     echo "== services"; ls /run/openrc/started /run/openrc/inactive /run/openrc/failed 2>&1
-    for name in sshd firewalld chronyd; do [ -f /run/$name.pid ] && part $name-pid cat /run/$name.pid; done
+    for name in sshd recfirewall chronyd; do [ -f /run/$name.pid ] && part $name-pid cat /run/$name.pid; done
     echo "== enabled"; ls /etc/runlevels/* 2>&1
     echo "== doas"; ls -l /etc/doas.d 2>&1; sha256sum /etc/doas.conf /etc/doas.d/* /etc/init.d/* /etc/conf.d/* 2>&1
 fi
-if command -v firewall-cmd >/dev/null 2>&1; then
-    part firewall firewall-cmd --list-all
-    part firewall-kept firewall-cmd --permanent --list-all
+if command -v recfirewall >/dev/null 2>&1; then
+    part firewall cat /etc/recfirewall.toml
+    part firewall-in-force nft list chain inet recfirewall input
 fi
 part settings sha256sum /etc/motd /etc/reclogin.conf /etc/sudoers /etc/shadow
 echo "== end"
