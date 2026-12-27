@@ -67,8 +67,8 @@ pub struct VmSpec<'a> {
     /// Settings for the live init; only live boots read them.
     pub injection: Option<&'a BootInjection>,
     pub serial: Serial,
-    /// Advertise S3 suspend-to-RAM to the guest (the scenario suspends the
-    /// domain with `loginctl suspend` and wakes it with `dompmwakeup`).
+    /// Advertise S3 suspend-to-RAM to the guest, with a screen that survives
+    /// it (the scenario suspends the guest and wakes it with `dompmwakeup`).
     pub suspend_to_mem: bool,
     /// How the writable disks' flushes reach the host. The harness's disks are
     /// thrown away after the run (`Throwaway`); a VM a person keeps

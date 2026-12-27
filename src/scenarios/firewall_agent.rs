@@ -26,7 +26,7 @@ use recqemu::Guest;
 use serde_json::Value;
 
 use super::firewall_net::{self as net, expect, Device};
-use super::mcp::{journal_has, sh, Person};
+use super::mcp::{journal_has, sh, Host, Person};
 use super::recmcp_agent::{ask_once, serve_opencode, with_key, with_opencode, MODEL};
 use super::{Harness, InstallRun, ScenarioId};
 
@@ -38,6 +38,7 @@ Let the devices in my home reach it, and nothing more than that.";
 
 pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<String> {
     let probe = net::build_probe(&h.variant.repo_root, run_dir)?;
+    let host = Host(h.variant.contract.profile.init);
     with_key(
         install,
         ScenarioId::FirewallAgent,
@@ -56,7 +57,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
                 run_dir,
                 serial_log,
                 prepare,
-                |root, mine, me, start| interview(root, mine, me, start, key, run_dir),
+                |root, mine, me, start| interview(root, mine, me, host, start, key, run_dir),
             )
         },
     )
@@ -66,16 +67,15 @@ fn interview(
     root: &mut dyn Guest,
     mine: &mut dyn Guest,
     me: &Person,
+    host: Host,
     start: &dyn Fn(&str) -> Result<Command>,
     key: &Path,
     run_dir: &Path,
 ) -> Result<String> {
     let (_server, folder) = serve_opencode(mine, me, start, key)?;
-    let (ended, said) = me.sudo(root, "sudo recmcp allow change")?;
-    ensure!(
-        ended == 0,
-        "`sudo recmcp allow change` exited {ended}:\n{said}"
-    );
+    let change = host.root("recmcp allow change");
+    let (ended, said) = me.sudo(root, &change)?;
+    ensure!(ended == 0, "`{change}` exited {ended}:\n{said}");
     sh(
         root,
         &format!("cp /etc/recfirewall.toml {}/before.toml", net::DIR),

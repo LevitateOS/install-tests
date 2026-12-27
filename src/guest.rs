@@ -22,11 +22,21 @@ fn backend_file(init: InitSystem) -> String {
     format!("lib/init/{}.sh", init.as_str())
 }
 
+/// What a command that failed printed: over SSH stderr comes apart, and the
+/// reason is most often there.
+fn said(outcome: &Outcome) -> String {
+    let stderr = match outcome {
+        Outcome::Exited { stderr, .. } => stderr.as_str(),
+        Outcome::TimedOut { .. } => "",
+    };
+    format!("{}\n{stderr}", outcome.output().trim()).trim().to_owned()
+}
+
 /// Run `command`, failing unless it exits 0 within `budget`.
 pub fn run(guest: &mut dyn Guest, what: &str, command: &str, budget: Budget) -> Result<String> {
     match guest.exec(command, budget.get())? {
         Outcome::Exited { code: 0, output, .. } => Ok(output),
-        outcome => bail!("{what} failed ({}): {}", outcome.describe(), outcome.output().trim()),
+        outcome => bail!("{what} failed ({}): {}", outcome.describe(), said(&outcome)),
     }
 }
 
@@ -82,7 +92,7 @@ pub fn failed_services(guest: &mut dyn Guest, variant: &Variant) -> Result<Strin
     install_lib(guest, variant)?;
     match backend(guest, variant, "svc_failed", Budget::Command)? {
         Outcome::Exited { code: 0, output, .. } => Ok(output.trim().to_owned()),
-        outcome => bail!("asking the init system for failed services failed ({}): {}", outcome.describe(), outcome.output().trim()),
+        outcome => bail!("asking the init system for failed services failed ({}): {}", outcome.describe(), said(&outcome)),
     }
 }
 
@@ -135,7 +145,7 @@ pub fn run_evidence_within(
             "evidence script {path} failed ({}, pass marker {}):\n{}",
             outcome.describe(),
             if marker { "printed" } else { "missing" },
-            outcome.output().trim()
+            said(&outcome)
         );
     }
     Ok(format!("{} passed", evidence.script))

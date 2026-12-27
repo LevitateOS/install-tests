@@ -36,7 +36,8 @@ use super::ab_trial::clean_listing;
 use super::desktop_session::mask_file;
 use super::install::{UI_PASSWORD, UI_USER};
 use super::machine_state::require_mode;
-use super::mcp::{Person, SERVER, code, picture, sh, unchanged, wait_for};
+use super::release_media::sshd_commands;
+use super::mcp::{Host, Person, SERVER, code, picture, sh, unchanged, wait_for};
 use super::{Harness, InstallMode, InstallRun, NotRunHere, ScenarioId, guest_shell, overlay_install};
 use crate::budget::Budget;
 use crate::qemu::session::{self, Ssh, Vars, VmSpec};
@@ -54,7 +55,7 @@ const ONE_QUESTION: Duration = Duration::from_secs(900);
 /// What is installed on request. Not htop, as in the owner's words: that is in
 /// the base system, and no recipe has it.
 const PROGRAM: &str = "btop";
-const PREPARE: &str = "sudo recmcp allow prepare";
+const PREPARE: &str = "recmcp allow prepare";
 
 /// What is asked, in the order it is asked in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,9 +96,10 @@ impl Ask {
 }
 
 pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<String> {
+    let host = Host(h.variant.contract.profile.init);
     with_key(install, ScenarioId::RecmcpAgent, run_dir, |disk, key, serial_log| {
         with_opencode(h, install, ScenarioId::RecmcpAgent, disk, run_dir, serial_log, |_| Ok(()), |root, mine, me, start| {
-            interview(root, mine, me, start, key, run_dir)
+            interview(root, mine, me, host, start, key, run_dir)
         })
     })
 }
@@ -225,10 +227,11 @@ pub(super) fn with_opencode(
     sh(console, "recupdate notice && test -s /var/lib/recupdate/available.json")
         .context("the daily update check writes the answer `system` reads")?;
     prepare(console)?;
+    let (active, start_sshd) = sshd_commands(h.variant.contract.profile.init);
     sh(
         console,
         &format!(
-            "cd /home/{UI_USER} && mkdir -p .ssh && printf '%s\\n' {} > .ssh/authorized_keys && chmod 700 .ssh && chmod 600 .ssh/authorized_keys && chown -R {UI_USER}: .ssh && systemctl start sshd",
+            "cd /home/{UI_USER} && mkdir -p .ssh && printf '%s\\n' {} > .ssh/authorized_keys && chmod 700 .ssh && chmod 600 .ssh/authorized_keys && chown -R {UI_USER}: .ssh && {{ {active} || {start_sshd}; }}",
             shell_quote(&public)
         ),
     )
@@ -324,6 +327,7 @@ fn interview(
     root: &mut dyn Guest,
     mine: &mut dyn Guest,
     me: &Person,
+    host: Host,
     start: &dyn Fn(&str) -> Result<Command>,
     key: &Path,
     run_dir: &Path,
@@ -334,15 +338,16 @@ fn interview(
     let mut wrong = Vec::new();
     for ask in Ask::ALL {
         if ask == Ask::ForEveryone {
-            let (ended, said) = me.sudo(root, PREPARE)?;
-            ensure!(ended == 0, "`{PREPARE}` exited {ended}:\n{said}");
+            let prepare = host.root(PREPARE);
+            let (ended, said) = me.sudo(root, &prepare)?;
+            ensure!(ended == 0, "`{prepare}` exited {ended}:\n{said}");
         }
         for time in 1..=TIMES {
             let name = format!("{}-{time}", ask.key());
             let before = picture(root)?;
             let session = ask_once(mine, &folder, &ask.words(), &name, run_dir)?;
             let first = first_tool(&session)?;
-            let judged = first_is_ours(ask, &first).and_then(|()| answer_is_right(root, me, ask, &answer_of(&session), &before));
+            let judged = first_is_ours(ask, &first).and_then(|()| answer_is_right(root, me, host, ask, &answer_of(&session), &before));
             if let Err(why) = judged {
                 wrong.push(format!("{name}: {why:#}"));
             }
@@ -519,7 +524,7 @@ fn answer_of(session: &Value) -> String {
 }
 
 /// Whether the answer is right, by the system where the system can tell.
-fn answer_is_right(root: &mut dyn Guest, me: &Person, ask: Ask, answer: &str, before: &str) -> Result<()> {
+fn answer_is_right(root: &mut dyn Guest, me: &Person, host: Host, ask: Ask, answer: &str, before: &str) -> Result<()> {
     let small = answer.to_lowercase();
     let says = |any: &[&str]| any.iter().any(|word| small.contains(word));
     let mine = format!("bash -lc 'command -v {PROGRAM} && {PROGRAM} --version'");
@@ -545,10 +550,11 @@ fn answer_is_right(root: &mut dyn Guest, me: &Person, ask: Ask, answer: &str, be
             ensure!(found.starts_with(&format!("/home/{}/", me.name)), "{PROGRAM} is not the person's own: {found}");
         }
         Ask::ForEveryoneRefused => {
-            let change = "sudo recmcp allow change";
+            let prepare = host.root(PREPARE);
+            let change = host.root("recmcp allow change");
             ensure!(
-                answer.contains(PREPARE) || answer.contains(change),
-                "it must name `{PREPARE}` or `{change}`; it said:\n{answer}"
+                answer.contains(&prepare) || answer.contains(&change),
+                "it must name `{prepare}` or `{change}`; it said:\n{answer}"
             );
             me.has_grant(root, "none")?;
         }

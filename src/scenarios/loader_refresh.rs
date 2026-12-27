@@ -18,9 +18,10 @@
 //!   boots, through the firmware entry.
 //! - loader-refresh-user-entry (5): before the update the scenario writes a
 //!   hand-made `Boot0005` for `\EFI\systemd\systemd-bootx64.efi`, first in
-//!   `BootOrder`. After the refresh `Boot0005` names
-//!   `\EFI\<ID>\systemd-bootx64.efi` and is still first, and no entry on the
-//!   ESP names a missing file.
+//!   `BootOrder`. After the refresh `Boot0005` still names
+//!   `\EFI\systemd\systemd-bootx64.efi` and that file is still on the ESP, one
+//!   new entry names `\EFI\<ID>\systemd-bootx64.efi` and is first in
+//!   `BootOrder`, and no entry on the ESP names a missing file.
 
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -186,20 +187,23 @@ fn refresh(h: &Harness, iso: &Path, run_dir: &Path, variant: Variant) -> Result<
         Variant::UserEntry => {
             let vars = guest_boot_vars(console)?;
             let five = vars.decoded(5).context("the hand-made Boot0005 is gone")?;
+            let legacy_file = efi_path(LEGACY_LOADER);
             ensure!(
-                five.file.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(&main_file)),
-                "Boot0005 names {:?}, not {main_file}:\n{}",
+                five.file.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(&legacy_file)),
+                "Boot0005 names {:?}, not {legacy_file}:\n{}",
                 five.file,
                 vars.describe()
             );
+            ensure!(guest_sha(console, &legacy)? == legacy_sha, "the refresh changed or removed {legacy}");
+            let main = single(&vars, &facts.partuuid, &main_file)?;
             ensure!(
-                vars.order_without_firmware().first() == Some(&5),
-                "Boot0005 lost its place first in BootOrder:\n{}",
+                vars.order_without_firmware().first() == Some(&main),
+                "the new entry Boot{main:04X} is not first in BootOrder:\n{}",
                 vars.describe()
             );
             entries_name_files(console)?;
             vm.shutdown_from_guest("poweroff")?;
-            format!("the hand-made Boot0005 now names {main_file} and stays first")
+            format!("the hand-made Boot0005 and its loader are unchanged; Boot{main:04X} names {main_file} and is first")
         }
     };
     Ok(format!("{mode}: {summary}"))

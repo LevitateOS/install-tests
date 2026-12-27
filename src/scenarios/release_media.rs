@@ -34,7 +34,7 @@ fn check(console: &mut dyn Guest, what: &str, command: &str) -> Result<()> {
 }
 
 /// The init system's commands that test whether sshd runs, and start it.
-fn sshd_commands(init: InitSystem) -> (&'static str, &'static str) {
+pub(super) fn sshd_commands(init: InitSystem) -> (&'static str, &'static str) {
     match init {
         InitSystem::Systemd => ("systemctl is-active --quiet sshd.service", "systemctl start sshd"),
         InitSystem::Openrc => ("rc-service sshd status >/dev/null 2>&1", "rc-service sshd start"),

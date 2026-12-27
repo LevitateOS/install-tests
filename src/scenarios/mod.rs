@@ -2304,7 +2304,7 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "the published 1.0 could not be downloaded from GitHub, or the release build is missing",
             "recboot-refresh did not run after the proven boot (unit or OpenRC service not enabled in the base)",
             "the 1.0 loader is not in recboot's shipped-loaders list, so EFI/systemd/ counts as foreign",
-            "the refresh used the strictly-newer rule on the first run, or did not repoint entries for EFI/systemd/",
+            "the refresh used the strictly-newer rule on the first run, or changed a hand-made entry for EFI/systemd/",
         ],
         ScenarioId::EspChecks => &[
             "recsetup plan does not run recboot's install-level ESP check",

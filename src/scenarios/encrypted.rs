@@ -49,7 +49,7 @@ use super::uefi::{Disk, Prepared, prepare_with, recab_status, step, wait_default
 use super::{Harness, ScenarioId};
 use crate::budget::Budget;
 use crate::channel::Channel;
-use crate::qemu::{Console, session, wait_unlocked_boot};
+use crate::qemu::{Console, session, wait_installed_boot};
 
 /// Where the install screen puts the passphrase for recpart.
 const PASSPHRASE_FILE: &str = "/run/install/passphrase";
@@ -370,7 +370,7 @@ fn opened(disk: &Disk, vm: &mut session::Vm, prompts: usize) -> Result<()> {
 fn started(disk: &Disk, vm: &mut session::Vm, prompts: usize) -> Result<()> {
     let variant = &disk.h.variant;
     let console = vm.console()?;
-    wait_unlocked_boot(console, variant)
+    wait_installed_boot(console, variant)
         .with_context(|| format!("boot {} did not reach the login prompt after the disk opened", disk.boots))?;
     crate::qemu::login(console, "root", crate::expect::root_password(variant))?;
 
