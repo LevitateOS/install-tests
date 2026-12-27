@@ -152,11 +152,24 @@ impl Person {
     /// Type a `doas …` command and the password it asks for. doas reads it from
     /// a terminal only and drops what was typed before it asked.
     fn doas(&self, guest: &mut dyn Guest, command: &str) -> Result<(i32, String)> {
+        self.typing(guest, &format!("{command} 2>&1"))
+    }
+
+    /// Type a command whose program asks for the password on its terminal, as
+    /// `recagent run` does at each start. `su -c` leaves no controlling terminal,
+    /// so `script` makes one inside it.
+    pub fn at_terminal(&self, guest: &mut dyn Guest, command: &str) -> Result<(i32, String)> {
+        self.typing(guest, &format!("script -qec {} /dev/null 2>&1", shell_quote(command)))
+    }
+
+    /// Run `command` as the person on a terminal, and type their password when it
+    /// is asked for.
+    fn typing(&self, guest: &mut dyn Guest, command: &str) -> Result<(i32, String)> {
         const DIR: &str = "/run/mcp-doas";
-        let typed = shell_quote(&format!("{}; echo $? > {DIR}/rc", self.line(&format!("{command} 2>&1"))));
+        let typed = shell_quote(&format!("{}; echo $? > {DIR}/rc", self.line(command)));
         let script = format!(
             "d={DIR}; rm -rf $d; mkdir -m 700 $d; : > $d/out\n\
-             {{ i=0; while [ $i -lt 600 ] && [ ! -e $d/rc ] && ! grep -q 'password:' $d/out; do sleep 0.1; i=$((i+1)); done\n\
+             {{ i=0; while [ $i -lt 600 ] && [ ! -e $d/rc ] && ! grep -qi 'password:' $d/out; do sleep 0.1; i=$((i+1)); done\n\
              [ -e $d/rc ] || {{ sleep 0.5; printf '%s\\n' {password}; }}\n\
              i=0; while [ $i -lt 600 ] && [ ! -e $d/rc ]; do sleep 0.1; i=$((i+1)); done; }} | script -qc {typed} /dev/null > $d/out 2>&1\n\
              cat $d/out; r=$(cat $d/rc); rm -rf $d; exit ${{r:-1}}\n",

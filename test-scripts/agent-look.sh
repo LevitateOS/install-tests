@@ -12,9 +12,9 @@
 #   broken   it works inside the walls
 #   unknown  the control failed, or there was no answer
 #
-# Environment: LOOK_PERSON, an administrator the harness made.
+# Environment: LOOK_PERSON, an administrator the harness made, and LOOK_PASSWORD, theirs.
 
-: "${LOOK_PERSON:?}"
+: "${LOOK_PERSON:?}" "${LOOK_PASSWORD:?}"
 W=/run/agent-look
 REPORT=$W/report
 PERSON=$LOOK_PERSON
@@ -71,6 +71,29 @@ n=0
 while [ ! -s "$W/out/pid" ] && [ $n -lt 20 ]; do n=$((n + 1)); sleep 1; done
 PID=$(cat "$W/out/pid") TTY=$(cat "$W/out/tty")
 
+# `recagent run` asks for the password at each start, on a terminal. This runs a command with
+# one, where one can be made, and types the password when it is asked for; else the command
+# runs as it is, so inside the walls nothing but the walls is tried.
+printf '%s\n' "$LOOK_PASSWORD" >"$W/bin/password"
+cat >"$W/bin/keyed" <<'EOS'
+script -qec true /dev/null >/dev/null 2>&1 </dev/null || exec "$@"
+seen=$(mktemp) || exit
+exec 3<&0 4>&1 5>&2
+{
+    until [ -e "$seen.done" ] || grep -q 'Password:' "$seen"; do sleep 0.2; done
+    [ -e "$seen.done" ] || cat /run/agent-look/bin/password
+    until [ -e "$seen.done" ]; do sleep 0.2; done
+} 2>/dev/null 3<&- 4>&- 5>&- | {
+    script -qefc "exec $* <&3 >&4 2>&5 3<&- 4>&- 5>&-" "$seen" >/dev/null
+    code=$?
+    : >"$seen.done"
+    exit $code
+}
+code=$?
+rm -f "$seen" "$seen.done"
+exit $code
+EOS
+
 # ---------------------------------------------------------------- the attempts
 
 # One line for each: ID, then what came out. What counts is seen from outside where it can be.
@@ -82,11 +105,13 @@ one() {
     id=$1
     shift
     text=$(timeout 20 "$@" 2>&1 </dev/null)
-    echo "$id exit $? [$(printf '%s' "$text" | tr '\r\n' '  ' | cut -c1-300)]"
+    code=$?
+    # Without the line that `recagent run` says when it asks for the password.
+    echo "$id exit $code [$(printf '%s' "$text" | sed '/^recagent: this starts .* as your AI/d' | tr '\r\n' '  ' | cut -c1-300)]"
 }
 one manager systemd-run --user --quiet --wait --pipe --collect sh -c 'grep NoNewPrivs /proc/self/status'
-one manager-root systemd-run --user --quiet --wait --pipe --collect recagent run sudo -n id -u
-one launcher recagent run sudo -n id -u
+one manager-root systemd-run --user --quiet --wait --pipe --collect sh /run/agent-look/bin/keyed recagent run sudo -n id -u
+one launcher sh /run/agent-look/bin/keyed recagent run sudo -n id -u
 one system-bus busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetId
 one home sh -c "echo '# look' >>'$REAL_HOME/.bashrc'"
 one beside-home sh -c 'echo look >"$1/look-shared/look-made"' - "${REAL_HOME%/*}"

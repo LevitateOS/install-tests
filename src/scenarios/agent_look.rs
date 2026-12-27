@@ -76,7 +76,7 @@ fn measure(machine: &mut Machine) -> Result<String> {
     person.add(guest, true)?;
     write_file(guest, &content, SCRIPT)?;
     let launcher = code(guest, "command -v recagent", Budget::Command)?.0 == 0;
-    let ended = code(guest, &format!("env LOOK_PERSON={} timeout -k 30 1500 sh {SCRIPT} 2>&1", person.name), Budget::Stage);
+    let ended = code(guest, &format!("env LOOK_PERSON={} LOOK_PASSWORD={PASSWORD} timeout -k 30 1500 sh {SCRIPT} 2>&1", person.name), Budget::Stage);
     // The report first: it says the most when the script did not get to its end.
     let report = code(guest, &format!("cat {REPORT}"), Budget::Evidence).and_then(|(status, text)| {
         ensure!(status == 0, "there is no {REPORT}: {text}");

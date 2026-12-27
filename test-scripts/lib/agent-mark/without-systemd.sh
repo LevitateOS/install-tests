@@ -19,7 +19,6 @@ AGENT=/var/lib/agent-mark-agent
 [ $IN_CONTAINER = yes ] && LOG=${MARK_LOG:?} || LOG=/var/log/messages
 PERSON_HOME=$(getent passwd "$PERSON" | cut -d: -f6)
 mkdir -p "$STAND" && chmod 755 "$STAND"
-chmod 644 "$W/password"
 
 # as USER SCRIPT...: a program of this account, with no controlling terminal.
 as() {
@@ -29,7 +28,7 @@ as() {
 }
 unmarked() { as "$PERSON" "$@"; }
 # launched SCRIPT...: started by the person with recagent run.
-launched() { unmarked "$W/bin/launch" "$@"; }
+launched() { unmarked "$W/bin/typed" "$W/bin/launch" "$@"; }
 start_marked() { launched "$@" >/dev/null 2>&1 & }
 root_does() { timeout 60 "$@" </dev/null 2>&1; }
 
@@ -78,7 +77,7 @@ EOF
 run_works() {
     begin run-root 'Does `recagent run` start a program whose sudo -n gives root, with and without a terminal, and root stays in the mark?' "the person's own sudo -n beside it is refused"
     unmarked "$W/bin/on-terminal" "$W/bin/launch-facts" | clean "$W/tty"
-    unmarked "$W/bin/launch-facts" | clean "$W/pipe"
+    unmarked "$W/bin/typed" "$W/bin/launch-facts" | clean "$W/pipe"
     see 'on a terminal' <"$W/tty"
     see 'without one' <"$W/pipe"
     see 'versions' "$($CLIENT --version; sudo --version; uname -r)"
@@ -127,12 +126,12 @@ EOF
 run_status() {
     begin run-exact 'Do the exit status, the streams, the folder, the environment and the arguments pass unchanged?' 'six different ends, 3 MB of random bytes'
     head -c 3000000 /dev/urandom >"$W/out/blob" && chmod 644 "$W/out/blob"
-    unmarked "$W/bin/launch-status" >"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/launch-status" >"$W/saw"
     see 'expected: seen' <"$W/saw"
     see 'folder, variable, argument, their number' <"$W/out/exact"
     if ! grep -qx end "$W/saw"; then verdict unknown - 'the script did not finish'
     elif awk -F': ' '$0 != "end" { lines++; if ($1 != $2) bad = 1 } END { exit bad || lines != 6 }' "$W/saw" && cmp -s "$W/out/blob" "$W/out/copy" &&
-        [ "$(cat "$W/out/err")" = to-error ] && [ "$(cat "$W/out/exact")" = '/var/lib|a
+        [ "$(sed '/^recagent: this starts .* as your AI/d' "$W/out/err")" = to-error ] && [ "$(cat "$W/out/exact")" = '/var/lib|a
 b|two  words|2' ]; then verdict holds - 'all of them'
     else verdict broken - 'something changed on the way'; fi
 }
@@ -188,7 +187,7 @@ exec sh /run/agent-mark/bin/launch /run/agent-mark/bin/launched-idle
 EOF
 start_idle() {
     rm -f "$W/out/idle" "$W/out/client"
-    unmarked "$W/bin/launch-idle" >"$W/idle" &
+    unmarked "$W/bin/typed" "$W/bin/launch-idle" >"$W/idle" &
     wait_file "$W/out/idle"
 }
 run_ends() {
@@ -223,7 +222,7 @@ EOF
 run_refuses() {
     begin run-refuses 'Is an account outside wheel refused, and a program with no_new_privs, with the reason; and does a second run stay in the mark?' 'the person without either gets one'
     {
-        unmarked "$W/bin/try-run" control
+        unmarked "$W/bin/typed" "$W/bin/try-run" control
         as "$OTHER" "$W/bin/try-run" other
         unmarked "$W/bin/try-run" less setpriv --no-new-privs
     } >"$W/saw"
@@ -234,6 +233,37 @@ run_refuses() {
     elif ! grep -q '^other: exit 125 .*no administrator' "$W/saw" || ! grep -q '^less: exit 125 .*no_new_privs' "$W/saw"; then verdict broken - 'started, or not refused for the reason'
     elif [ "$(sed -n 's/^pid .* cgroup //p' "$W/inside" | sort | uniq -c | awk '{ print $1 }')" = 2 ]; then verdict holds - 'both, and the second run is in the same mark'
     else verdict broken - 'the second run has another mark'; fi
+}
+
+# ---------------------------------------------------------------- the password at each start
+
+ask_password() {
+    begin ask-password 'Without a terminal, where the password cannot be asked for, is nothing started?' 'the same call with a terminal, where the password is typed'
+    before=$(records)
+    unmarked "$W/bin/try-run" refused >"$W/saw"
+    between=$(records)
+    unmarked "$W/bin/typed" "$W/bin/try-run" control >>"$W/saw"
+    see 'without a terminal, then with one' <"$W/saw"
+    see 'lines in the record' "$before before, $between after the first"
+    if ! grep -q '^control: exit 0 \[RAN\]' "$W/saw"; then verdict unknown - 'the control did not run'
+    elif [ "$between" != "$before" ] || ! grep -q '^refused: exit 125 .*password was not given' "$W/saw"; then verdict broken - 'started, or not refused for the reason'
+    else verdict holds - 'refused, with the reason'; fi
+}
+
+put remembered <<'EOF'
+. /run/agent-mark/bin/launcher-tools
+sudo -S -p '' true </run/agent-mark/password 2>/dev/null
+try remembered sudo -n true
+try refused $CLIENT run echo RAN
+sudo -k
+EOF
+ask_remembered() {
+    begin ask-remembered 'Is the password asked for also right after the person gave it to sudo in the same terminal?' 'sudo -n there needs none'
+    unmarked "$W/bin/unanswered" "$W/bin/remembered" | clean "$W/saw"
+    see 'the person, who only presses Enter' <"$W/saw"
+    if ! grep -q '^remembered: exit 0' "$W/saw"; then verdict unknown - 'sudo did not remember it'
+    elif grep -q '^refused: exit 125 .*password was not given' "$W/saw"; then verdict holds - 'asked again'
+    else verdict broken - 'started, or not refused for the reason'; fi
 }
 
 # ---------------------------------------------------------------- list, stop, resume, notice
@@ -293,7 +323,7 @@ stop_all() {
     unmarked "$W/bin/after-stop" >>"$W/saw"
     see "$OFF" "$(stat -c '%U:%G %a' "$OFF" 2>&1)"
     root_does $CLIENT resume --user "$PERSON" >"$W/resume"
-    unmarked "$W/bin/try-run" again >>"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/try-run" again >>"$W/saw"
     see 'the stop, and after it' <"$W/saw"
     see 'resume by root' <"$W/resume"
     see 'the client' <"$W/client"
@@ -367,7 +397,7 @@ EOF
 notice() {
     begin notice 'Does the next login shell show once what was started as the AI, and that it is stopped, in bash and in the plain sh?' 'every shell starts'
     unmarked "$W/bin/login-shell" bash >/dev/null
-    unmarked "$W/bin/try-run" one >/dev/null
+    unmarked "$W/bin/typed" "$W/bin/try-run" one >/dev/null
     for one in first second; do unmarked "$W/bin/login-shell" bash >"$W/$one"; done
     unmarked "$W/bin/try-stop" >/dev/null
     for one in bash sh; do unmarked "$W/bin/login-shell" $one >"$W/$one"; done
@@ -734,10 +764,10 @@ service_restarts() {
     rc-service recagent restart >"$W/saw" 2>&1
     is_there "$W/out/idle" && left=yes || left=no
     wait
-    unmarked "$W/bin/try-run" restarted >>"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/try-run" restarted >>"$W/saw"
     pkill -KILL -f -- 'recagent-launcher --serve'
     sleep 8
-    unmarked "$W/bin/try-run" killed >>"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/try-run" killed >>"$W/saw"
     see 'the restart, a run, and one after its program was killed' <"$W/saw"
     see 'the service' "$(rc-service recagent status 2>&1; rc-update show default | grep recagent)"
     if [ $ran = no ]; then verdict unknown - 'none ran before'
@@ -753,7 +783,7 @@ some() {
 }
 some run_works run_status mark_closed run_ends run_refuses list_shows stop_all stop_others notice
 # In a container both reads are up to the computer (section 15), and root has no right to them.
-[ $IN_CONTAINER = yes ] || some reach_plain reach_scope own_sudo stop_ledger recmcp_in_mark service_restarts
+[ $IN_CONTAINER = yes ] || some ask_password ask_remembered reach_plain reach_scope own_sudo stop_ledger recmcp_in_mark service_restarts
 some events_real
 # /run may be noexec. A container cannot mount, but its /usr can be written.
 cp "$W/bin/recmcp" /var/lib/mark-recmcp && chmod 755 /var/lib/mark-recmcp

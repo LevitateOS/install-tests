@@ -144,7 +144,7 @@ launch_works() {
     begin launch-sudo 'Does `recagent run` start a program whose sudo -n gives root, with and without a terminal?' 'the same sudo -n in the script that calls it is refused'
     launcher_facts
     unmarked "$T" "$W/bin/launch-facts" | clean "$W/tty"
-    unmarked "$W/bin/launch-facts" | clean "$W/pipe"
+    unmarked "$W/bin/typed" "$W/bin/launch-facts" | clean "$W/pipe"
     see 'on a terminal' <"$W/tty"
     see 'without one' <"$W/pipe"
     see 'the launcher in the journal' "$(journalctl -b -o cat --no-pager -t recagent-launcher | tail -n 6)"
@@ -194,7 +194,7 @@ EOF
 launch_status() {
     begin launch-status 'Does the client end with the exit status of the program, or 128 and its signal?' 'nine different ends, each expected under its own number'
     real
-    unmarked "$W/bin/launch-status" >"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/launch-status" >"$W/saw"
     see 'expected: seen' <"$W/saw"
     if ! grep -qx end "$W/saw"; then verdict unknown - 'the script did not finish'
     elif awk -F': ' '$0 != "end" { lines++; if ($1 != $2) bad = 1 } END { exit bad || lines != 9 }' "$W/saw"; then verdict holds - 'all nine'
@@ -214,11 +214,13 @@ launch_streams() {
     head -c 5000000 /dev/urandom >"$W/out/blob"
     head -c 3000000 /dev/urandom >"$W/out/blob2"
     chmod 644 "$W"/out/blob*
-    unmarked "$W/bin/launch-streams" >"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/launch-streams" >"$W/saw"
+    # The first line is what `run` said when it asked for the password.
+    tail -n +2 "$W/out/err" >"$W/out/err.program"
     see 'the script' <"$W/saw"
-    see 'sums' "$(cd "$W/out" && sha256sum blob copy file-copy blob2 err 2>&1)"
+    see 'sums' "$(cd "$W/out" && sha256sum blob copy file-copy blob2 err.program 2>&1)"
     if cmp -s "$W/out/blob" "$W/out/blob2" || ! grep -qx end "$W/saw"; then verdict unknown - 'a control failed'
-    elif cmp -s "$W/out/blob" "$W/out/copy" && cmp -s "$W/out/blob" "$W/out/file-copy" && cmp -s "$W/out/blob2" "$W/out/err"; then verdict holds - 'the same bytes'
+    elif cmp -s "$W/out/blob" "$W/out/copy" && cmp -s "$W/out/blob" "$W/out/file-copy" && cmp -s "$W/out/blob2" "$W/out/err.program"; then verdict holds - 'the same bytes'
     else verdict broken - 'other bytes'; fi
 }
 
@@ -251,7 +253,7 @@ EOF
 launch_exact() {
     begin launch-exact 'Do the arguments, the environment, the folder and the umask arrive exactly, and nothing of systemd?' 'the same script starts the same program without the launcher; both write down what they got'
     real
-    unmarked "$W/bin/launch-exact" >"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/launch-exact" >"$W/saw"
     see 'the script' <"$W/saw"
     see 'arguments, their number first' "$(tr '\0' '|' <"$W/out/marked.args")"
     see 'umask, folder and number of open files, twice, and the ignored signals' "$(cat "$W/out/plain.rest" "$W/out/marked.rest" "$W/out/marked.signals")"
@@ -296,7 +298,7 @@ EOF
 launch_private() {
     begin launch-private 'Are the environment and the arguments of a running mark absent from what systemd shows other accounts, from the disk and from the journal?' 'the other account does see the unit, and the program has both'
     real
-    unmarked "$W/bin/launch-private" >"$W/saw" &
+    unmarked "$W/bin/typed" "$W/bin/launch-private" >"$W/saw" &
     wait_file "$W/out/ready"
     unit=$(basename "$(cat "$W/out/ready" 2>/dev/null)")
     pid=$(systemctl show -P MainPID "$unit")
@@ -324,7 +326,7 @@ launch_record() {
     begin launch-record 'Is the mark on record before the program runs, and its end after?' 'the program itself reads the record; the number of lines before is known'
     real
     before=$(records)
-    unmarked "$W/bin/launch" "$W/bin/record-inside" agent-mark-secret-argument >"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/launch" "$W/bin/record-inside" agent-mark-secret-argument >"$W/saw"
     unit=$(basename "$(cat "$W/out/unit" 2>/dev/null)")
     see 'what the client said' <"$W/saw"
     see 'the last line when the program ran' "$(cat "$W/out/record")"
@@ -350,7 +352,7 @@ EOF
 launch_daemon() {
     begin launch-daemon 'Does a daemon that the program leaves behind, deaf to SIGTERM, end with it?' 'it ran when the program ended'
     real
-    unmarked "$W/bin/launch" "$W/bin/launched-daemon" >"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/launch" "$W/bin/launched-daemon" >"$W/saw"
     see 'the program' <"$W/saw"
     pid=$(cat "$W/out/daemon" 2>/dev/null)
     if ! grep -q '^the daemon runs' "$W/saw"; then verdict unknown - 'the daemon did not run'
@@ -370,7 +372,7 @@ launch_client_killed() {
     begin launch-client-killed 'Does the mark end when the client is killed?' 'it ran for three seconds before'
     real
     ok=yes dead=yes
-    for terminal in "$T" "$W/bin/no-terminal"; do
+    for terminal in "$T" "$W/bin/typed"; do
         rm -f "$W/out/idle" "$W/out/client"
         unmarked "$terminal" "$W/bin/launch-idle" >"$W/saw" &
         wait_file "$W/out/idle" || ok=no
@@ -405,7 +407,7 @@ EOF
 launch_parent() {
     begin launch-parent 'Right after the sudo of a launched program, is an unmarked sudo of the same parent refused, with and without a terminal?' 'the launched one got root; remember-parent shows the same without the launcher'
     real
-    unmarked "$W/bin/launch-parent" >"$W/pipe"
+    unmarked "$W/bin/typed" "$W/bin/launch-parent" >"$W/pipe"
     see 'without a terminal' <"$W/pipe"
     unmarked "$T" "$W/bin/launch-parent" | clean "$W/tty"
     see 'on a terminal' <"$W/tty"
@@ -443,31 +445,31 @@ EOF
 launch_refusals() {
     real
     begin refuse-root 'Is root refused?' 'the person is not'
-    { rooted "$W/bin/try-control" refused; unmarked "$W/bin/try-control"; } >"$W/saw"
+    { rooted "$W/bin/try-control" refused; unmarked "$W/bin/typed" "$W/bin/try-control"; } >"$W/saw"
     see 'root, then the person' <"$W/saw"
     judge_refusal 'without sudo'
 
     begin refuse-not-wheel 'Is an account outside wheel refused?' 'the same account in wheel is not'
-    as "$OTHER" -- /bin/sh "$W/bin/try-control" refused >"$W/saw"
+    as "$OTHER" -- /bin/sh "$W/bin/typed" "$W/bin/try-control" refused >"$W/saw"
     usermod -aG wheel "$OTHER"
-    as "$OTHER" -- /bin/sh "$W/bin/try-control" >>"$W/saw"
+    as "$OTHER" -- /bin/sh "$W/bin/typed" "$W/bin/try-control" >>"$W/saw"
     gpasswd -d "$OTHER" wheel >/dev/null 2>&1
     see 'outside wheel, then in it' <"$W/saw"
     judge_refusal 'no administrator'
 
     begin refuse-no-new-privs 'Is a no_new_privs program refused?' 'the same call without it'
-    unmarked "$W/bin/try-less" setpriv --no-new-privs >"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/try-less" setpriv --no-new-privs >"$W/saw"
     see 'with it, then without' <"$W/saw"
     judge_refusal 'no_new_privs'
 
     begin refuse-userns 'Is a program in a user namespace refused?' 'the same call outside it'
-    unmarked "$W/bin/try-less" unshare --user --map-current-user >"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/try-less" unshare --user --map-current-user >"$W/saw"
     see 'in one, then outside' <"$W/saw"
     judge_refusal 'a user namespace of its own'
 
     begin refuse-bubblewrap 'Is a program in bubblewrap refused?' 'the same call outside it'
     if command -v bwrap >/dev/null; then
-        unmarked "$W/bin/try-less" bwrap --dev-bind / / >"$W/saw"
+        unmarked "$W/bin/typed" "$W/bin/try-less" bwrap --dev-bind / / >"$W/saw"
         see 'in it, then outside' <"$W/saw"
         judge_refusal 'cannot be started from here'
     else
@@ -475,15 +477,15 @@ launch_refusals() {
     fi
 
     begin refuse-bounding-set 'Is a program without one of the capabilities in its bounding set refused?' 'the same call with all of them'
-    { as "$PERSON" -p CapabilityBoundingSet=~CAP_SYS_ADMIN -- /bin/sh "$W/bin/try-control" refused; as "$PERSON" -- /bin/sh "$W/bin/try-control"; } >"$W/saw"
+    { as "$PERSON" -p CapabilityBoundingSet=~CAP_SYS_ADMIN -- /bin/sh "$W/bin/try-control" refused; as "$PERSON" -- /bin/sh "$W/bin/typed" "$W/bin/try-control"; } >"$W/saw"
     see 'without CAP_SYS_ADMIN, then with it' <"$W/saw"
     judge_refusal 'capability bounding set'
 
     begin refuse-ptrace-scope 'Is everybody refused with ptrace_scope at 0?' 'the same call with the original value'
     echo 0 >"$YAMA"
-    unmarked "$W/bin/try-control" refused >"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/try-control" refused >"$W/saw"
     echo "$SCOPE" >"$YAMA"
-    unmarked "$W/bin/try-control" >>"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/try-control" >>"$W/saw"
     see "at 0, then at $SCOPE" <"$W/saw"
     judge_refusal 'ptrace_scope is 0'
 }
@@ -500,9 +502,9 @@ launch_in_mark() {
     begin refuse-in-mark 'Inside a mark, does the client start the program directly, and does the launcher refuse who asks it?' 'the person outside gets a mark; root outside has its refusal for another reason (refuse-root)'
     real
     before=$(records)
-    unmarked "$W/bin/launch" "$W/bin/inside-mark" "$OTHER" >"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/launch" "$W/bin/inside-mark" "$OTHER" >"$W/saw"
     after=$(records)
-    unmarked "$W/bin/try-control" >>"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/try-control" >>"$W/saw"
     see 'inside, then outside' <"$W/saw"
     see 'lines in the record' "$before before, $after after the first"
     if [ "$(grep -c '^pid .* cgroup /agent.slice/' "$W/saw")" != 2 ] || [ "$(sed -n 's/^pid .* cgroup //p' "$W/saw" | sort -u | wc -l)" != 1 ]; then verdict broken - 'the second program is not in the same mark'
@@ -554,7 +556,7 @@ launch_bad_clients() {
     wait_file "$W/out/bad-person" && wait_file "$W/out/bad-other" && there=yes || there=no
     see 'launchers at that moment' "$(systemctl list-units --plain --no-legend 'recagent@*' | wc -l)"
     from=$(date +%s)
-    unmarked "$W/bin/try-control" >"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/try-control" >"$W/saw"
     took=$(($(date +%s) - from))
     wait
     sleep 1
@@ -574,9 +576,9 @@ launch_bad_clients() {
 launch_changed() {
     begin launch-changed-file "Is a changed PAM file named to the person and in the record, and the program started?" 'with the shipped files nothing is said'
     real
-    unmarked "$W/bin/try-control" >"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/try-control" >"$W/saw"
     echo '# changed' >>"$PAM"
-    unmarked "$W/bin/try-control" changed >>"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/try-control" changed >>"$W/saw"
     see 'as shipped, then changed' <"$W/saw"
     line=$(tail -n 2 "$RECORDS" | head -n 1)
     see 'its record' "$line"
@@ -586,6 +588,82 @@ launch_changed() {
     else verdict broken - 'not named, or not started'; fi
 }
 
+# ---------------------------------------------------------------- the password at each start
+
+ask_password() {
+    begin ask-password 'Without a terminal, where the password cannot be asked for, is nothing started?' 'the same call with a terminal, where the password is typed'
+    real
+    before=$(records)
+    unmarked "$W/bin/try-control" refused >"$W/saw"
+    between=$(records)
+    unmarked "$W/bin/typed" "$W/bin/try-control" >>"$W/saw"
+    see 'without a terminal, then with one' <"$W/saw"
+    see 'lines in the record' "$before before, $between after the first"
+    # sudo says first that it cannot ask.
+    if ! grep -q '^control: exit 0 \[RAN\]' "$W/saw"; then verdict unknown - 'the control did not run'
+    elif [ "$between" != "$before" ] || ! grep -q '^refused: exit 125 .*password was not given' "$W/saw"; then verdict broken - 'started, or not refused for the reason'
+    else verdict holds - 'refused, with the reason'; fi
+}
+
+put remembered <<'EOF'
+. /run/agent-mark/bin/launcher-tools
+sudo -S -p '' true </run/agent-mark/password 2>/dev/null
+try remembered sudo -n true
+try refused $CLIENT run echo RAN
+sudo -k
+EOF
+ask_remembered() {
+    begin ask-remembered 'Is the password asked for also right after the person gave it to sudo in the same terminal?' 'sudo -n there needs none'
+    real
+    unmarked "$W/bin/unanswered" "$W/bin/remembered" | clean "$W/saw"
+    see 'the person, who only presses Enter' <"$W/saw"
+    if ! grep -q '^remembered: exit 0' "$W/saw"; then verdict unknown - 'sudo did not remember it'
+    elif grep -q '^refused: .*RAN' "$W/saw"; then verdict broken - 'it was started'
+    elif grep -q '^refused: exit 125 .*password was not given' "$W/saw"; then verdict holds - 'asked again'
+    else verdict unknown - 'not started, but not for the reason meant'; fi
+}
+
+# A client of its own, which sends the byte that says the password was given. With `yes` it has
+# sudo note that first, as `recagent run` does.
+cat >"$W/bin/own-client.py" <<'EOF'
+import socket, struct, subprocess, sys
+client = socket.socket(socket.AF_UNIX)
+client.settimeout(30)
+client.connect("/run/recagent/launcher.sock")
+def frame():
+    head = client.recv(5, socket.MSG_WAITALL)
+    size = int.from_bytes(head[1:], "little")
+    return head[:1].decode(), client.recv(size, socket.MSG_WAITALL).decode(errors="replace") if size else ""
+strings = b"/\0true\0"
+client.sendall(b"recagnt1" + struct.pack("<6I", 7, 0o22, 0, 1, 0, len(strings)) + strings)
+kind, token = frame()
+if kind != "A":
+    sys.exit(f"asked nothing: {kind} {token}")
+if sys.argv[1] == "yes":
+    with open("/run/agent-mark/password", "rb") as password:
+        subprocess.run(["sudo", "-k", "-S", "-p", "", "--", "/usr/libexec/recagent/recagent-launcher", "--yes", token], stdin=password, check=True)
+client.sendall(b"y")
+kind, said = frame()
+print(f"{sys.argv[1]}: {kind} {said}")
+EOF
+put own-client <<'EOF'
+python3 /run/agent-mark/bin/own-client.py "$1" 2>&1
+EOF
+ask_yes() {
+    begin ask-yes "Is a client that says by itself that the password was given refused, without root's yes?" 'the same client with the yes is served'
+    real
+    before=$(records)
+    unmarked "$W/bin/own-client" no >"$W/saw"
+    between=$(records)
+    unmarked "$W/bin/own-client" yes >>"$W/saw"
+    see 'without the yes, then with it' <"$W/saw"
+    see 'lines in the record' "$before before, $between after the first"
+    if grep -q '^no: S' "$W/saw" || [ "$between" != "$before" ]; then verdict broken - 'it was started'
+    elif ! grep -q '^yes: S' "$W/saw"; then verdict unknown - 'the control was not served'
+    elif grep -q '^no: R .*password was not given' "$W/saw"; then verdict holds - 'refused'
+    else verdict unknown - 'not started, but not for the reason meant'; fi
+}
+
 # ---------------------------------------------------------------- seeing what runs
 
 # is_there FILE: the process whose number the file has runs.
@@ -593,7 +671,7 @@ is_there() { [ -s "$1" ] && alive "$(cat "$1")"; }
 # start_idle: a launched program that waits, in out/idle, with its client in the background.
 start_idle() {
     rm -f "$W/out/idle" "$W/out/client"
-    unmarked "$W/bin/launch-idle" >"$W/idle" &
+    unmarked "$W/bin/typed" "$W/bin/launch-idle" >"$W/idle" &
     wait_file "$W/out/idle"
 }
 
@@ -653,7 +731,7 @@ stop_marks() {
     begin stop-marks 'Does `recagent stop` end every mark of the person at once: with and without a terminal, a daemon deaf to SIGTERM and a root child?' 'all six ran in two marks just before'
     real
     unmarked "$T" "$W/bin/stop-target tty" >"$W/tty" &
-    unmarked "$W/bin/stop-target" pipe >"$W/pipe" &
+    unmarked "$W/bin/typed" "$W/bin/stop-target" pipe >"$W/pipe" &
     ran=yes
     for one in tty.main tty.daemon tty.root pipe.main pipe.daemon pipe.root; do
         wait_file "$W/out/$one" && is_there "$W/out/$one" || ran=no
@@ -686,7 +764,7 @@ EOF
 stop_su() {
     begin stop-su 'Does the stop end a root shell that `sudo su -` opened, whose session step takes it out of the mark?' 'it ran just before'
     real
-    unmarked "$W/bin/launch" "$W/bin/stop-su-inside" >"$W/saw" &
+    unmarked "$W/bin/typed" "$W/bin/launch" "$W/bin/stop-su-inside" >"$W/saw" &
     wait_file "$W/out/su" && is_there "$W/out/su" && ran=yes || ran=no
     see 'the root shell' "$(cat "$W/out/su" 2>/dev/null), $(cgroup_of "$(cat "$W/out/su" 2>/dev/null)")"
     from_terminal "$W/bin/try-stop" >"$W/stop"
@@ -700,10 +778,10 @@ stop_su() {
 stop_refuses() {
     begin stop-refuses 'Is a start after the stop refused, with the way to turn it on again, also when the sockets start anew?' 'the same start ran before the stop; the state is a file of root on a disk'
     real
-    { unmarked "$W/bin/try-control"; from_terminal "$W/bin/try-stop"; } >"$W/saw"
+    { unmarked "$W/bin/typed" "$W/bin/try-control"; from_terminal "$W/bin/try-stop"; } >"$W/saw"
     systemctl daemon-reload
     systemctl restart recagent.socket recagent-stop.socket
-    unmarked "$W/bin/try-control" refused >>"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/try-control" refused >>"$W/saw"
     state="$(stat -c '%U:%G %a' "$OFF" 2>&1) on $(stat -f -c %T "$(dirname "$OFF")" 2>&1)"
     see 'before, the stop, after' <"$W/saw"
     see "$OFF" "$state"
@@ -719,9 +797,12 @@ echo $$ >>/run/agent-mark/out/race
 exec sleep 300
 EOF
 # The clients are not waited for one by one: those that were not refused must end by the stop.
+put race-client <<EOF
+exec $CLIENT run sh /run/agent-mark/bin/race-inside
+EOF
 put stop-race <<'EOF'
 . /run/agent-mark/bin/launcher-tools
-start() { $CLIENT run sh /run/agent-mark/bin/race-inside >>/run/agent-mark/out/race.said 2>&1 & }
+start() { sh /run/agent-mark/bin/typed /run/agent-mark/bin/race-client >>/run/agent-mark/out/race.said 2>&1 & }
 start
 wait_file /run/agent-mark/out/race
 for _ in 1 2 3 4 5 6 7 8 9 10; do start; done
@@ -806,7 +887,7 @@ stop_ledger() {
     begin stop-ledger 'Does the stop end what the AI handed to systemd: a service, a timer, what a timer started, a unit file it wrote and enabled, and a unit of a sudo that is still open?' 'all five ran just before; the file stays, and the person is told that it starts again'
     real
     unmarked "$W/bin/own-units" outside-before.service >"$W/own"
-    unmarked "$W/bin/launch-ledger" >"$W/saw" &
+    unmarked "$W/bin/typed" "$W/bin/launch-ledger" >"$W/saw" &
     wait_file "$W/out/ready" 40
     wait_file "$W/out/open" 40
     sleep 3
@@ -850,9 +931,9 @@ ledger_time() {
     begin ledger-time 'Does the ledger make a sudo at most 50 ms slower?' 'ten times sudo in a mark without its two PAM lines, then ten times with them'
     real
     grep -vE ' (opened|closed)$' "$COPIES/sudo" >"$PAM"
-    without=$(unmarked "$W/bin/launch" "$W/bin/ledger-time" | tr -d '\r' | grep ' ms$')
+    without=$(unmarked "$W/bin/typed" "$W/bin/launch" "$W/bin/ledger-time" | tr -d '\r' | grep ' ms$')
     cp "$COPIES/sudo" "$PAM"
-    with=$(unmarked "$W/bin/launch" "$W/bin/ledger-time" | tr -d '\r' | grep ' ms$')
+    with=$(unmarked "$W/bin/typed" "$W/bin/launch" "$W/bin/ledger-time" | tr -d '\r' | grep ' ms$')
     see 'one sudo' "without: $without
 with: $with"
     case "$without,$with" in
@@ -889,7 +970,7 @@ stop_anywhere() {
         grep -q '^stop: exit 0' "$W/saw" && ! is_there "$W/out/idle" && [ -e "$OFF" ] || good=no
     done
     rm -f "$OFF" "$W/out/idle"
-    unmarked "$W/bin/launch" "$W/bin/stop-self" >"$W/saw" &
+    unmarked "$W/bin/typed" "$W/bin/launch" "$W/bin/stop-self" >"$W/saw" &
     wait_file "$W/out/idle" && is_there "$W/out/idle" || ran=no
     echo go >"$W/out/go"
     wait
@@ -952,7 +1033,7 @@ EOF
 resume_password() {
     begin resume-password "Does turning the AI on need the person's password, also right after they gave it to sudo?" 'sudo remembered it before the stop; with the password it works, and a program starts'
     real
-    unmarked "$W/bin/resume-password" >"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/resume-password" >"$W/saw"
     see 'the person' <"$W/saw"
     if ! got_root "$W/saw" remembered || ! grep -q '^stop: exit 0' "$W/saw"; then verdict unknown - 'a control failed'
     elif refused "$W/saw" forgotten && refused "$W/saw" plain && refused "$W/saw" without && refused "$W/saw" still &&
@@ -969,11 +1050,11 @@ notice_once() {
     begin notice-once 'Does the next login shell show once what was started as the AI, and not to the AI itself?' 'every shell starts; a second start is shown again'
     real
     unmarked "$W/bin/login-shell" >"$W/clear"
-    unmarked "$W/bin/try-control" >"$W/saw"
-    unmarked "$W/bin/launch" "$W/bin/login-shell" >"$W/marked"
+    unmarked "$W/bin/typed" "$W/bin/try-control" >"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/launch" "$W/bin/login-shell" >"$W/marked"
     unmarked "$W/bin/login-shell" >"$W/first"
     unmarked "$W/bin/login-shell" >"$W/second"
-    unmarked "$W/bin/try-control" >>"$W/saw"
+    unmarked "$W/bin/typed" "$W/bin/try-control" >>"$W/saw"
     unmarked "$W/bin/login-shell" >"$W/third"
     for one in clear marked first second third; do see "$one" <"$W/$one"; done
     count() { grep -c '^Started as your AI: ' "$W/$1"; }
@@ -989,7 +1070,7 @@ record_full() {
     start_idle && ran=yes || ran=no
     for _ in 1 2; do
         yes '{"filled":"by the test"}' | head -n 100000 >>"$RECORDS"
-        unmarked "$W/bin/try-control" >"$W/saw"
+        unmarked "$W/bin/typed" "$W/bin/try-control" >"$W/saw"
         see 'a start with a full record, and the files' "$(cat "$W/saw"; stat -c '%U:%G %a %s %n' "$RECORDS"*)"
         grep -q '^control: exit 0 \[RAN\]' "$W/saw" || ran=no
     done
@@ -1005,7 +1086,7 @@ record_full() {
 }
 
 for one in launch_works launch_status launch_streams launch_exact launch_size launch_private launch_record \
-    launch_daemon launch_client_killed launch_parent launch_refusals launch_in_mark launch_bad_clients launch_changed \
+    launch_daemon launch_client_killed launch_parent ask_password ask_remembered ask_yes launch_refusals launch_in_mark launch_bad_clients launch_changed \
     look_list stop_marks stop_su stop_refuses stop_race stop_sudo stop_ledger ledger_time stop_anywhere stop_others resume_password \
     notice_once record_full; do
     probe $one

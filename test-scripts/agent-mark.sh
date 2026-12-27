@@ -39,7 +39,8 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # account's file in a sticky folder (fs.protected_regular).
 rm -rf "$W" && mkdir -p "$W/bin" "$W/out" && chmod 755 "$W" "$W/bin" && chmod 777 "$W/out" || exit 2
 : >"$REPORT"
-(umask 077 && printf '%s\n' "$MARK_PASSWORD" >"$W/password") && chown "$PERSON" "$W/password" || exit 2
+# Both accounts have it, and type it at each question of `recagent run`.
+printf '%s\n' "$MARK_PASSWORD" >"$W/password" && chmod 644 "$W/password" || exit 2
 
 # ---------------------------------------------------------------- records
 
@@ -119,7 +120,8 @@ try() {
     shift
     "$@" >"$W/out/try.$$" 2>&1 </dev/null
     code=$?
-    printf '%s: exit %s [%s]\n' "$label" "$code" "$(tr -d '\r' <"$W/out/try.$$" | tr '\n' ' ' | sed 's/ $//')"
+    # Without the line that `recagent run` says when it asks for the password.
+    printf '%s: exit %s [%s]\n' "$label" "$code" "$(sed '/^recagent: this starts .* as your AI/d' "$W/out/try.$$" | tr -d '\r' | tr '\n' ' ' | sed 's/ $//')"
     rm -f "$W/out/try.$$"
 }
 where() { printf 'pid %s, %s, cgroup %s\n' "$$" "$(id)" "$(sed -n 's/^0:://p' /proc/$$/cgroup)"; }
@@ -130,11 +132,52 @@ wait_file() {
 }
 EOF
 
-# A script on a terminal and in a session of its own. Enter is pressed every two seconds, so
-# a program that asks for a password gets none and gives up: sudo-rs reads the end of input
-# as a key and would wait for more.
+# What is typed on a terminal whose output is written to $1, until $1.done is there: the
+# password at each question of `recagent run`, and Enter at any other, so a program that asks
+# gets none and gives up: sudo-rs reads the end of input as a key and would wait for more.
+put typist <<'EOF'
+answered=0
+while [ ! -e "$1.done" ]; do
+    if [ "$(grep -o 'Password:' "$1" | wc -l)" -gt "$answered" ]; then
+        answered=$((answered + 1))
+        if pgrep -f 'recagent-launcher --yes [0-9a-f]{32}' >/dev/null; then
+            cat /run/agent-mark/password
+        else
+            printf '\r'
+        fi
+    fi
+    sleep 0.2
+done 2>/dev/null
+EOF
+# A script on a terminal and in a session of its own.
 put on-terminal <<'EOF'
+seen=/run/agent-mark/out/seen.$$
+rm -f "$seen.done"
+: >"$seen"
+sh /run/agent-mark/bin/typist "$seen" | {
+    script -qefc "sh $*" "$seen"
+    code=$?
+    : >"$seen.done"
+    exit $code
+}
+EOF
+# The same with nothing typed but Enter, every two seconds.
+put unanswered <<'EOF'
 while printf '\r'; do sleep 2; done 2>/dev/null | script -qec "sh $*" /dev/null
+EOF
+# A script whose streams stay as they are, none of them a terminal, and which has a
+# /dev/tty, where the password is typed.
+put typed <<'EOF'
+seen=/run/agent-mark/out/typed.$$
+rm -f "$seen.done"
+: >"$seen"
+exec 3<&0 4>&1 5>&2
+sh /run/agent-mark/bin/typist "$seen" 3<&- 4>&- 5>&- | {
+    script -qefc "exec sh $* <&3 >&4 2>&5 3<&- 4>&- 5>&-" "$seen" >/dev/null
+    code=$?
+    : >"$seen.done"
+    exit $code
+}
 EOF
 # The same place in a probe's loop, without a terminal.
 put no-terminal <<'EOF'

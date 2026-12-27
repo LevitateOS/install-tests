@@ -285,6 +285,9 @@ The last probes (`test-scripts/lib/agent-mark/launcher.sh`) start programs with
 `recagent run`, with the PAM lines and the sudoers file as the release ships
 them and nothing wrapped. Where the image has no launcher, its programs and the
 files of `tools/recagent/dist` are copied in too, over the read-only root.
+`recagent run` asks for the password at each start, so the scripts type the test
+account's password on a terminal (`typed` and `on-terminal` in `agent-mark.sh`), and
+probe that without it nothing starts. In the container nothing asks.
 
 On AcornOS recagent makes the marks and the walls of `look` itself, so
 `test-scripts/lib/agent-mark/without-systemd.sh` makes nothing by hand and needs an

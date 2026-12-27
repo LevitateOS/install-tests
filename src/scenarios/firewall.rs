@@ -478,12 +478,10 @@ fn who_may(guest: &mut dyn Guest, me: &Person, plain: &Person, openrc: bool) -> 
         ended != 0,
         "outside a mark, `{marked}` asked for no password:\n{said}"
     );
-    me.ok(
-        guest,
-        &format!("recagent run sh -c {}", shell_quote(marked)),
-        Budget::Stage,
-    )
-    .context("an AI in a mark changing the firewall")?;
+    let (ended, said) = me
+        .at_terminal(guest, &format!("recagent run sh -c {}", shell_quote(marked)))
+        .context("an AI in a mark changing the firewall")?;
+    ensure!(ended == 0, "an AI in a mark changing the firewall ended with {ended}:\n{said}");
     let now = net::state(guest)?;
     let by = now["open"]
         .as_array()

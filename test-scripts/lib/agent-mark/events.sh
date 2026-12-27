@@ -166,7 +166,7 @@ rules_root() {
     fresh
     see 'by root' "$(rule given --event service_failed --service given --instructions x)"
     unmarked "$W/bin/rules-person" >"$W/person"
-    unmarked "$W/bin/launch" "$W/bin/rules-person" >"$W/marked"
+    unmarked "$W/bin/typed" "$W/bin/launch" "$W/bin/rules-person" >"$W/marked"
     as "$OTHER" -- /bin/sh "$W/bin/rules-person" >"$W/other"
     see 'the person' <"$W/person"
     see 'their AI in a mark' <"$W/marked"
@@ -637,7 +637,7 @@ stop_watcher() {
     fresh
     systemctl stop "$WATCH" 2>/dev/null
     before=$(systemctl is-active "$WATCH")
-    unmarked "$W/bin/launch" "$W/bin/watcher-inside" >"$W/client" &
+    unmarked "$W/bin/typed" "$W/bin/launch" "$W/bin/watcher-inside" >"$W/client" &
     wait_file "$W/out/made"
     until_heard
     happens x

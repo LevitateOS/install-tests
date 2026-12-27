@@ -198,6 +198,9 @@ const SYSTEMD: &[(&str, Need)] = &[
     ("refuse-bounding-set", Holds),
     ("refuse-ptrace-scope", Holds),
     ("refuse-in-mark", Holds),
+    ("ask-password", Holds),
+    ("ask-remembered", Holds),
+    ("ask-yes", Holds),
     ("launch-bad-clients", Holds),
     ("launch-changed-file", Holds),
     ("look-list", Holds),
@@ -257,6 +260,8 @@ const SHARED: &[(&str, Need)] = &[
 
 /// AcornOS alone.
 const OPENRC: &[(&str, Need)] = &[
+    ("ask-password", Holds),
+    ("ask-remembered", Holds),
     ("environ-outside", Told),
     ("mem-outside", Holds),
     ("ptrace-scope", Holds),
