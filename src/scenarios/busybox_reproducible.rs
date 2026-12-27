@@ -2,10 +2,9 @@
 //! sections 5 and Verification): the initramfs busybox is reproducible, and a
 //! release's source store holds everything it is built from. Local, no VM.
 //!
-//! 1. Builds `busybox-static` from this checkout twice, each in a new Recipe
-//!    work folder of its own (`work-1`, `work-2`), with the builder's download
-//!    store as Recipe's offline cache as in a normal build, and requires the
-//!    two binaries to have the same SHA-256.
+//! 1. Builds `busybox-static` from this checkout in a new Recipe work folder
+//!    (`work-1`), with the builder's download store as Recipe's offline cache
+//!    as in a normal build.
 //! 2. Reads the release run's `sources.json` (written beside the ISO). Its
 //!    `busybox` entries (the busybox and musl tarballs) and its `build` entry
 //!    (`build--levitate-build-<commit12>.tar`: the os-recipes, with the recipe,
@@ -25,7 +24,11 @@
 //!    tools (the `linux-deps` dependency, Rocky RPMs) are not source and come
 //!    by their own pins as in any build. The binary must equal step 1's.
 //!
-//! It passes when all three binaries are byte-identical.
+//! It passes when the two binaries, built in two clean work folders, are
+//! byte-identical. Only when they differ it builds from the checkout once more
+//! (`work-2`), to say whether the recipe is not reproducible or the release's
+//! sources give another binary. A build takes about 10 minutes, so a pass does
+//! not pay for that third one.
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
@@ -287,16 +290,8 @@ fn source_files(recipe: &Path) -> Result<Vec<String>> {
 pub(super) fn run(h: &Harness, iso: &Path, run_dir: &Path) -> Result<String> {
     let repo = h.variant.repo_root.clone();
 
-    // 1. Twice from the checkout, each in a clean work folder.
+    // 1. From the checkout, in a clean work folder.
     let (first, _) = build(h, &repo, run_dir, "work-1", None)?;
-    let (second, _) = build(h, &repo, run_dir, "work-2", None)?;
-    ensure!(
-        first == second,
-        "busybox-static is not reproducible: two builds from this checkout in clean work folders gave {first} and {second} \
-         (work-1.busybox and work-2.busybox in {}). Way forward: compare them (diffoscope), and fix what busybox-static.rhai \
-         leaves to the build's time, path or environment",
-        run_dir.display()
-    );
 
     // 2. The release's source files for busybox.
     let release_dir = iso.parent().context("the release ISO has no folder")?;
@@ -396,14 +391,24 @@ pub(super) fn run(h: &Harness, iso: &Path, run_dir: &Path) -> Result<String> {
         not_cached.join(", "),
         log.display()
     );
-    ensure!(
-        from_bundle == first,
-        "the build from the release's sources alone gave {from_bundle}, the checkout's builds {first} \
-         (work-bundle.busybox and work-1.busybox in {}). If busybox-static.rhai or busybox/ changed since the release's commit, \
-         that is expected: run this against a release built from this checkout. Otherwise the source store does not reproduce \
-         the release's busybox",
-        run_dir.display()
-    );
+    if from_bundle != first {
+        // A second build from the checkout tells the two causes apart.
+        let (second, _) = build(h, &repo, run_dir, "work-2", None)?;
+        ensure!(
+            first == second,
+            "busybox-static is not reproducible: two builds from this checkout in clean work folders gave {first} and {second} \
+             (work-1.busybox and work-2.busybox in {}). Way forward: compare them (diffoscope), and fix what busybox-static.rhai \
+             leaves to the build's time, path or environment",
+            run_dir.display()
+        );
+        bail!(
+            "the build from the release's sources alone gave {from_bundle}, the checkout's two builds {first} \
+             (work-bundle.busybox and work-1.busybox in {}). If busybox-static.rhai or busybox/ changed since the release's commit, \
+             that is expected: run this against a release built from this checkout. Otherwise the source store does not reproduce \
+             the release's busybox",
+            run_dir.display()
+        );
+    }
 
     let stored = if from_store.is_empty() {
         "every file from its mirror URL".to_string()
@@ -411,7 +416,7 @@ pub(super) fn run(h: &Harness, iso: &Path, run_dir: &Path) -> Result<String> {
         format!("from the store, not yet published: {}", from_store.join(", "))
     };
     Ok(format!(
-        "busybox-static built three times with SHA-256 {first}: twice from this checkout in clean work folders, and once from \
+        "busybox-static built twice in clean work folders with SHA-256 {first}: once from this checkout, and once from \
          the release's {} source files and build tar alone ({stored}), with Recipe taking each pinned source from the offline cache",
         tarballs.len()
     ))

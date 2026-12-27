@@ -313,8 +313,8 @@ with `--install-run` or `--mode mutable`.
 ## The busybox scenario
 
 `busybox-reproducible` (`src/scenarios/busybox_reproducible.rs`) boots no VM.
-It builds `busybox-static` from this checkout twice, each in a new Recipe work
-folder, and requires the same SHA-256. Then it reads the release run's
+It builds `busybox-static` from this checkout in a new Recipe work folder.
+Then it reads the release run's
 `sources.json` (from the newest `release` build, or `--release-run`),
 downloads its `busybox` entries (the busybox and musl tarballs) and its
 `build--levitate-build-<commit12>.tar` from their mirror URLs in
@@ -322,7 +322,8 @@ downloads its `busybox` entries (the busybox and musl tarballs) and its
 again from its recipe and config, with an offline cache that holds only the
 two tarballs in place of the builder's store. Recipe's log must show every
 source of that recipe taken from the offline cache, and the binary must equal
-the first two. An entry the release only planned (not yet published) whose
+the first. Only when it does not, a second build from the checkout tells an
+unreproducible recipe from a source store that gives another binary. An entry the release only planned (not yet published) whose
 mirror URL answers 404 is taken from the builder's store, and the evidence
 says so. The build tools (`linux-deps`, Rocky RPMs) are not source and come by
 their own pins. It downloads from GitHub, so `test all` leaves it out:
