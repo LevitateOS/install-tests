@@ -27,6 +27,9 @@ bring_launcher() {
     cp "$MARK_LAUNCHER"/recagent*.socket "$MARK_LAUNCHER"/recagent*.service "$MARK_LAUNCHER"/recagent*.path /run/systemd/system/
     sed "s|/usr/bin/recagent|$CLIENT|g" "$MARK_LAUNCHER/recagent-notice.sh" >/etc/profile.d/recagent-notice.sh
     systemd-tmpfiles --create "$MARK_LAUNCHER/recagent.conf"
+    mkdir -p /usr/share/polkit-1/actions
+    cp "$MARK_LAUNCHER/org.levitateos.recagent.policy" /usr/share/polkit-1/actions/
+    systemctl try-restart polkit
     systemctl daemon-reload
     systemctl start recagent.socket recagent-stop.socket recagent-rules.socket recagent-watch.path
 }
@@ -664,6 +667,125 @@ ask_yes() {
     else verdict unknown - 'not started, but not for the reason meant'; fi
 }
 
+# ---------------------------------------------------------------- recagent open
+
+# opened LABEL: what `recagent open` starts, by its full path.
+put opened <<'EOF'
+echo "$1: window ${RECAGENT_WINDOW-none}, root $(sudo -n id -u 2>/dev/null || echo no), cgroup $(sed -n 's/^0:://p' /proc/self/cgroup)"
+EOF
+put open <<'EOF'
+. /run/agent-mark/bin/launcher-tools
+label=$1
+shift
+"$@" $CLIENT open "$(command -v sh)" /run/agent-mark/bin/opened "$label"
+echo "$label ended: $?"
+EOF
+open_start() {
+    begin open-start 'Does `recagent open` with a full path start a mark with root on a terminal, name the program without its path, and keep RECAGENT_WINDOW from it?' "the person's own sudo is refused (launch-sudo)"
+    unmarked "$W/bin/on-terminal" "$W/bin/open" one env RECAGENT_WINDOW=1 | clean "$W/saw"
+    line=$(tail -n 2 "$RECORDS" | head -n 1)
+    see 'on a terminal' <"$W/saw"
+    see 'its record' "$line"
+    if ! grep -q '^one ended: 0' "$W/saw"; then verdict broken - 'it did not run'
+    elif grep -q "^one: window none, root 0, cgroup /agent.slice/agent-$PERSON_UID-" "$W/saw" && ! grep -q 'this starts /' "$W/saw" &&
+        printf '%s\n' "$line" | grep -q '"program":"sh","path":"/[^"]*/sh"'; then verdict holds - 'as meant'
+    else verdict broken - 'no root, or another name'; fi
+}
+
+open_direct() {
+    begin open-direct 'Without anybody to ask, outside wheel, and where a mark is refused, does `recagent open` start the program without root, and say why in the last case alone?' 'open-start: the same on a terminal has root'
+    real
+    before=$(records)
+    {
+        unmarked "$W/bin/open" script env
+        as "$OTHER" -- /bin/sh "$W/bin/on-terminal" "$W/bin/open" other env
+        rooted "$W/bin/on-terminal" "$W/bin/open" root env
+        unmarked "$W/bin/on-terminal" "$W/bin/open" less setpriv --no-new-privs
+    } | clean "$W/saw"
+    after=$(records)
+    see 'the four' <"$W/saw"
+    see 'lines in the record' "$before before, $after after"
+    good=yes
+    for one in script other root less; do
+        grep -q "^$one: window none, .* cgroup " "$W/saw" && grep -q "^$one ended: 0" "$W/saw" || good=no
+    done
+    if [ "$after" != "$before" ] || grep -q 'cgroup /agent.slice/' "$W/saw"; then verdict broken - 'a mark was made'
+    elif [ $good = yes ] && [ "$(grep -c '^recagent: ' "$W/saw")" = 1 ] && grep -q '^recagent: sh starts without root\. .*no_new_privs' "$W/saw"; then verdict holds - 'all four ran, and one line was said'
+    else verdict broken - 'one did not run, or something else was said'; fi
+}
+
+open_refused() {
+    begin open-refused 'Does `recagent open` refuse while the AI is stopped, also without a terminal?' 'the same call after `resume` runs'
+    real
+    from_terminal "$W/bin/try-stop" >"$W/saw"
+    unmarked "$W/bin/open" stopped env >>"$W/saw"
+    $CLIENT resume --user "$PERSON" >>"$W/saw" 2>&1
+    unmarked "$W/bin/open" resumed env >>"$W/saw"
+    see 'the stop, then the two' <"$W/saw"
+    if ! grep -q '^resumed ended: 0' "$W/saw"; then verdict unknown - 'the control did not run'
+    elif grep -q '^stopped: ' "$W/saw"; then verdict broken - 'it was started'
+    elif grep -q '^stopped ended: 125' "$W/saw" && grep -q '^recagent: Your AI is stopped' "$W/saw"; then verdict holds - 'refused, with the reason'
+    else verdict unknown - 'not started, but not for the reason meant'; fi
+}
+
+# No program asks for passwords on this machine's desktop, so nobody can give one. A rule of the
+# test's own says yes in the control, which shows that polkit's answer decides.
+open_window() {
+    begin open-window 'Is a start from a menu refused when nobody gives the password in a window?' "where there is polkit, the same start with a rule that answers yes"
+    real
+    unmarked "$W/bin/open" window env RECAGENT_WINDOW=1 >"$W/saw"
+    if command -v pkcheck >/dev/null; then
+        rule=/etc/polkit-1/rules.d/00-agent-mark.rules
+        mkdir -p /etc/polkit-1/rules.d
+        echo 'polkit.addRule(function(action, subject) { if (action.id == "org.levitateos.recagent.start") return polkit.Result.YES; });' >"$rule"
+        chmod 644 "$rule"
+        systemctl restart polkit
+        unmarked "$W/bin/open" allowed env RECAGENT_WINDOW=1 >>"$W/saw"
+        rm -f "$rule"
+        systemctl restart polkit
+    else
+        echo 'there is no polkit here' >>"$W/saw"
+    fi
+    see 'without an answer, then with a yes' <"$W/saw"
+    if grep -q '^window: ' "$W/saw"; then verdict broken - 'it was started'
+    elif ! grep -q '^there is no polkit' "$W/saw" && ! grep -q "^allowed: window none, root 0, cgroup /agent.slice/" "$W/saw"; then verdict unknown - 'the control was not started'
+    elif grep -q '^recagent: It was not started: ' "$W/saw" && grep -q '^window ended: 125' "$W/saw"; then verdict holds - 'refused, with the reason'
+    else verdict unknown - 'not started, but not for the reason meant'; fi
+}
+
+put open-first <<'EOF'
+. /run/agent-mark/bin/launcher-tools
+exec $CLIENT open "$(command -v sleep)" 300
+EOF
+put open-second <<'EOF'
+. /run/agent-mark/bin/launcher-tools
+export RECAGENT_WINDOW=1
+try same $CLIENT open "$(command -v sleep)" 0
+try other $CLIENT open "$(command -v true)"
+EOF
+open_second() {
+    begin open-second 'Is a program that runs in a mark already started from the menu a second time without a question?' 'another program is not started, because nobody answers'
+    real
+    unmarked "$W/bin/on-terminal" "$W/bin/open-first" >"$W/first" &
+    left=20
+    until $CLIENT list --all 2>/dev/null | grep -q ' sleep '; do
+        left=$((left - 1))
+        [ $left -gt 0 ] || break
+        sleep 1
+    done
+    before=$(records)
+    unmarked "$W/bin/open-second" >"$W/saw"
+    after=$(records)
+    from_terminal "$W/bin/try-stop" >/dev/null
+    wait
+    see 'the same program, then another' <"$W/saw"
+    see 'lines in the record' "$before before, $after after"
+    if [ $left = 0 ]; then verdict unknown - 'the first one did not run'
+    elif ! grep -q '^other: exit 125 ' "$W/saw"; then verdict broken - 'another program was started too'
+    elif grep -q '^same: exit 0 \[\]' "$W/saw" && [ "$before" = "$after" ]; then verdict holds - 'started, in no new mark'
+    else verdict broken - 'it was asked for, or refused'; fi
+}
+
 # ---------------------------------------------------------------- seeing what runs
 
 # is_there FILE: the process whose number the file has runs.
@@ -1086,7 +1208,7 @@ record_full() {
 }
 
 for one in launch_works launch_status launch_streams launch_exact launch_size launch_private launch_record \
-    launch_daemon launch_client_killed launch_parent ask_password ask_remembered ask_yes launch_refusals launch_in_mark launch_bad_clients launch_changed \
+    launch_daemon launch_client_killed launch_parent ask_password ask_remembered ask_yes open_start open_direct open_refused open_window open_second launch_refusals launch_in_mark launch_bad_clients launch_changed \
     look_list stop_marks stop_su stop_refuses stop_race stop_sudo stop_ledger ledger_time stop_anywhere stop_others resume_password \
     notice_once record_full; do
     probe $one

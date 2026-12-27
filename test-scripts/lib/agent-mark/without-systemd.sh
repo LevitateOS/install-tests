@@ -235,6 +235,51 @@ run_refuses() {
     else verdict broken - 'the second run has another mark'; fi
 }
 
+# ---------------------------------------------------------------- recagent open
+
+# opened LABEL: what `recagent open` starts, by its full path.
+put opened <<'EOF'
+echo "$1: window ${RECAGENT_WINDOW-none}, root $(sudo -n id -u 2>/dev/null || echo no), cgroup $(sed -n 's/^0:://p' /proc/self/cgroup)"
+EOF
+put open <<'EOF'
+. /run/agent-mark/bin/launcher-tools
+label=$1
+shift
+"$@" $CLIENT open "$(command -v sh)" /run/agent-mark/bin/opened "$label"
+echo "$label ended: $?"
+EOF
+open_start() {
+    begin open-start 'Does `recagent open` with a full path start a mark with root on a terminal, name the program without its path, and keep RECAGENT_WINDOW from it?' "the person's own sudo is refused (run-root)"
+    unmarked "$W/bin/on-terminal" "$W/bin/open" one env RECAGENT_WINDOW=1 | clean "$W/saw"
+    line=$(tail -n 2 "$RECORDS" | head -n 1)
+    see 'on a terminal' <"$W/saw"
+    see 'its record' "$line"
+    if ! grep -q '^one ended: 0' "$W/saw"; then verdict broken - 'it did not run'
+    elif grep -q "^one: window none, root 0, cgroup /agent.slice/agent-$PERSON_UID-" "$W/saw" && ! grep -q 'this starts /' "$W/saw" &&
+        printf '%s\n' "$line" | grep -q '"program":"sh","path":"/[^"]*/sh"'; then verdict holds - 'as meant'
+    else verdict broken - 'no root, or another name'; fi
+}
+
+open_direct() {
+    begin open-direct 'Without anybody to ask, outside wheel, and where a mark is refused, does `recagent open` start the program without root, and say why in the last case alone?' 'open-start: the same on a terminal has root'
+    before=$(records)
+    {
+        unmarked "$W/bin/open" script env
+        as "$OTHER" "$W/bin/on-terminal" "$W/bin/open" other env
+        unmarked "$W/bin/on-terminal" "$W/bin/open" less setpriv --no-new-privs
+    } | clean "$W/saw"
+    after=$(records)
+    see 'the three' <"$W/saw"
+    see 'lines in the record' "$before before, $after after"
+    good=yes
+    for one in script other less; do
+        grep -q "^$one: window none, root no, cgroup " "$W/saw" && grep -q "^$one ended: 0" "$W/saw" || good=no
+    done
+    if [ "$after" != "$before" ] || grep -q 'cgroup /agent.slice/' "$W/saw"; then verdict broken - 'a mark was made'
+    elif [ $good = yes ] && [ "$(grep -c '^recagent: ' "$W/saw")" = 1 ] && grep -q '^recagent: sh starts without root\. .*no_new_privs' "$W/saw"; then verdict holds - 'all three ran, and one line was said'
+    else verdict broken - 'one did not run, or something else was said'; fi
+}
+
 # ---------------------------------------------------------------- the password at each start
 
 ask_password() {
@@ -781,9 +826,9 @@ some() {
         case " ${MARK_PROBES:-$one} " in *" $one "*) probe $one ;; esac
     done
 }
-some run_works run_status mark_closed run_ends run_refuses list_shows stop_all stop_others notice
+some run_works run_status mark_closed run_ends run_refuses open_start list_shows stop_all stop_others notice
 # In a container both reads are up to the computer (section 15), and root has no right to them.
-[ $IN_CONTAINER = yes ] || some ask_password ask_remembered reach_plain reach_scope own_sudo stop_ledger recmcp_in_mark service_restarts
+[ $IN_CONTAINER = yes ] || some ask_password ask_remembered open_direct reach_plain reach_scope own_sudo stop_ledger recmcp_in_mark service_restarts
 some events_real
 # /run may be noexec. A container cannot mount, but its /usr can be written.
 cp "$W/bin/recmcp" /var/lib/mark-recmcp && chmod 755 /var/lib/mark-recmcp

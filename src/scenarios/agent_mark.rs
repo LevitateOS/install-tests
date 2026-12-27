@@ -46,8 +46,8 @@
 //! `broken`, `unknown` or missing, when the report has no end, or when it has a
 //! probe that is not listed here or has one twice. Everything else is reported.
 //!
-//! Not covered: a stop over a real restart (one boot), desktop notices, desktop
-//! apps, Plasma and LXQt, container callers, recmcp runs, the
+//! Not covered: a stop over a real restart (one boot), desktop notices, the password
+//! given in a window, desktop apps, Plasma and LXQt, container callers, recmcp runs, the
 //! rules and their limits over a real restart, and real agent programs behind the
 //! walls of `look`.
 
@@ -88,7 +88,7 @@ const SHIPPED_CHECK: &str = "/usr/libexec/recagent/recagent-check";
 /// not: the other programs of recagent and the files of `tools/recagent/dist`.
 const SHIPPED_LAUNCHER: &str = "/usr/libexec/recagent/recagent-launcher";
 const LAUNCHER_PROGRAMS: [&str; 3] = ["recagent", "recagent-launcher", "recagent-start"];
-const LAUNCHER_FILES: [&str; 9] = [
+const LAUNCHER_FILES: [&str; 10] = [
     "recagent.socket",
     "recagent@.service",
     "recagent-stop.socket",
@@ -98,6 +98,7 @@ const LAUNCHER_FILES: [&str; 9] = [
     "recagent-watch.service",
     "recagent.conf",
     "recagent-notice.sh",
+    "org.levitateos.recagent.policy",
 ];
 /// The sudoers file of marked processes, as the images of those systems carry it.
 pub(super) const SUDOERS: &str = "distro/builder/os-recipes/sudo-rs/agent-mark.sudoers";
@@ -201,6 +202,11 @@ const SYSTEMD: &[(&str, Need)] = &[
     ("ask-password", Holds),
     ("ask-remembered", Holds),
     ("ask-yes", Holds),
+    ("open-start", Holds),
+    ("open-direct", Holds),
+    ("open-refused", Holds),
+    ("open-window", Holds),
+    ("open-second", Holds),
     ("launch-bad-clients", Holds),
     ("launch-changed-file", Holds),
     ("look-list", Holds),
@@ -244,6 +250,7 @@ const SHARED: &[(&str, Need)] = &[
     ("mark-closed", Holds),
     ("run-ends", Holds),
     ("run-refuses", Holds),
+    ("open-start", Holds),
     ("list", Holds),
     ("stop", Holds),
     ("stop-others", Holds),
@@ -262,6 +269,7 @@ const SHARED: &[(&str, Need)] = &[
 const OPENRC: &[(&str, Need)] = &[
     ("ask-password", Holds),
     ("ask-remembered", Holds),
+    ("open-direct", Holds),
     ("environ-outside", Told),
     ("mem-outside", Holds),
     ("ptrace-scope", Holds),

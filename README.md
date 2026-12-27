@@ -287,7 +287,10 @@ them and nothing wrapped. Where the image has no launcher, its programs and the
 files of `tools/recagent/dist` are copied in too, over the read-only root.
 `recagent run` asks for the password at each start, so the scripts type the test
 account's password on a terminal (`typed` and `on-terminal` in `agent-mark.sh`), and
-probe that without it nothing starts. In the container nothing asks.
+probe that without it nothing starts. In the container nothing asks. The `open-`
+probes do the same for `recagent open`, which starts the program without root where
+nobody can be asked. Nobody gives a password in a window there: with polkit a rule of
+the test's own answers in the control.
 
 On AcornOS recagent makes the marks and the walls of `look` itself, so
 `test-scripts/lib/agent-mark/without-systemd.sh` makes nothing by hand and needs an
