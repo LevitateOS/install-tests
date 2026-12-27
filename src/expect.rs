@@ -182,7 +182,8 @@ impl Evidence {
 }
 
 /// The root password the install scenario sets and the installed-system
-/// scenarios log in with: the variant id.
-pub fn root_password(variant: &Variant) -> &str {
-    &variant.id
+/// scenarios log in with: the same test password for every variant, long
+/// enough that the install screen takes it without asking again.
+pub fn root_password(_variant: &Variant) -> &'static str {
+    "scenario-root-only"
 }

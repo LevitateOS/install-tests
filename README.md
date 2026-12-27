@@ -447,7 +447,7 @@ the screen must show the step's text before the step's time runs out. Before an
 app starts its step must be absent from `/run/install/state.json`, after it
 present. The install creates the user `scenario` with the throwaway password
 `scenario-test-only`, shown as `***` in every log (`ui-<app>.log` in the run
-folder, the serial log). Root keeps the variant id as its password, as with the
+folder, the serial log). Root's password is `scenario-root-only`, as with the
 tools. `cargo xtask check tui` parses the real stories and never replays them
 against stand-ins. The run manifest records `driver: "ui"`; runs written before
 it count as `tools`.

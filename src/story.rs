@@ -163,9 +163,8 @@ pub fn replay(
     waits: Waits,
     mut after_step: impl FnMut(usize) -> Result<()>,
 ) -> Result<Vec<Replayed>> {
-    // The user's password is masked everywhere. Root's password (the variant id, which every
-    // scenario logs in with) is masked in the keys typed, where it is a secret; on the screen
-    // the same word is the OS's name and stays readable.
+    // The user's password is masked everywhere. Root's password (the test password every
+    // scenario logs in with) is masked in the keys typed.
     let secrets: Vec<&str> = values.get("password").map(String::as_str).into_iter().collect();
     let typed: Vec<&str> = ["password", "root_password"]
         .iter()

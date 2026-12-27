@@ -348,7 +348,7 @@ fn steps(
     };
 
     // The login, through the keyboard: Enter on the user in the list, the
-    // password, Enter (the greeter's focus order, tools/reclogin/README.md).
+    // password, Enter (the greeter's focus order, tools/reclogin/docs/how-it-works.md).
     vm.domain().screenshot(&run_dir.join("1-greeter.png"))?;
     log_in(vm, UI_PASSWORD)?;
     wait_for_session(vm, true)?;

@@ -2248,14 +2248,14 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
         ],
         ScenarioId::Session => &[
             "the install run was made by the tools, not through the install screen: install with --driver ui (only that makes the user scenario)",
-            "the login screen's focus order changed: the harness presses Enter on the user list, types the password, presses Enter (tools/reclogin/README.md)",
+            "the login screen's focus order changed: the harness presses Enter on the user list, types the password, presses Enter (tools/reclogin/docs/how-it-works.md)",
             "the session started but its desktop, PipeWire or WirePlumber did not: see 2-session.png and the user's journal",
             "AcornOS: XLibre does not drive the VM's display (virtio-gpu): see 2-session.png and /var/log/Xorg.0.log",
             "the privilege tool lets the user in without a password (a sudo NOPASSWD or doas nopass rule) or not at all (not in wheel)",
         ],
         ScenarioId::SuspendLock => &[
             "the install run was made by the tools, not through the install screen: install with --driver ui (only that makes the user scenario)",
-            "the login screen's focus order changed: the harness presses Enter on the user list, types the password, presses Enter (tools/reclogin/README.md)",
+            "the login screen's focus order changed: the harness presses Enter on the user list, types the password, presses Enter (tools/reclogin/docs/how-it-works.md)",
             "the session did not lock across the suspend: the desktop's inhibitor never took the lock (lxqt-session's LockScreenManager, or KScreenLocker on LevitateOS), or the domain has no S3 suspend (the scenario's own <pm> entry)",
             "the domain never reported pmsuspended: the guest has no suspend path (elogind/systemd suspend through the kernel's S3), or the suspend arrived before the harness polled for it",
             "after the wake the lock screen never took the password: see the numbered screenshots and the user's journal; on AcornOS a missing setuid bit on xscreensaver-auth locks the screen without a way back",

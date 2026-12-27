@@ -65,7 +65,10 @@ test_command "auditd is running" "svc_running auditd"
 test_command "PAM faillock is configured" "grep -q 'pam_faillock.so' $pam_auth && grep -q 'pam_faillock.so' $pam_account"
 test_command "PAM password quality is configured" "grep -q 'pam_pwquality.so' $pam_password"
 test_command "Baseline audit rules are installed" "grep -q '/etc/passwd' /etc/audit/audit.rules"
-test_command "SSH hardening drop-in is installed" "grep -q '^PermitRootLogin prohibit-password' /etc/ssh/sshd_config.d/10-hardening.conf"
+# The kernel's security modules in the order they start: lockdown early
+# (CONFIG_SECURITY_LOCKDOWN_LSM_EARLY), then capability, then the rest in the order of CONFIG_LSM.
+test_command "The expected security modules are active" "[ \"\$(cat /sys/kernel/security/lsm)\" = lockdown,capability,landlock,yama,selinux ] || { cat /sys/kernel/security/lsm; false; }"
+test_command "SSH hardening drop-in is installed" "grep -q '^PermitRootLogin prohibit-password' /etc/ssh/sshd_config.d/45-levitateos.conf"
 sshd_config_ok() {
     k=$(mktemp -u /var/tmp/sshd-testkey.XXXXXX) || return 1
     ssh-keygen -q -t ed25519 -N '' -f "$k" || { rm -f "$k" "$k.pub"; return 1; }
@@ -109,7 +112,7 @@ if grep -q '^ID=emberos$' /etc/os-release; then
         test_command "The firewall's rules are in force and locked" "s=\$(recfirewall state --json) && printf '%s' \"\$s\" | grep -Eq '\"active\": ?\"matches\"' && printf '%s' \"\$s\" | grep -Eq '\"locked\": ?true'"
         test_command "The firewall opens SSH" "s=\$(recfirewall check 22/tcp --json) && ! printf '%s' \"\$s\" | grep -Eq '\"cause\": ?\"no_opening\"'"
         test_command "The firewall leaves port 9090 closed" "! grep -q '9090' /etc/recfirewall.toml"
-        test_command "firewalld is gone" "test ! -e /usr/lib/firewalld && ! command -v firewall-cmd"
+        test_command "firewalld is gone" "! command -v firewall-cmd && ! pidof -x firewalld"
         test_command "recweb socket is enabled and recweb is not running yet" "systemctl is-enabled recweb.socket && systemctl is-active --quiet recweb.socket && ! systemctl is-active --quiet recweb.service"
         test_command "restic is installed" "command -v restic >/dev/null && restic version >/dev/null"
         restic_roundtrip() {

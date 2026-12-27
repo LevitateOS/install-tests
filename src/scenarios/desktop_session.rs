@@ -102,7 +102,7 @@ fn steps(h: &Harness, install: &InstallRun, run_dir: &Path, vm: &mut session::Vm
     vm.domain().screenshot(&run_dir.join("1-greeter.png"))?;
 
     // The login, through the keyboard: Enter on the user in the list, the password, Enter
-    // (the greeter's focus order, tools/reclogin/README.md).
+    // (the greeter's focus order, tools/reclogin/docs/how-it-works.md).
     log_in(vm, UI_PASSWORD)?;
     wait_for_session(vm, true)?;
     let logged_in = phase(vm, "session")?;

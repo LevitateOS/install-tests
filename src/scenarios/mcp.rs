@@ -794,17 +794,17 @@ pub(super) fn system_is_true(guest: &mut dyn Guest, mcp: &mut Mcp, level: &str) 
     ensure!(said["level"] == level, "`system` says the level is {}, it is {level}", said["level"]);
     let os = sh(guest, ". /etc/os-release && echo \"$NAME ${VERSION_ID:-$VERSION}\"")?;
     let kernel = sh(guest, "uname -r")?;
-    let lines = said["parts"]["system"].to_string();
+    let lines = said["message"].as_str().context("`system` answered without its words")?.to_owned();
     let version = os.rsplit(' ').next().unwrap_or_default();
     let name = os.split(' ').next().unwrap_or_default();
     for fact in [name, version, &kernel] {
         ensure!(!fact.is_empty() && lines.contains(fact), "`system` does not say '{fact}' ({os}, kernel {kernel}): {lines}");
     }
-    let roots = said["parts"]["roots"].to_string();
+    let roots = &lines;
     // A look-level account cannot read the private ESP, so recab status may be
     // unreadable; `system` must say so truthfully rather than invent roots.
     if level == "look" {
-        if let Some(why) = said["parts"]["roots"]["unreadable"].as_str() {
+        if let Some(why) = lines.lines().find_map(|line| line.strip_prefix("Roots: could not be read. ")) {
             let why = why.to_lowercase();
             ensure!(
                 why.contains("permission") || why.contains("denied") || why.contains("may not"),
@@ -823,7 +823,7 @@ pub(super) fn system_is_true(guest: &mut dyn Guest, mcp: &mut Mcp, level: &str) 
             "recab says root {booted} runs and {other} is the spare one; `system` says {roots}"
         );
     } else {
-        ensure!(roots.contains("one root"), "this installation has one root; `system` says {roots}");
+        ensure!(roots.contains("This computer has one root"), "this installation has one root; `system` says {roots}");
     }
     Ok(said)
 }

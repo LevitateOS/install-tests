@@ -474,20 +474,18 @@ fn programs_of_the_person(guest: &mut dyn Guest, mcp: &mut Mcp, me: &Person) -> 
     Ok(())
 }
 
-/// The services as `system` lists them.
-fn listed(guest: &mut dyn Guest, mcp: &mut Mcp) -> Result<Vec<Value>> {
+/// The services as `system` lists them, in its words.
+fn listed(guest: &mut dyn Guest, mcp: &mut Mcp) -> Result<String> {
     let said = mcp.plain(guest, "system", json!({ "part": "services" }))?;
-    said["parts"]["services"]["services"].as_array().cloned().with_context(|| format!("`system` lists no services: {said}"))
+    said["message"].as_str().map(str::to_owned).with_context(|| format!("`system` lists no services: {said}"))
 }
 
 /// The service in the list must be in this state.
 fn state_is(guest: &mut dyn Guest, mcp: &mut Mcp, name: &str, active: &str, enabled: &str) -> Result<()> {
     let all = listed(guest, mcp)?;
-    let found = all.iter().find(|each| each["unit"] == name).with_context(|| format!("{name} is not listed: {all:?}"))?;
-    ensure!(
-        found["active"] == active && found["enabled"] == enabled && (active != "inactive" || found["sub"] == "dead"),
-        "{name} should be listed {active} and {enabled}: {found}"
-    );
+    let found = all.lines().find_map(|line| line.strip_prefix(&format!("- {name}: "))).with_context(|| format!("{name} is not listed: {all}"))?;
+    let wanted = if active == "inactive" { format!("inactive/dead, {enabled}") } else { format!("{active}/running, {enabled}") };
+    ensure!(found == wanted, "{name} should be listed as '{wanted}': {found}");
     Ok(())
 }
 
@@ -524,7 +522,11 @@ fn services_on_openrc(guest: &mut dyn Guest, mcp: &mut Mcp) -> Result<()> {
     for action in ["stop", "disable"] {
         mcp.yes(guest, "service", json!({ "action": action, "name": "chronyd" }), "chronyd")?;
     }
-    state_is(guest, mcp, "chronyd", "inactive", "disabled")
+    // Stopped and not started with the computer, it is only counted.
+    let all = listed(guest, mcp)?;
+    ensure!(!all.lines().any(|line| line.starts_with("- chronyd: ")), "a stopped and disabled chronyd is still listed: {all}");
+    sh(guest, "! rc-service chronyd status && ! test -e /etc/runlevels/default/chronyd")?;
+    Ok(())
 }
 
 /// Every kept service of AcornOS: [`KEPT_OPENRC`], and a stop of each service

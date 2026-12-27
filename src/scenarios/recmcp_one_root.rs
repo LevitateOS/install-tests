@@ -115,10 +115,10 @@ fn services_change(guest: &mut dyn Guest, mcp: &mut Mcp) -> Result<()> {
     }
     mcp.yes(guest, "service", json!({ "action": "stop", "name": "chronyd.service" }), "chronyd")?;
     let said = mcp.plain(guest, "system", json!({ "part": "services" }))?;
-    let listed = &said["parts"]["services"]["services"];
-    let chronyd = listed.as_array().into_iter().flatten().find(|each| each["unit"] == "chronyd");
+    let words = said["message"].as_str().unwrap_or_default();
+    let chronyd = words.lines().find(|line| line.starts_with("- chronyd: "));
     ensure!(
-        chronyd.is_some_and(|each| each["active"] == "inactive" && each["sub"] == "stopped-or-failed"),
+        chronyd == Some("- chronyd: inactive/stopped-or-failed, enabled"),
         "a stopped service that starts with the computer is listed as {chronyd:?}"
     );
     mcp.yes(guest, "service", json!({ "action": "start", "name": "chronyd" }), "chronyd")?;

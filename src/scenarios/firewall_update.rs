@@ -11,7 +11,7 @@
 //! 1. On the old system, with firewalld's own commands: 8096/tcp and 8096/udp
 //!    in the zone `public`, a service of its own for 8097/tcp, SSH only by a
 //!    rich rule, and a block of ping, which recfirewall has nothing for. 9999
-//!    listens and stays closed.
+//!    listens and stays closed, as does 9090, the web console's port.
 //! 2. The update through a signed channel, watched: the other machines try 9999
 //!    over and over until the restart, and never get in. At the first start of
 //!    the new system the witness sees the rules loaded before the network.
@@ -223,6 +223,7 @@ pub(super) fn run(h: &Harness, iso: &Path, run_dir: &Path) -> Result<String> {
                 false,
                 "in the older root, which does not know what was opened since",
             )?;
+            expect(guest, device, "tcp", 9090, false, "in the older root")?;
             expect(guest, device, "tcp", 9999, false, "in the older root")?;
         }
         sh(guest, "recab boot-other 2>&1 && sync")?;
@@ -238,7 +239,9 @@ pub(super) fn run(h: &Harness, iso: &Path, run_dir: &Path) -> Result<String> {
         for port in [22, 8096, 8097, 8098] {
             expect(guest, Device::Far, "tcp", port, true, "coming forward")?;
         }
-        expect(guest, Device::Far, "tcp", 9999, false, "coming forward")?;
+        for port in [9090, 9999] {
+            expect(guest, Device::Far, "tcp", port, false, "coming forward")?;
+        }
         block(guest)?;
         went = "; the older root ran firewalld with its own settings and coming forward kept recfirewall's".to_owned();
     } else {
@@ -258,6 +261,21 @@ fn listeners(guest: &mut dyn Guest) -> Result<()> {
         guest,
         "fwothers",
         &["tcp:8097", "tcp:8098", "tcp:9999", "udp:9999"],
+    )?;
+    // recweb's socket holds 9090 where the web console is installed; elsewhere
+    // a listener of the test's own does.
+    sh(
+        guest,
+        &format!(
+            "systemctl is-active --quiet recweb.socket || {{ setsid {PROBE} serve tcp:9090 </dev/null >/dev/null 2>&1 & }}"
+        ),
+    )?;
+    // recweb waits for the client to speak first, so the probe says `silent` there.
+    wait_for(
+        guest,
+        "a listener on tcp:9090",
+        &format!("{PROBE} get tcp 127.0.0.1 9090 | grep -qvx refused"),
+        30,
     )
 }
 
@@ -277,6 +295,7 @@ fn before_update(guest: &mut dyn Guest) -> Result<()> {
         }
         expect(guest, device, "udp", 8096, true, "before the update")?;
         expect(guest, device, "tcp", 8098, false, "before the update")?;
+        expect(guest, device, "tcp", 9090, false, "before the update")?;
         expect(guest, device, "tcp", 9999, false, "before the update")?;
         expect(guest, device, "udp", 9999, false, "before the update")?;
     }
@@ -290,7 +309,7 @@ fn after_update(guest: &mut dyn Guest, when: &str) -> Result<()> {
         }
         expect(guest, device, "udp", 8096, true, when)?;
         expect(guest, device, "tcp", 22, true, when)?;
-        for port in [8098, 9999] {
+        for port in [8098, 9090, 9999] {
             expect(guest, device, "tcp", port, false, when)?;
         }
         expect(guest, device, "udp", 9999, false, when)?;
