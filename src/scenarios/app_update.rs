@@ -1,5 +1,6 @@
-//! app-update (docs/release-engineering.md, section 8, item 7): Firefox changes between
-//! releases through a signed app update, on an A/B or a mutable install.
+//! app-update (docs/release-engineering.md, section 8, items 7 to 9): Firefox, one of our programs
+//! that is a group and one of the base's tools change between releases through signed app
+//! updates, on an A/B or a mutable install.
 //!
 //! The channel is local and signed with the run's throwaway key. It is the manifest of the
 //! newest release build with the installed serial, so it offers no release, and `app_updates`
@@ -21,8 +22,14 @@
 //!    still has the older one.
 //! 5. A lower number and another release's serial leave the kept record as it is, and of a
 //!    channel with another program's update beside Firefox's only Firefox's is kept.
+//! 6. In the channel's second list, `more`: rec-apps (the release's own recipe with a higher
+//!    version), recboot with, on systemd, a changed service file, and web-console, which this
+//!    computer does not have. The first two are offered and installed in one change, and the third
+//!    is not offered and not installed. After a restart the service file is the update's, both
+//!    belong to their packages, and the release is complete.
 
 use std::path::Path;
+use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
@@ -48,15 +55,89 @@ fn read_file(sys: &mut Sys, path: &str) -> Result<String> {
     Ok(String::from_utf8(STANDARD.decode(text)?)?)
 }
 
-/// The version of firefox in the running root's receipt.
-fn installed_version(sys: &mut Sys) -> Result<Option<String>> {
-    let state = sys.json("recipe --system state firefox --json")?;
+/// The version of `name` in the running root's receipt.
+fn version_of(sys: &mut Sys, name: &str) -> Result<Option<String>> {
+    let state = sys.json(&format!("recipe --system state {name} --json"))?;
     let version = if state["booted"].is_object() {
         &state["booted"]["version"]
     } else {
         &state["installed_version"]
     };
     Ok(version.as_str().map(str::to_owned))
+}
+
+fn installed_version(sys: &mut Sys) -> Result<Option<String>> {
+    version_of(sys, "firefox")
+}
+
+/// The version a recipe without pins gives its package.
+fn recipe_version(recipe: &str) -> Result<&str> {
+    let package = recipe.split_once("const PACKAGE = ").context("the recipe has no PACKAGE")?.1;
+    let version = package.split_once("version: \"").context("PACKAGE has no version")?.1;
+    version.split('"').next().context("PACKAGE's version does not end")
+}
+
+/// The service file of recboot on a systemd system.
+const SERVICE: &str = "/usr/lib/systemd/system/recboot-refresh.service";
+const RECBOOT: &str = "1000.0.0";
+
+/// The published archive of recboot for this tree's source: its address and SHA-256.
+fn recboot_archive(h: &Harness) -> Result<(String, String)> {
+    use distro_builder::prebuilt::{Family, Manifest, key_for, repository};
+    let key = key_for(&h.variant.repo_root, Family::Tools, "recboot", None)?;
+    let place = format!("https://github.com/{}/releases/download/tools-{}", repository()?, key.short());
+    let out = Command::new("curl")
+        .args(["-fsSL", "--retry", "3", "--max-time", "120", &format!("{place}/prebuilt.json")])
+        .output()
+        .context("running curl")?;
+    ensure!(
+        out.status.success(),
+        "{place}/prebuilt.json cannot be read; publish it with cargo xtask prebuilt publish tools recboot\n{}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let manifest: Manifest = serde_json::from_slice(&out.stdout).context("reading prebuilt.json")?;
+    let archive = manifest.archive.context("prebuilt.json names no archive")?;
+    Ok((format!("{place}/{}", archive.name), archive.sha256))
+}
+
+/// An update of recboot as `release app-update` writes it, with a version above every real one.
+/// `service` is the changed service file.
+fn recboot_update(os: &str, (url, sha256): &(String, String), service: Option<&str>) -> String {
+    let service = service.map_or(String::new(), |text| {
+        format!("    put(out, \"{}\", {}, 0o644);\n", SERVICE.trim_start_matches('/'), Value::from(text))
+    });
+    format!(
+        r#"const RECIPE_API = 1;
+const NEEDS = #{{
+    outputs: #{{ system: "directory" }},
+    network: ["github.com:443", "release-assets.githubusercontent.com:443", "objects.githubusercontent.com:443"],
+    network_max_bytes: 16777216,
+    timeout_secs: 1800,
+}};
+const ABOUT = #{{
+    kind: "system",
+    category: "utilities",
+    systems: ["{os}"],
+    details: "recboot, a tool of the system itself, newer than the one this release came with.",
+    homepage: "https://github.com/LevitateOS/recboot",
+    license: "MIT OR Apache-2.0",
+    steps: #{{
+        download: "Downloads the archive the signed update names and checks its SHA-256.",
+        build: "Unpacks it.",
+        install: "Replaces the programs and changed files of recboot in the system.",
+    }},
+    keeps: [],
+}};
+const PACKAGE = #{{ name: "recboot", version: "{RECBOOT}", description: "recboot, a tool of the system" }};
+let deps = [];
+const SOURCES = #{{ archive: #{{ url: "{url}", sha256: "{sha256}", strip: false }} }};
+fn build(src, out) {{
+    mkdir(join_path(out, "usr/bin"));
+    copy_file(join_path(src.archive, "recboot"), join_path(out, "usr/bin/recboot"));
+    target_mode(out, "usr/bin/recboot", 0o755);
+{service}}}
+"#
+    )
 }
 
 /// What `recipe --system updates` says about firefox, if it lists it.
@@ -139,8 +220,16 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
         .context("the release's firefox.pins has no version line")?
         .trim()
         .to_owned();
-    if installed_version(&mut sys)?.is_none() {
-        sys = change(&mut machine, sys, mode, "recipe --system install firefox")?;
+    let missing: Vec<&str> = ["firefox", "rec-apps"]
+        .into_iter()
+        .filter_map(|name| match version_of(&mut sys, name) {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(Ok(name)),
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<Result<_>>()?;
+    if !missing.is_empty() {
+        sys = change(&mut machine, sys, mode, &format!("recipe --system install {}", missing.join(" ")))?;
         if mode == InstallMode::Ab {
             sys.ok("recab copy 2>&1", Budget::Stage)?;
         }
@@ -252,8 +341,62 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
         "recipe --system updates offers the refused firefox {latest}"
     );
     expect_complete(&mut sys, "after the refused updates")?;
+
+    // 6. A group and a tool with a changed service file.
+    let apps_recipe = read_file(&mut sys, &format!("{folder}/rec-apps.rhai"))?;
+    let apps_released = recipe_version(&apps_recipe)?.to_owned();
+    let apps_newer = format!("{apps_released}.1");
+    let os = publisher.manifest["os"].as_str().context("the release names no OS")?.to_owned();
+    let service = match sys.code(&format!("test -f {SERVICE}"), Budget::Command)?.0 {
+        0 => Some(format!("# changed by the scenario\n{}", read_file(&mut sys, SERVICE)?)),
+        _ => None,
+    };
+    let ours = |name: &str, app_version: &str, version: Option<&str>, text: &str| {
+        let mut app = json!({
+            "name": name, "app_version": app_version, "date": "2026-01-01", "notes": "", "min_serial": serial,
+            "files": [{"path": format!("{name}.rhai"), "text": text}],
+        });
+        if let Some(version) = version {
+            app["version"] = json!(version);
+        }
+        app
+    };
+    let replaced = apps_recipe.replacen(&format!("version: \"{apps_released}\""), &format!("version: \"{apps_newer}\""), 1);
+    let more = json!({
+        "number": 4,
+        "apps": [app("firefox", &newer)],
+        "more": [
+            ours("rec-apps", "2026.01.01.12.00", Some(&apps_newer), &replaced),
+            ours("recboot", RECBOOT, None, &recboot_update(&os, &recboot_archive(h)?, service.as_deref())),
+            ours("web-console", "1000.0.0", Some("2099.01.01"), &replaced),
+        ],
+    });
+    let channel = publisher.publish(&mut sys, serial, &more, None)?;
+    let (code, output) = recupdate(&mut sys, &channel, "app-updates")?;
+    ensure!(code == 0, "recupdate app-updates refused the updates of our own programs (exit {code}):\n{output}");
+    let command = format!("env {} recupdate check --json 2>/dev/null", channel.env());
+    let report = parse_json(&command, &sys.ok(&command, Budget::Stage)?)?;
+    let offered: Vec<&str> = report["app_updates"].as_array().into_iter().flatten().filter_map(|app| app["name"].as_str()).collect();
+    ensure!(
+        offered.contains(&"rec-apps") && offered.contains(&"recboot") && !offered.contains(&"web-console"),
+        "rec-apps and recboot must be offered, and web-console, which is not installed, must not: {offered:?}"
+    );
+    let (code, output) = sys.code("recipe --system update web-console 2>&1", Budget::Stage)?;
+    ensure!(code != 0 && version_of(&mut sys, "web-console")?.is_none(), "an update installed web-console:\n{output}");
+    let mut sys = change(&mut machine, sys, mode, "recipe --system update rec-apps recboot")?;
+    let after = version_of(&mut sys, "rec-apps")?;
+    ensure!(after.as_deref() == Some(&apps_newer), "after the update and a restart rec-apps is {after:?}, not {apps_newer}");
+    let after = version_of(&mut sys, "recboot")?;
+    ensure!(after.as_deref() == Some(RECBOOT), "after the update and a restart recboot is {after:?}, not {RECBOOT}");
+    sys.sh("recboot --version && test -x /usr/bin/recipe-gui && test -x /usr/bin/disk-gui")?;
+    if let Some(service) = &service {
+        ensure!(&read_file(&mut sys, SERVICE)? == service, "{SERVICE} is not the one the update of recboot brought");
+        sys.sh(&format!("systemctl cat {} >/dev/null", SERVICE.rsplit('/').next().unwrap_or(SERVICE)))?;
+    }
+    expect_complete(&mut sys, "with the updates of rec-apps and recboot installed")?;
     sys.poweroff()?;
     Ok(format!(
-        "{mode}: a signed update of firefox ({released} to {newer}, Firefox {program}) was offered, kept, installed and there after a restart with release {serial} complete; one changed after signing, a lower number, another release's and another program's changed nothing"
+        "{mode}: a signed update of firefox ({released} to {newer}, Firefox {program}) was offered, kept, installed and there after a restart with release {serial} complete; one changed after signing, a lower number, another release's and another program's changed nothing; rec-apps ({apps_released} to {apps_newer}) and recboot{} were updated the same way, and web-console, which is not installed, was not offered",
+        if service.is_some() { " with a changed service file" } else { "" }
     ))
 }

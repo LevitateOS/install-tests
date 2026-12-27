@@ -1072,6 +1072,51 @@ fn app_update_cases<'a>(w: &'a World, bin: &'a Path) -> Vec<Case<'a>> {
             }),
         ),
         (
+            "a program that is a group, in `more`: listed by its recipe's version, and not where it is not installed",
+            Box::new(move || {
+                let group = |version: &str| {
+                    let mut app = tool("web-console", "0.5.0", Some(3));
+                    app["version"] = version.into();
+                    app
+                };
+                let section = json!({"number": 1, "apps": [], "more": [group("2026.12.26"), app("firewall", "0.1.1", "2026.12.26")]});
+                let m = w.machine_with_apps(bin, json!({"web-console": "2026.12.25"}))?;
+                w.serve_app_updates(3, section.clone(), &w.old);
+                ok(&m.run(&["notice"], &[])?, "notice")?;
+                let report = m.available_json().context("no available.json")?;
+                ensure!(listed(&report) == ["web-console 0.5.0"], "listed: {report}");
+                let mut names: Vec<_> = kept(&m).into_keys().collect();
+                names.sort();
+                ensure!(names == ["firewall.pins", "firewall.rhai", "update.json", "web-console.rhai"], "kept: {names:?}");
+                let m = w.machine_with_apps(bin, json!({"web-console": "2026.12.26"}))?;
+                ok(&m.run(&["notice"], &[])?, "notice where it is installed")?;
+                let report = m.available_json().context("no available.json")?;
+                ensure!(listed(&report).is_empty(), "the installed one is listed: {report}");
+                Ok(())
+            }),
+        ),
+        (
+            "what an older recupdate kept of this number, without `more`: taken over, and nothing else under one number",
+            Box::new(move || {
+                let m = w.machine_with_apps(bin, json!({"recupdate": "0", "recboot": "0"}))?;
+                let plain = json!([tool("recupdate", "0.4.0", None), tool("recboot", "0.3.2", None)]);
+                w.serve_app_updates(3, json!({"number": 4, "apps": plain}), &w.old);
+                ok(&m.run(&["notice"], &[])?, "notice")?;
+                let more = json!([tool("recboot", "0.3.3", None)]);
+                w.serve_app_updates(3, json!({"number": 4, "apps": plain, "more": more}), &w.old);
+                ok(&m.run(&["notice"], &[])?, "notice with `more`")?;
+                let report = m.available_json().context("no available.json")?;
+                ensure!(listed(&report) == ["recboot 0.3.3", "recupdate 0.4.0"], "listed: {report}");
+                let after = kept(&m);
+                ensure!(after["recboot.rhai"].ends_with(b"0.3.3\n"), "the one in `more` was not kept");
+                let gone = json!({"number": 4, "apps": [tool("recupdate", "0.4.0", None)]});
+                w.serve_app_updates(3, gone, &w.old);
+                let _ = m.run(&["notice"], &[])?;
+                ensure!(kept(&m) == after, "a program went away under the same number");
+                Ok(())
+            }),
+        ),
+        (
             "another program: ignored and named, Firefox beside it is taken",
             Box::new(move || {
                 let m = w.machine_with_firefox(bin, "2026.12.1")?;
