@@ -13,12 +13,13 @@ test-scripts/
 │   └── init/
 │       ├── systemd.sh     # svc_enabled, svc_running, svc_failed, svc_boot_done,
 │       └── openrc.sh      # svc_pid1, svc_autologin, svc_diagnose, svc_add_failing, svc_remove,
-│                          # reclogin_log (what reclogind wrote this boot)
+│                          # reclogin_log (what reclogind wrote this boot),
+│                          # crash_record, crash_diagnose (the record of a crashed process)
 ├── test-live-ssh.sh           # live system up, its services running, sshd, a default route
 ├── test-install-base.sh          # the live environment around the tools, the live overlay
 ├── install.sh             # what "the install passed" means, on the mounted target (A/B: both roots, both entries, recab and its service; mutable: recab in the base, no A/B marker, recab-started service or recab-app launchers)
 ├── install-pty.sh         # host-side driver of the live install screen over an SSH-allocated PTY (not run in the guest)
-├── test-installed-boot.sh      # installed system healthy (no failed service), not live; sshd starts and stops; on a desktop, the guest is off and its polkit rule is read first
+├── test-installed-boot.sh      # installed system healthy (no failed service), not live; sshd starts and stops; a crash of the user's program is recorded; on a desktop, the guest is off and its polkit rule is read first
 ├── automated-login.sh     # a root login runs commands
 ├── runtime.sh             # privilege policy and real Recipe/Ginux native worker execution
 ├── desktop-boot.sh        # test-release medium (the release's parts): installer up, live network, default software set and its package cache

@@ -155,6 +155,22 @@ if [ -x /usr/bin/reclogind ]; then
         "[ \"\$(first_polkit_rule)\" = 00-reclogin-guest.rules ] || { echo \"first: \$(first_polkit_rule)\"; false; }"
 fi
 
+section_header "Crash records"
+# A shell of the ordinary user that ends itself as a bad pointer would. The
+# record may come after it has ended: wait up to 30 seconds.
+crash_recorded() {
+    setpriv --reuid 1000 --regid 1000 --clear-groups sh -c 'kill -SEGV $$' &
+    crashed=$!
+    wait "$crashed"
+    i=0
+    until crash_record "$crashed"; do
+        [ "$i" -lt 30 ] || { crash_diagnose "$crashed"; return 1; }
+        sleep 1
+        i=$((i + 1))
+    done
+}
+test_command "A crash of the user's program is recorded, with its core" "crash_recorded"
+
 section_header "Installed System Separation"
 test_command "Recipe setup program is installed" "test -x /usr/libexec/recipe-system-setup"
 test_command "Live helper is absent" "test ! -e /usr/local/bin/live-help"

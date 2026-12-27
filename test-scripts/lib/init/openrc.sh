@@ -30,6 +30,18 @@ svc_autologin() { grep -qsE -- 'autologin|-n -l' /etc/inittab; }
 # What the login screen's reclogind wrote this boot (the service logs it to
 # syslog with the tag reclogind), one line per message.
 reclogin_log() { { logread 2>/dev/null || cat /var/log/messages 2>/dev/null; } | grep 'reclogind'; }
+# Whether the crash of process $1 is in the log, with where it was in the
+# program, and its report and core are kept (crash-record).
+crash_record() {
+    core=$(sed -n "s/.* crash-record: .*\[$1\] core: //p" /var/log/messages | tail -n 1)
+    [ -s "$core" ] && [ -s "${core%.core.gz}.txt" ] || return 1
+    grep -q "crash-record: .*\[$1\] of user 1000 crashed with SIGSEGV" /var/log/messages &&
+        grep -q '^#0 ' "${core%.core.gz}.txt"
+}
+crash_diagnose() {
+    cat /proc/sys/kernel/core_pattern
+    grep 'crash-record: ' /var/log/messages | tail -n 3
+}
 svc_diagnose() {
     rc-service "$1" status
     rc-status --all
