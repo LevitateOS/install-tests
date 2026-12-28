@@ -12,7 +12,7 @@
 #   SCENARIO_USER_PASSWORD  its throwaway password (masked in the harness's logs)
 #   SCENARIO_DESKTOP        plasma or lxqt
 # Only programs both images ship: loginctl (systemd, or elogind on AcornOS),
-# /proc reads, test -S. No pw-cli: neither image ships it.
+# /proc reads, test -S; the Plasma checks also use secret-tool and busctl. No pw-cli: neither image ships it.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib/common.sh"
@@ -124,6 +124,28 @@ admin_takes_password() {
     esac
 }
 
+# $1 as the user, on the user's own D-Bus.
+as_user() {
+    su - "$SCENARIO_USER" -c "export XDG_RUNTIME_DIR=$RUNTIME DBUS_SESSION_BUS_ADDRESS=unix:path=$RUNTIME/bus; $1"
+}
+
+# A secret goes in and comes back, with nothing to set up or answer first.
+secret_kept() {
+    as_user "printf hello | timeout 20 secret-tool store --label=test app levitate-test" &&
+        [ "$(as_user 'timeout 20 secret-tool lookup app levitate-test')" = hello ] &&
+        as_user "timeout 20 secret-tool clear app levitate-test"
+}
+
+# D-Bus starts KDE Wallet for the Secret Service when nothing runs it, as after
+# an automatic login, where PAM has no password to start it with.
+secrets_start_on_demand() {
+    for pid in $(pids_named ksecretd); do kill "$pid"; done
+    eventually '! runs ksecretd "$USER_ID"' >/dev/null || return 1
+    # The answer is `u 1` for started, `u 2` for already running.
+    started=$(as_user "timeout 30 busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus StartServiceByName su org.freedesktop.secrets 0") || return 1
+    [ "$started" = "u 1" ] && runs ksecretd "$USER_ID"
+}
+
 scenario_header "Session ($SCENARIO_SESSION_PHASE)"
 
 section_header "The user"
@@ -144,6 +166,11 @@ case "$SCENARIO_SESSION_PHASE" in
         test_command "The $SCENARIO_DESKTOP desktop runs" "eventually desktop_runs"
         test_command "PipeWire and WirePlumber run, $RUNTIME/pipewire-0 and $RUNTIME/pulse/native are sockets" "eventually sound_runs"
         test_command "No login screen is left" "eventually '! greeter_runs'"
+        if [ "$SCENARIO_DESKTOP" = plasma ]; then
+            section_header "Secrets"
+            test_command "secret-tool stores, reads and clears a secret (org.freedesktop.secrets)" "eventually secret_kept"
+            test_command "org.freedesktop.secrets starts on demand" "secrets_start_on_demand"
+        fi
         section_header "Administrator"
         if [ "$SCENARIO_PRIVILEGE" = doas ]; then
             test_command "doas asks $SCENARIO_USER for a password (rule 'permit persist :wheel', no nopass; read as root, not a live prompt)" "admin_asks_password"
