@@ -13,7 +13,7 @@
 //!    change of the other root, which a copy without `--fresh` keeps) prints the waiting line naming
 //!    `recipe --system install jq` and does not finish while Recipe runs.
 //! 3. The change lock is let go: Recipe installs into the other root and
-//!    ends, then copy runs. Both exit 0, and `recab compare` finds the other
+//!    ends, then copy runs. Both exit 0, and `recab compare --read-all` finds the other
 //!    root equal to the booted root: the copy ran after Recipe's write (had it
 //!    run first, jq would be in the other root).
 //! 4. Afterwards no process keeps recab's lock open, and it is taken at once.
@@ -179,7 +179,8 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
         let log = sys.probe(&format!("cat {RECIPE_LOG} {COPY_LOG}"))?;
         bail!("`{RECIPE_COMMAND}` exited {recipe_rc} and recab copy {copy_rc}; both must exit 0:\n{log}");
     }
-    let command = "recab --json compare";
+    // Every file is read: a plain compare takes what the copy wrote from its own record.
+    let command = "recab --json compare --read-all";
     let compared = parse_json(command, &sys.ok(command, Budget::Stage)?)?;
     ensure!(
         compared["differences"].as_array().is_some_and(Vec::is_empty) && compared["more"].as_u64() == Some(0),
@@ -287,7 +288,8 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
         let log = sys.probe(&format!("cat {LINGER_COPY_LOG}"))?;
         bail!("recab copy exited {copy_rc}, 0 was expected:\n{log}");
     }
-    let command = "recab --json compare";
+    // Every file is read: a plain compare takes what the copy wrote from its own record.
+    let command = "recab --json compare --read-all";
     let compared = parse_json(command, &sys.ok(command, Budget::Stage)?)?;
     ensure!(
         compared["differences"].as_array().is_some_and(Vec::is_empty) && compared["more"].as_u64() == Some(0),

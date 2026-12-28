@@ -12,7 +12,7 @@
 //!    B and `recab boot-other` picks B for the next boot only.
 //! 2. Root B boots: the file is there, B is locked and A unlocked, and
 //!    `recab-started` makes B the boot default. `recab copy` makes A a copy
-//!    of B, and `recab compare` finds them equal.
+//!    of B, and `recab compare --read-all` finds them equal.
 //!    B lists cleanly (topic 14's clean-listing check), and the trial option
 //!    `rd.emergency=reboot` is on A's entries only.
 //! 3. A is then made unable to start (its init removed). Plain `recab
@@ -354,7 +354,8 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     sys.expect_default(Slot::B)?;
     super::ab_trial::clean_listing(sys.vm.console()?, "the trial of root B")?;
     sys.run("recab copy", Budget::Stage)?;
-    let compared = sys.run("recab --json compare", Budget::Stage)?;
+    // Every file is read: a plain compare takes what the copy wrote from its own record.
+    let compared = sys.run("recab --json compare --read-all", Budget::Stage)?;
     // recab prints pretty JSON, so parse it rather than match its spacing.
     let parsed = serde_json::from_str::<serde_json::Value>(&compared);
     let equal = parsed.as_ref().is_ok_and(|value| {
