@@ -142,7 +142,7 @@ AcornOS, zram swap, the swap service and the loaded audit rules.
 (`src/scenarios/other_root.rs`): a file written into the unlocked other root
 boots with `recab boot-other`, the booted root is locked and becomes the boot
 default once `recab-started` ran; `recab copy` makes the roots equal (`recab
-compare`); and an other root that cannot start (its init removed), picked once,
+compare --read-all`); and an other root that cannot start (its init removed), picked once,
 stops in the initramfs, after which the next boot starts the previous root.
 Each boot keeps its own `boot-NN.serial.log` in the run directory. It needs an
 A/B install run and does not run `install` for you:
