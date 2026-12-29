@@ -47,7 +47,7 @@ pub fn require_preflight(iso: &Path, product: ProductId, variant: &Variant) -> R
 
     let artifacts = &variant.contract.artifacts;
     let build = distro_builder::product::build(product);
-    let kernel = runs::kernel_dir(&variant.repo_root, &variant.id);
+    let kernel = runs::kernel_dir(&variant.repo_root, variant.kernel_variant_id());
     let mut checked = vec!["run manifest", "ISO", "build runtime"];
     if run_dir.join(distro_contract::release::MANIFEST).is_file() {
         // A selected historical release owns its kernel and module tree. Do not

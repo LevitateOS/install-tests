@@ -84,6 +84,7 @@ const CATALOG_CANDIDATES: &[(&str, &[&str])] = &[
     ("levitate", &["jq", "bat"]),
     ("acorn", &["qps", "screengrab", "qalculate-qt", "mousepad", "lximage-qt", "jq", "bat"]),
     ("ember", &["jq", "bat"]),
+    ("bloodloss", &["jq", "bat"]),
 ];
 /// The system receipt schema the release under test writes (`SCHEMA_VERSION` in
 /// tools/recipe/src/system.rs).

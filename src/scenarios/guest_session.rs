@@ -90,7 +90,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     }
     let mut machine = Machine::new(h, install, ScenarioId::GuestSession, run_dir)?;
     let init = machine.init();
-    let levitate = machine.os_id() == "levitateos";
+    let levitate = matches!(machine.os_id(), "levitateos" | "bloodloss");
 
     let mut sys = machine.boot()?;
     if sys.code(&format!("test -x {RECLOGIND}"), Budget::Command)?.0 != 0 {
