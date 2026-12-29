@@ -4,7 +4,7 @@
 //! keys and the test overrides of docs/release-engineering.md section 10.
 //!
 //! ```text
-//! cargo run -p install-tests --bin channel-trust -- trust [--recupdate PATH] [--old-recupdate PATH]
+//! cargo run -p install-tests --bin channel-trust -- trust [--recupdate PATH] [--recipe PATH] [--old-recupdate PATH]
 //! cargo run -p install-tests --bin channel-trust -- compat-1.0 [--os levitateos|acornos|emberos|all]
 //! ```
 //!
@@ -18,6 +18,10 @@
 //! After them come the states (tools/recupdate/docs/states.md): the five words of the channel, those
 //! of this computer, and a channel that still carries program updates, which recupdate accepts
 //! and does not read.
+//!
+//! Last come the signed updates of programs (`channel_trust/programs.rs`), which Recipe
+//! (`--recipe`, default `<target>/debug/recipe`; build it with `cargo build -p levitate-recipe`)
+//! writes into small roots made for each case.
 //!
 //! `compat-1.0` (scenario `channel-compat-1.0`) runs the 1.0 recupdate of each published `<os>-1`
 //! base against channels written the new way: with `channel`, `app_updates`, `keys` and `source`, a
@@ -44,6 +48,9 @@ use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "channel_trust/programs.rs"]
+mod programs;
+
 const DAY: i64 = 86_400;
 /// An address nothing listens on: the network is "off" for the URL that names it.
 const CLOSED: &str = "http://127.0.0.1:1";
@@ -54,7 +61,7 @@ fn main() {
         Some("trust") => trust(&args[1..]),
         Some("compat-1.0") => compat(&args[1..]),
         _ => Err(anyhow::anyhow!(
-            "usage: channel-trust trust [--recupdate PATH] [--old-recupdate PATH]\n       \
+            "usage: channel-trust trust [--recupdate PATH] [--recipe PATH] [--old-recupdate PATH]\n       \
              channel-trust compat-1.0 [--os levitateos|acornos|emberos|all]"
         )),
     };
@@ -438,12 +445,12 @@ impl World {
     }
 }
 
-fn default_recupdate() -> Result<PathBuf> {
+fn built(program: &str, package: &str) -> Result<PathBuf> {
     let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| repo().join("target"));
-    let bin = target.join("debug/recupdate");
+    let bin = target.join("debug").join(program);
     ensure!(
         bin.is_file(),
-        "{} does not exist; build it with `cargo build -p recupdate` or pass --recupdate PATH",
+        "{} does not exist; build it with `cargo build -p {package}` or pass --{program} PATH",
         bin.display()
     );
     Ok(bin)
@@ -502,7 +509,11 @@ fn run_cases(title: &str, cases: Vec<Case<'_>>) -> Result<()> {
 fn trust(args: &[String]) -> Result<()> {
     let bin = match option(args, "--recupdate") {
         Some(path) => PathBuf::from(path),
-        None => default_recupdate()?,
+        None => built("recupdate", "recupdate")?,
+    };
+    let recipe = match option(args, "--recipe") {
+        Some(path) => PathBuf::from(path),
+        None => built("recipe", "levitate-recipe")?,
     };
     let old_bin = match option(args, "--old-recupdate") {
         Some(path) => PathBuf::from(path),
@@ -823,7 +834,8 @@ fn trust(args: &[String]) -> Result<()> {
         ],
     );
     let states = run_cases("states", state_cases(w, bin));
-    before.and(after).and(states)
+    let updates = run_cases("program updates", programs::cases(w, &recipe, bin));
+    before.and(after).and(states).and(updates)
 }
 
 // ------------------------------------------------------------------ states
