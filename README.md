@@ -421,7 +421,9 @@ cargo run -p install-tests --bin channel-trust -- compat-1.0 [--os levitateos|ac
 ```
 
 - `trust` (`channel-trust`): revocation, overrides, freshness, the report's
-  `channel.error` and `attempted_at`, `fetch-parts --from` offline. Its
+  `channel.error` and `attempted_at`, `fetch-parts --from` offline, and the
+  states of `tools/recupdate/docs/states.md`: the channel's five words and
+  this computer's, all but `settled`. Its
   fail-before group runs the withdrawn-key and bad-signature cases against the
   published 1.0 recupdate (from the `levitateos-1` base, downloaded once into
   `.artifacts/releases-cache/`) and requires the old behaviour.
