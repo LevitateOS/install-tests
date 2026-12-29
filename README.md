@@ -1,6 +1,6 @@
 # install-tests
 
-The scenario harness for LevitateOS and AcornOS. It boots a variant's built ISO
+The scenario harness for LevitateOS, EmberOS, AcornOS and BLOODLOSS. It boots a variant's built ISO
 in a libvirt domain (through `recqemu`), drives the live and installed systems
 over the serial console and SSH, and records each scenario's result. It is a
 library: `cargo xtask test`, `status`, `reset` and `run` call it with typed
@@ -94,8 +94,6 @@ repository has no channel for the distro it fails before any disk or VM. It is n
 from an earlier pass. It runs after `release publish`, in the gate's `published` level
 (`testing/gate.toml`, `docs/release-runbook.md` step 10), not in `test all`, `nightly` or
 `release`.
-
-**Written, not run.** No run of it exists yet.
 
 ```sh
 cargo xtask test cold-fetch levitate --mode ab
@@ -260,12 +258,11 @@ restart. Each file says its steps at the top.
 
 ## The agent look scenario
 
-`agent-look` (`src/scenarios/agent_look.rs`, `test-scripts/agent-look.sh`) tries
-the walls around an agent that an event starts without root
-(`docs/ai-accounts.md`, section 14). recagent does not start such agents yet, so
-the walls are in the script. Each way out is tried as an ordinary program of the
-person, with `no_new_privs` alone and inside the walls. The report is
-`agent-look-report.txt` in the run folder.
+`agent-look` (`src/scenarios/agent_look.rs`, `test-scripts/agent-look.sh`) is the
+earlier standalone prototype of the walls around an agent started by an event without
+root (`docs/ai-accounts.md`, section 14). Current wall checks run inside `agent-mark`.
+Each way out is tried as an ordinary program of the person, with `no_new_privs` alone
+and inside the walls. The report is `agent-look-report.txt` in the run folder.
 
 ```sh
 cargo xtask test agent-look ember --mode ab

@@ -130,6 +130,19 @@ as_user() {
 }
 
 # A secret goes in and comes back, with nothing to set up or answer first.
+secret_kept_lxqt() {
+    local pid bus
+    for p in $(pids_named lxqt-session); do
+        if [ "$(awk '/^Uid:/ { print $2 }' "/proc/$p/status" 2>/dev/null)" = "$USER_ID" ]; then pid=$p; break; fi
+    done
+    [ -n "$pid" ] || { echo "no lxqt-session runs as uid $USER_ID"; return 1; }
+    bus=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p' | head -n 1)
+    [ -n "$bus" ] || { echo "no DBUS_SESSION_BUS_ADDRESS in lxqt-session"; return 1; }
+    as_user "DBUS_SESSION_BUS_ADDRESS='$bus' bash -c 'printf hello | timeout 20 secret-tool store --label=test app levitate-test'" &&
+        [ "$(as_user "DBUS_SESSION_BUS_ADDRESS='$bus' timeout 20 secret-tool lookup app levitate-test")" = hello ] &&
+        as_user "DBUS_SESSION_BUS_ADDRESS='$bus' timeout 20 secret-tool clear app levitate-test"
+}
+
 secret_kept() {
     as_user "printf hello | timeout 20 secret-tool store --label=test app levitate-test" &&
         [ "$(as_user 'timeout 20 secret-tool lookup app levitate-test')" = hello ] &&
@@ -170,6 +183,9 @@ case "$SCENARIO_SESSION_PHASE" in
             section_header "Secrets"
             test_command "secret-tool stores, reads and clears a secret (org.freedesktop.secrets)" "eventually secret_kept"
             test_command "org.freedesktop.secrets starts on demand" "secrets_start_on_demand"
+        elif [ "$SCENARIO_DESKTOP" = lxqt ] && command -v secret-tool >/dev/null 2>&1; then
+            section_header "Secrets"
+            test_command "secret-tool stores, reads and clears a secret (gnome-keyring / org.freedesktop.secrets)" "eventually secret_kept_lxqt"
         fi
         section_header "Administrator"
         if [ "$SCENARIO_PRIVILEGE" = doas ]; then

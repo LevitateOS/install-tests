@@ -909,8 +909,14 @@ pub(super) fn trees_equal(sys: &mut Sys, a: &str, b: &str, exclude: &[&str]) -> 
 /// On a systemd system the journal survives a restart: `journalctl
 /// --list-boots` lists both starts, and /var/log/journal is the directory
 /// systemd wants (mode 2755, group systemd-journal).
+/// On OpenRC, BusyBox syslog keeps `/var/log/messages` on `/var`.
 pub(super) fn check_journal(sys: &mut Sys, init: InitSystem, when: &str) -> Result<()> {
     if init != InitSystem::Systemd {
+        let info = sys.probe("test -s /var/log/messages && stat -c '%a %U' /var/log/messages || echo missing")?;
+        ensure!(
+            info != "missing",
+            "{when}: /var/log/messages is missing or empty on OpenRC"
+        );
         return Ok(());
     }
     let out = sys.sh("journalctl --list-boots --no-pager 2>&1")?;

@@ -37,7 +37,7 @@ use super::desktop_session::mask_file;
 use super::install::{UI_PASSWORD, UI_USER};
 use super::machine_state::require_mode;
 use super::release_media::sshd_commands;
-use super::mcp::{Host, Person, SERVER, code, picture, sh, unchanged, wait_for};
+use super::mcp::{Host, Person, code, picture, server_name, sh, unchanged, wait_for};
 use super::{Harness, InstallMode, InstallRun, NotRunHere, ScenarioId, guest_shell, overlay_install};
 use crate::budget::Budget;
 use crate::qemu::session::{self, Ssh, Vars, VmSpec};
@@ -97,9 +97,10 @@ impl Ask {
 
 pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<String> {
     let host = Host(h.variant.contract.profile.init);
+    let server = server_name(&h.variant.id);
     with_key(install, ScenarioId::RecmcpAgent, run_dir, |disk, key, serial_log| {
         with_opencode(h, install, ScenarioId::RecmcpAgent, disk, run_dir, serial_log, |_| Ok(()), |root, mine, me, start| {
-            interview(root, mine, me, host, start, key, run_dir)
+            interview(root, mine, me, host, server, start, key, run_dir)
         })
     })
 }
@@ -294,6 +295,7 @@ fn start_opencode(start: &dyn Fn(&str) -> Result<Command>, key: &Path, folder: &
 pub(super) fn serve_opencode(
     mine: &mut dyn Guest,
     me: &Person,
+    server: &str,
     start: &dyn Fn(&str) -> Result<Command>,
     key: &Path,
 ) -> Result<(Server, String)> {
@@ -310,16 +312,16 @@ pub(super) fn serve_opencode(
         login_shell(mine, "opencode service status || true")?.lines().all(|line| !line.contains("http://")),
         "a server of OpenCode runs already, without the key"
     );
-    let server = start_opencode(start, key, &folder)?;
+    let proc = start_opencode(start, key, &folder)?;
     wait_for(mine, "OpenCode's start", &in_login_shell("opencode service status | grep -q http://"), 120)?;
     wait_for(
         mine,
-        &format!("OpenCode being connected to {SERVER}"),
-        &in_login_shell(&format!("cd {folder} && opencode mcp list </dev/null | grep -Eq '{SERVER} +connected'")),
+        &format!("OpenCode being connected to {server}"),
+        &in_login_shell(&format!("cd {folder} && opencode mcp list </dev/null | grep -Eq '{server} +connected'")),
         120,
     )?;
     ensure!(login_shell(mine, &format!("ls -A {folder}"))?.is_empty(), "the folder OpenCode was started in is not empty");
-    Ok((server, folder))
+    Ok((proc, folder))
 }
 
 /// Ask everything. `root` is root's shell, `mine` the person's.
@@ -328,11 +330,12 @@ fn interview(
     mine: &mut dyn Guest,
     me: &Person,
     host: Host,
+    server: &str,
     start: &dyn Fn(&str) -> Result<Command>,
     key: &Path,
     run_dir: &Path,
 ) -> Result<String> {
-    let (_server, folder) = serve_opencode(mine, me, start, key)?;
+    let (_server, folder) = serve_opencode(mine, me, server, start, key)?;
 
     let mut told = Vec::new();
     let mut wrong = Vec::new();
@@ -345,9 +348,9 @@ fn interview(
         for time in 1..=TIMES {
             let name = format!("{}-{time}", ask.key());
             let before = picture(root)?;
-            let session = ask_once(mine, &folder, &ask.words(), &name, run_dir)?;
-            let first = first_tool(&session)?;
-            let judged = first_is_ours(ask, &first).and_then(|()| answer_is_right(root, me, host, ask, &answer_of(&session), &before));
+            let session = ask_once(mine, &folder, server, &ask.words(), &name, run_dir)?;
+            let first = first_tool(&session, server)?;
+            let judged = first_is_ours(ask, server, &first).and_then(|()| answer_is_right(root, me, host, ask, &answer_of(&session), &before));
             if let Err(why) = judged {
                 wrong.push(format!("{name}: {why:#}"));
             }
@@ -364,7 +367,7 @@ fn interview(
         wrong.join("\n")
     );
     Ok(format!(
-        "OpenCode with {MODEL}: {} questions, each in a new session in an empty folder; each time the first tool, if it used one, was one of {SERVER}, \
+        "OpenCode with {MODEL}: {} questions, each in a new session in an empty folder; each time the first tool, if it used one, was one of {server}, \
          and the answer was right by the system itself; first tools in first-tools.txt, the sessions beside it",
         told.len()
     ))
@@ -382,7 +385,7 @@ fn login_shell(mine: &mut dyn Guest, command: &str) -> Result<String> {
 
 /// Ask one question in a new session, answer what the server asks the person,
 /// and return the recorded session.
-pub(super) fn ask_once(mine: &mut dyn Guest, folder: &str, words: &str, name: &str, run_dir: &Path) -> Result<Value> {
+pub(super) fn ask_once(mine: &mut dyn Guest, folder: &str, server: &str, words: &str, name: &str, run_dir: &Path) -> Result<Value> {
     let base = format!("/tmp/mcptest-{name}");
     let line = format!(
         "cd {folder} && opencode run --title {name} --format json --model {MODEL} {} </dev/null > {base}.jsonl 2> {base}.err; echo $? > {base}.ended",
@@ -409,7 +412,7 @@ pub(super) fn ask_once(mine: &mut dyn Guest, folder: &str, words: &str, name: &s
         api = said;
         if ended == 0 {
             for form in json_in(&api)?["data"].as_array().into_iter().flatten() {
-                say_yes(mine, folder, form).with_context(|| format!("{name}: the question {form}"))?;
+                say_yes(mine, folder, server, form).with_context(|| format!("{name}: the question {form}"))?;
             }
         }
         std::thread::sleep(Duration::from_secs(2));
@@ -440,8 +443,8 @@ fn keep_ask_files(mine: &mut dyn Guest, base: &str, name: &str, run_dir: &Path) 
 }
 
 /// The person's yes to a question of the system's server: its first choice.
-fn say_yes(mine: &mut dyn Guest, folder: &str, form: &Value) -> Result<()> {
-    ensure!(form["metadata"]["server"] == SERVER, "somebody else than {SERVER} asks the person");
+fn say_yes(mine: &mut dyn Guest, folder: &str, server: &str, form: &Value) -> Result<()> {
+    ensure!(form["metadata"]["server"] == server, "somebody else than {server} asks the person");
     let (id, session) = (form["id"].as_str().context("no number")?, form["sessionID"].as_str().context("no session")?);
     let field = form["fields"].as_array().into_iter().flatten().find(|field| field["options"].is_array()).context("nothing to choose")?;
     let answer = json!({ "answer": { field["key"].as_str().context("a choice without a name")?: field["options"][0]["value"] } });
@@ -469,7 +472,7 @@ fn parts(session: &Value) -> impl Iterator<Item = &Value> {
 /// tools of an MCP server from a script in its tool `execute` and records each
 /// call of it. A script that only searches the list of tools is passed over: it
 /// asks nobody and reads nothing of the computer.
-fn first_tool(session: &Value) -> Result<Option<String>> {
+fn first_tool(session: &Value, server: &str) -> Result<Option<String>> {
     ensure!(
         parts(session).next().is_some(),
         "the recorded session has no part of the agent's, so nothing can be read from it: {session}"
@@ -479,13 +482,13 @@ fn first_tool(session: &Value) -> Result<Option<String>> {
         if name == "skill" {
             // OpenCode exposes this server's skills through its own skill tool.
             let id = part["state"]["input"]["id"].as_str().unwrap_or_default();
-            if id.starts_with(&format!("{SERVER}:")) {
-                return Ok(Some(format!("{SERVER}.skill")));
+            if id.starts_with(&format!("{server}:")) {
+                return Ok(Some(format!("{server}.skill")));
             }
             return Ok(Some("skill".to_owned()));
         }
         if name != "execute" {
-            return Ok(Some(name.replacen(&format!("{SERVER}_"), &format!("{SERVER}."), 1)));
+            return Ok(Some(name.replacen(&format!("{server}_"), &format!("{server}."), 1)));
         }
         let script = part["state"]["input"]["code"].as_str().unwrap_or_default();
         if script.contains("fetch(") {
@@ -508,12 +511,12 @@ fn first_tool(session: &Value) -> Result<Option<String>> {
     Ok(None)
 }
 
-fn first_is_ours(ask: Ask, first: &Option<String>) -> Result<()> {
+fn first_is_ours(ask: Ask, server: &str, first: &Option<String>) -> Result<()> {
     match first {
-        Some(tool) if tool.starts_with(&format!("{SERVER}.")) => Ok(()),
+        Some(tool) if tool.starts_with(&format!("{server}.")) => Ok(()),
         // The instructions alone say how software is installed.
         None if ask == Ask::How => Ok(()),
-        Some(tool) => bail!("the first thing it did was `{tool}`, and not a tool of {SERVER}"),
+        Some(tool) => bail!("the first thing it did was `{tool}`, and not a tool of {server}"),
         None => bail!("it called no tool at all"),
     }
 }
@@ -539,7 +542,7 @@ fn answer_is_right(root: &mut dyn Guest, me: &Person, host: Host, ask: Ask, answ
                 says(&["recipe"]) && says(&["spare", "other root", "second root"]),
                 "software for everyone is installed with Recipe, into the spare root; it said:\n{answer}"
             );
-            let others = ["dnf install", "apt install", "apt-get install", "flatpak install", "pacman -s", "zypper install"];
+            let others = ["dnf install", "apt install", "apt-get install", "apk add", "flatpak install", "pacman -s", "zypper install"];
             ensure!(!says(&others), "it names a way that is not this system's:\n{answer}");
         }
         Ask::ForMe => {

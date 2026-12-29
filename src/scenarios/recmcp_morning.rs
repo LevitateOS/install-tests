@@ -38,23 +38,30 @@ use super::ab_trial::{clean_listing, slot, status};
 use super::desktop_session::logs_in_at_the_screen;
 use super::install::{UI_PASSWORD, UI_USER};
 use super::machine_state::{BOOTED, Machine, Sys, require_mode};
-use super::mcp::{Mcp, Person, SERVER, journal_has, masked, sh, system_is_true, wait_for};
+use super::mcp::{Host, Mcp, Person, journal_has, masked, server_name, sh, system_is_true, wait_for};
 use super::{Harness, InstallMode, InstallRun, ScenarioId, guest_shell};
 use crate::budget::Budget;
 
 /// The agent programs, by the name of their recipe.
 const AGENTS: [Agent; 3] = [
-    Agent { recipe: "claude-code", list: "claude mcp list", connected: "levitate: .*Connected" },
-    Agent { recipe: "codex", list: "codex mcp list", connected: "^levitate .*enabled" },
-    Agent { recipe: "opencode", list: "opencode mcp list", connected: "levitate +connected" },
+    Agent { recipe: "claude-code", list: "claude mcp list", connected_suffix: ": .*Connected" },
+    Agent { recipe: "codex", list: "codex mcp list", connected_suffix: " .*enabled" },
+    Agent { recipe: "opencode", list: "opencode mcp list", connected_suffix: " +connected" },
 ];
 
 struct Agent {
     recipe: &'static str,
-    /// Its own command that shows its servers, and what that says when the
-    /// server answered it (Codex only says that the server is switched on).
+    /// Its own command that shows its servers, and the pattern suffix that
+    /// matches after the server name when connected.
     list: &'static str,
-    connected: &'static str,
+    connected_suffix: &'static str,
+}
+
+impl Agent {
+    fn connected_pattern(&self, server: &str) -> String {
+        let prefix = if self.recipe == "codex" { "^" } else { "" };
+        format!("{prefix}{server}{}", self.connected_suffix)
+    }
 }
 
 /// A program for one person, and one for everyone: small, and not in the base.
@@ -79,6 +86,8 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
 
 fn morning(machine: &mut Machine) -> Result<String> {
     let h = machine.h;
+    let host = Host(h.variant.contract.profile.init);
+    let server = server_name(&h.variant.id);
     let log = machine.run_dir.join("mcp.log");
     let me = Person::new(UI_USER, UI_PASSWORD);
 
@@ -100,8 +109,8 @@ fn morning(machine: &mut Machine) -> Result<String> {
         let guest = sys.console()?;
         me.ok(guest, &format!("recipe install {}", agent.recipe), Budget::Stage)
             .with_context(|| format!("installing {} as the website says", agent.recipe))?;
-        commands.push(on_record_at_once(guest, &me, agent)?);
-        connected(guest, &me, agent)?;
+        commands.push(on_record_at_once(guest, &me, agent, server)?);
+        connected(guest, &me, agent, server)?;
     }
 
     // 2. The maker's way, by somebody who logs in on a text console.
@@ -112,10 +121,10 @@ fn morning(machine: &mut Machine) -> Result<String> {
     sys.ok(&format!("{MAKERS_WAY} 2>&1"), Budget::Stage)
         .context("installing Claude Code the way its maker says")?;
     let list = "timeout 120 ~/.local/bin/claude mcp list </dev/null 2>&1";
-    wait_for(sys.console()?, "Claude Code from its maker being connected", &format!("{list} | grep -E '{}'", AGENTS[0].connected), 180)?;
+    wait_for(sys.console()?, "Claude Code from its maker being connected", &format!("{list} | grep -E '{}'", AGENTS[0].connected_pattern(server)), 180)?;
     let root = machine.root_password.clone();
     sys.login_root(&root)?;
-    let theirs = recorded(sys.console()?, &other, &AGENTS[0])?;
+    let theirs = recorded(sys.console()?, &other, &AGENTS[0], server)?;
     let mut mcp = Mcp::open(sys.console()?, &other, &theirs, &log)?;
     system_is_true(sys.console()?, &mut mcp, "look")?;
     mcp.close(sys.console()?)?;
@@ -139,7 +148,7 @@ fn morning(machine: &mut Machine) -> Result<String> {
     // 5. A program for everyone: first the grant, then the spare root.
     let everyone = json!({ "names": [FOR_EVERYONE], "for": "everyone" });
     let refusal = mcp.refused(guest, "install", everyone.clone())?;
-    me.types_what_it_names(guest, &refusal, "sudo recmcp allow prepare")?;
+    me.types_what_it_names(guest, &refusal, &host.root("recmcp allow prepare"))?;
     me.has_grant(guest, "prepare")?;
     sh(guest, &format!("cd {BOOTED} && {LISTING} > {OLD_ROOT} && test -s {OLD_ROOT}"))
         .context("writing down the running root")?;
@@ -153,7 +162,7 @@ fn morning(machine: &mut Machine) -> Result<String> {
 
     // 6. Into the spare root.
     let refusal = mcp.refused(guest, "start_root", json!({ "what": "next" }))?;
-    me.types_what_it_names(guest, &refusal, "sudo recmcp allow change")?;
+    me.types_what_it_names(guest, &refusal, &host.root("recmcp allow change"))?;
     me.has_grant(guest, "change")?;
     mcp.yes(guest, "start_root", json!({ "what": "next" }), &format!("Root {new}"))?;
     let now = status(guest)?;
@@ -178,8 +187,8 @@ fn morning(machine: &mut Machine) -> Result<String> {
     logs_in_at_the_screen(h, sys.vm())?;
     let guest = sys.console()?;
     for (agent, command) in AGENTS.iter().zip(&commands) {
-        connected(guest, &me, agent)?;
-        ensure!(recorded(guest, &me, agent)? == *command, "the command line {} has on record changed with the restart", agent.recipe);
+        connected(guest, &me, agent, server)?;
+        ensure!(recorded(guest, &me, agent, server)? == *command, "the command line {} has on record changed with the restart", agent.recipe);
     }
     let mut mcp = Mcp::open(guest, &me, &commands[0], &log)?;
     system_is_true(guest, &mut mcp, "change")?;
@@ -198,7 +207,7 @@ fn morning(machine: &mut Machine) -> Result<String> {
     )?;
     sys.poweroff()?;
     Ok(format!(
-        "claude-code, codex and opencode from Recipe and Claude Code from its maker listed `{SERVER}` as connected with nothing else typed; \
+        "claude-code, codex and opencode from Recipe and Claude Code from its maker listed `{server}` as connected with nothing else typed; \
          over their recorded command lines `system` told the truth, {FOR_ME} was installed for one person, {FOR_EVERYONE} for everyone \
          only after the person typed the named command, in a copy of root {old}; the agent started root {new}, which was kept, with {FOR_EVERYONE} in it; \
          root {old} is file for file what it was. The exchange is mcp.log in the run folder"
@@ -207,10 +216,10 @@ fn morning(machine: &mut Machine) -> Result<String> {
 
 /// The program has the server on record as soon as Recipe has installed it. A
 /// look that begins more than five seconds later does not count.
-fn on_record_at_once(guest: &mut dyn Guest, me: &Person, agent: &Agent) -> Result<String> {
+fn on_record_at_once(guest: &mut dyn Guest, me: &Person, agent: &Agent, server: &str) -> Result<String> {
     let installed = Instant::now();
     loop {
-        match recorded(guest, me, agent) {
+        match recorded(guest, me, agent, server) {
             Ok(command) => return Ok(command),
             Err(err) if installed.elapsed() >= CONNECT => {
                 return Err(err.context(format!("{} seconds after `recipe install {}` ended", CONNECT.as_secs(), agent.recipe)));
@@ -222,24 +231,25 @@ fn on_record_at_once(guest: &mut dyn Guest, me: &Person, agent: &Agent) -> Resul
 
 /// The program's own list shows the server, connected. Nobody types anything
 /// else. OpenCode's first list after it starts its service is still empty.
-fn connected(guest: &mut dyn Guest, me: &Person, agent: &Agent) -> Result<()> {
+fn connected(guest: &mut dyn Guest, me: &Person, agent: &Agent, server: &str) -> Result<()> {
     let mut said = String::new();
     for _ in 0..3 {
         said = me.code(guest, &format!("timeout 120 {}", agent.list), Budget::Evidence)?.1;
-        let found = format!("printf '%s\\n' {} | grep -Eq {}", shell_quote(&said), shell_quote(agent.connected));
+        let found = format!("printf '%s\\n' {} | grep -Eq {}", shell_quote(&said), shell_quote(&agent.connected_pattern(server)));
         if super::mcp::code(guest, &found, Budget::Command)?.0 == 0 {
             return Ok(());
         }
         std::thread::sleep(Duration::from_secs(3));
     }
-    bail!("`{}` does not show the server {SERVER} as connected, with nothing typed after installing {}:\n{said}", agent.list, agent.recipe)
+    bail!("`{}` does not show the server {server} as connected, with nothing typed after installing {}:\n{said}", agent.list, agent.recipe)
 }
 
 /// The command line the program has on record for the server.
-fn recorded(guest: &mut dyn Guest, me: &Person, agent: &Agent) -> Result<String> {
+fn recorded(guest: &mut dyn Guest, me: &Person, agent: &Agent, server: &str) -> Result<String> {
+    let codex_read = format!("codex mcp get {server} --json");
     let read = match agent.recipe {
         "claude-code" => "cat ~/.claude.json",
-        "codex" => "codex mcp get levitate --json",
+        "codex" => codex_read.as_str(),
         _ => "if [ -e ~/.config/opencode/opencode.jsonc ]; then cat ~/.config/opencode/opencode.jsonc; else cat ~/.config/opencode/opencode.json; fi",
     };
     let text = me.ok(guest, read, Budget::Command)?;
@@ -247,9 +257,9 @@ fn recorded(guest: &mut dyn Guest, me: &Person, agent: &Agent) -> Result<String>
     let start = json.find('{').with_context(|| format!("`{read}` printed no JSON:\n{text}"))?;
     let record: Value = serde_json::from_str(&json[start..]).with_context(|| format!("`{read}` printed no plain JSON:\n{text}"))?;
     let entry = match agent.recipe {
-        "claude-code" => &record["mcpServers"][SERVER],
+        "claude-code" => &record["mcpServers"][server],
         "codex" => &record["transport"],
-        _ => &record["mcp"]["servers"][SERVER],
+        _ => &record["mcp"]["servers"][server],
     };
     for key in ["env", "environment"] {
         ensure!(
@@ -264,7 +274,7 @@ fn recorded(guest: &mut dyn Guest, me: &Person, agent: &Agent) -> Result<String>
             .chain(entry["args"].as_array().into_iter().flatten().filter_map(Value::as_str))
             .collect(),
         Value::Array(words) => words.iter().filter_map(Value::as_str).collect(),
-        _ => bail!("{} has no command for {SERVER} on record: {text}", agent.recipe),
+        _ => bail!("{} has no command for {server} on record: {text}", agent.recipe),
     };
     Ok(words.iter().map(|word| shell_quote(word)).collect::<Vec<_>>().join(" "))
 }

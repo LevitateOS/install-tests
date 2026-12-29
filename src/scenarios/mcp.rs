@@ -31,8 +31,10 @@ use crate::story::mask;
 const RECMCP: &str = "/usr/bin/recmcp";
 /// The one version the client speaks.
 const VERSION: &str = "2026-07-28";
-/// The name the server has on LevitateOS.
-pub(super) const SERVER: &str = "levitate";
+/// The MCP server name `recmcp` registers for `variant_id`.
+pub(super) fn server_name(variant_id: &str) -> &str {
+    variant_id
+}
 /// How long one call may take. A change that takes longer is a run.
 const CALL: Duration = Duration::from_secs(180);
 /// Root's recipes' lock, held while Recipe changes the system.

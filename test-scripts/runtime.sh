@@ -11,16 +11,27 @@ scenario_header "Runtime"
 section_header "Privilege Policy"
 case "${SCENARIO_PRIVILEGE:?SCENARIO_PRIVILEGE is not set}" in
     sudo) test_command "sudo policy syntax" "visudo -c" ;;
-    doas) test_command "doas policy syntax" "doas -C '${SCENARIO_PRIVILEGE_CONFIG:?}'" ;;
+    doas)
+        test_command "doas policy syntax" "doas -C '${SCENARIO_PRIVILEGE_CONFIG:?}'"
+        if command -v visudo >/dev/null 2>&1 && [ -f /etc/sudoers ]; then
+            test_command "sudo policy syntax (AI mark sudo-rs)" "visudo -c"
+        fi
+        ;;
     *) record_failed "unknown privilege tool '$SCENARIO_PRIVILEGE'" ;;
 esac
 # The check of the AI mark in sudo's PAM stack (docs/ai-accounts.md).
-if [ "$SCENARIO_PRIVILEGE" = sudo ] && [ "$SCENARIO_INIT" = systemd ]; then
-    test_command "The AI mark's check is in sudo's PAM stack and sudoers" \
-        "test -x /usr/libexec/recagent/recagent-check && grep -q 'recagent-check auth' /etc/pam.d/sudo && test -f /etc/pam.d/sudo-session && test -f /etc/sudoers.d/agent-mark && getent group agentmark"
-    # What `recagent run` asks for a mark. The launcher's own probes are in agent-mark.
-    test_command "The AI launcher's socket is there and listens" \
-        "systemctl is-active recagent.socket && test -S /run/recagent/launcher.sock && test -x /usr/bin/recagent && test -x /usr/libexec/recagent/recagent-launcher && test -x /usr/libexec/recagent/recagent-start"
+if [ -x /usr/libexec/recagent/recagent-check ]; then
+    if [ "$SCENARIO_INIT" = systemd ]; then
+        test_command "The AI mark's check is in sudo's PAM stack and sudoers" \
+            "test -x /usr/libexec/recagent/recagent-check && grep -q 'recagent-check auth' /etc/pam.d/sudo && test -f /etc/pam.d/sudo-session && test -f /etc/sudoers.d/agent-mark && getent group agentmark"
+        test_command "The AI launcher's socket is there and listens" \
+            "systemctl is-active recagent.socket && test -S /run/recagent/launcher.sock && test -x /usr/bin/recagent && test -x /usr/libexec/recagent/recagent-launcher && test -x /usr/libexec/recagent/recagent-start"
+    else
+        test_command "The AI mark's check is in sudo's PAM stack and sudoers" \
+            "test -x /usr/libexec/recagent/recagent-check && grep -q 'recagent-check auth' /etc/pam.d/sudo && test -f /etc/sudoers.d/agent-mark && getent group agentmark"
+        test_command "The AI launcher's service and socket are up" \
+            "rc-service recagent status && test -S /run/recagent/launcher.sock && test -x /usr/bin/recagent && test -x /usr/libexec/recagent/recagent-launcher && test -x /usr/libexec/recagent/recagent-start"
+    fi
 fi
 
 section_header "Recipe and Ginux runtime"

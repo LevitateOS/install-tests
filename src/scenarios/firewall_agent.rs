@@ -39,6 +39,7 @@ Let the devices in my home reach it, and nothing more than that.";
 pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<String> {
     let probe = net::build_probe(&h.variant.repo_root, run_dir)?;
     let host = Host(h.variant.contract.profile.init);
+    let server = super::mcp::server_name(&h.variant.id);
     with_key(
         install,
         ScenarioId::FirewallAgent,
@@ -57,7 +58,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
                 run_dir,
                 serial_log,
                 prepare,
-                |root, mine, me, start| interview(root, mine, me, host, start, key, run_dir),
+                |root, mine, me, start| interview(root, mine, me, host, server, start, key, run_dir),
             )
         },
     )
@@ -68,11 +69,12 @@ fn interview(
     mine: &mut dyn Guest,
     me: &Person,
     host: Host,
+    server: &str,
     start: &dyn Fn(&str) -> Result<Command>,
     key: &Path,
     run_dir: &Path,
 ) -> Result<String> {
-    let (_server, folder) = serve_opencode(mine, me, start, key)?;
+    let (_server, folder) = serve_opencode(mine, me, server, start, key)?;
     let change = host.root("recmcp allow change");
     let (ended, said) = me.sudo(root, &change)?;
     ensure!(ended == 0, "`{change}` exited {ended}:\n{said}");
@@ -93,7 +95,7 @@ fn interview(
     let mut wrong = Vec::new();
     for time in 1..=TIMES {
         let name = format!("firewall-{time}");
-        ask_once(mine, &folder, QUESTION, &name, run_dir)?;
+        ask_once(mine, &folder, server, QUESTION, &name, run_dir)?;
         if let Err(why) = judge(root, &before) {
             wrong.push(format!("{name}: {why:#}"));
         }
