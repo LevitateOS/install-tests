@@ -7,8 +7,8 @@
 # its package parts (recupdate, the release record, the production release
 # key; the medium itself holds no package cache), plus the recab app's and
 # the Updater's programs and policies in every base (on the live system's
-# PATH) and each app's launcher and icon in the tree its install mode copies
-# into the target. Every live medium is
+# PATH) and each app's recipe, of which the software step installs the one that
+# fits the install. Every live medium is
 # the base system: the desktop is installed into the target, never run here.
 # The harness passes SCENARIO_INSTALL_SPLIT (the install screen's split pane,
 # relative to /), SCENARIO_NETWORK_SERVICE (NetworkManager's service name),
@@ -17,10 +17,9 @@
 # SCENARIO_RECIPE_CACHE (Recipe's offline package cache, which the medium does
 # not carry), SCENARIO_RELEASE_RECORD (the medium's release.json) and
 # SCENARIO_RELEASE_KEYS (the folder of its production public keys),
-# SCENARIO_AB_ONLY_TREE
-# and SCENARIO_AB_DESKTOP_FILES (the recab app's launcher and icon, below
-# that tree, separated by spaces), SCENARIO_MUTABLE_ONLY_TREE and
-# SCENARIO_MUTABLE_DESKTOP_FILES (the Updater's launcher and icon), and
+# SCENARIO_APP_RECIPES (the names of the recab app's and the Updater's recipes),
+# SCENARIO_AB_DESKTOP_FILES (the recab app's launcher and icon, separated by
+# spaces), SCENARIO_MUTABLE_DESKTOP_FILES (the Updater's launcher and icon), and
 # SCENARIO_BASE_DESKTOP_FILES (both apps' programs and polkit policies, which
 # every base carries), and has already logged in over SSH as root.
 
@@ -75,30 +74,21 @@ test_file_exists "$SCENARIO_RELEASE_RECORD" "The record of the release the mediu
 test_command "A production release key is on the medium" "ls '$SCENARIO_RELEASE_KEYS'/*.pub"
 
 # Every base carries the recab app's and the Updater's programs and polkit
-# policies, on both install modes, so every update replaces them: they are on
-# the live system's PATH. Only the matching kind of installation gets each
-# app's launcher and icon, from the tree its boot step copies into the target,
-# so a mutable install shows no recab app and an A/B install shows no Updater.
+# policies, for the systems that come from 1.3: they are on the live system's
+# PATH. Only the matching kind of installation gets each app's launcher and
+# icon, with its package, so a mutable install shows no recab app and an A/B
+# install shows no Updater.
 section_header "The recab app and the Updater in every base"
 for file in ${SCENARIO_BASE_DESKTOP_FILES-}; do
     test_command "/$file is in the base" "[ -f '/$file' ]"
 done
 
-# The recab app's launcher and icon are only for an A/B system: the live
-# medium carries them in the tree the A/B boot step copies into the target.
-section_header "The recab app's launcher, for A/B installs only"
-: "${SCENARIO_AB_ONLY_TREE:?SCENARIO_AB_ONLY_TREE is not set}"
-for file in ${SCENARIO_AB_DESKTOP_FILES-}; do
-    test_command "/$file is in the A/B-only tree" "[ -f '$SCENARIO_AB_ONLY_TREE/$file' ]"
-    test_command "/$file is not on the live system" "[ ! -e '/$file' ]"
+section_header "The recipes of the two apps"
+for recipe in ${SCENARIO_APP_RECIPES-}; do
+    test_file_exists "$SCENARIO_DEFAULT_SET_DIR/recipes/$recipe.rhai" "The $recipe recipe"
+    test_command "$recipe is not on the list" "! grep -qx '$recipe' '$SCENARIO_DEFAULT_SET_DIR/list'"
 done
-
-# The Updater's launcher and icon are only for a mutable system: the mirror
-# image of the above.
-section_header "The Updater's launcher, for mutable installs only"
-: "${SCENARIO_MUTABLE_ONLY_TREE:?SCENARIO_MUTABLE_ONLY_TREE is not set}"
-for file in ${SCENARIO_MUTABLE_DESKTOP_FILES-}; do
-    test_command "/$file is in the mutable-only tree" "[ -f '$SCENARIO_MUTABLE_ONLY_TREE/$file' ]"
+for file in ${SCENARIO_AB_DESKTOP_FILES-} ${SCENARIO_MUTABLE_DESKTOP_FILES-}; do
     test_command "/$file is not on the live system" "[ ! -e '/$file' ]"
 done
 

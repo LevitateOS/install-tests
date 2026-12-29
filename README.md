@@ -128,7 +128,8 @@ root A as the boot default, its `recab-started` service and the root
 marker file (`/usr/lib/recab/immutable`) in root A, and root B equal to root A (`recab compare --roots`). Every
 install, A/B and mutable, has `usr/bin/recab` and the programs and policies of
 the recab app and the Updater (`BASE_DESKTOP_APP_FILES`): every base carries
-them, so updates replace them. A mutable install has no `recab-started` service,
+them for the systems that come from 1.3. The app that fits the install comes as
+a package with the default software set, with its launcher and icon. A mutable install has no `recab-started` service,
 no `usr/lib/recab` and no recab app launcher; an A/B install has no Updater
 launcher. `test-installed-boot` checks, on an A/B install, that the booted root is
 read-only and the other root mounted read-write at `/run/recab/other`, and on a

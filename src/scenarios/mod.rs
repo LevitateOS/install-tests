@@ -1166,12 +1166,21 @@ fn run_desktop_boot(h: &Harness, iso: &Path) -> Result<String> {
             ("SCENARIO_RECIPE_CACHE", install_tools::RECIPE_CACHE_DIR),
             ("SCENARIO_RELEASE_RECORD", crate::channel::MEDIUM_RELEASE_RECORD),
             ("SCENARIO_RELEASE_KEYS", crate::channel::MEDIUM_RELEASE_KEYS),
-            ("SCENARIO_AB_ONLY_TREE", install_tools::AB_ONLY_TREE),
+            (
+                "SCENARIO_APP_RECIPES",
+                // The recipes of the two apps, of which an install gets one. A
+                // headless medium carries neither.
+                if variant.contract.profile.has_desktop() {
+                    format!("{} {}", install_tools::AB_APP, install_tools::MUTABLE_APP)
+                } else {
+                    String::new()
+                }
+                .as_str(),
+            ),
             (
                 "SCENARIO_AB_DESKTOP_FILES",
-                // The launchers only an A/B system gets. A headless medium
-                // carries no desktop apps at all: empty, and the script's
-                // loops do nothing.
+                // The launcher and icon only an A/B system gets, with the recab
+                // app's package. A headless medium has no apps: empty.
                 if variant.contract.profile.has_desktop() {
                     distro_contract::mode_only_app_files(distro_contract::AB_DESKTOP_APP_FILES).join(" ")
                 } else {
@@ -1179,7 +1188,6 @@ fn run_desktop_boot(h: &Harness, iso: &Path) -> Result<String> {
                 }
                 .as_str(),
             ),
-            ("SCENARIO_MUTABLE_ONLY_TREE", install_tools::MUTABLE_ONLY_TREE),
             (
                 "SCENARIO_MUTABLE_DESKTOP_FILES",
                 if variant.contract.profile.has_desktop() {
