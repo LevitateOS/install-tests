@@ -19,7 +19,8 @@
 //!    that needs a restart and names the next serial, and no `failed` event. A setting is
 //!    saved after the update (`/etc/machine-state-late`). Restart.
 //! 2. The booted release record and `recipe --system release-state --json` name the next
-//!    serial and the release is complete. The settings and the late one are there. `msacct`
+//!    serial and the release is complete, and `recipe --system installed` lists the system's
+//!    own programs as packages, with the Updater app and not the Recab app. The settings and the late one are there. `msacct`
 //!    is in `/etc/passwd` and owns `/usr/share/machine-state/owned`. The untouched file is
 //!    the release's, the edited one is the user's with the release's version beside it as
 //!    `<file>.recipe-new`. `loader.conf` and the firmware's `LoaderEntryDefault` name
@@ -216,6 +217,8 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
         "ran `{command}`; it was to say serial {} and complete true: {state}",
         next.serial
     );
+    let list = sys.sh(&format!("cat /{}", levitate_recipe::own_programs::LIST))?;
+    super::app_update::own_programs_listed(&list, &sys.json("recipe --system installed --json")?, InstallMode::Mutable)?;
     settings.check(&mut sys, applied, &root_password, "after the update")?;
     let late = sys.probe(&format!("cat {LATE}"))?;
     ensure!(

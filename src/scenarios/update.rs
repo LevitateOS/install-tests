@@ -48,7 +48,8 @@
 //!    boot default, on mutable `loader/entries/<os_id>-<serial>.conf` is and an older entry
 //!    stays; the catalog program runs, or the base-move check (`recupdate after-update`) lists
 //!    it; that check ran for this serial and lists no other package, and `recipe --system
-//!    installed` shows the same findings (so the old release's receipt reads); removing and
+//!    installed` shows the same findings (so the old release's receipt reads) and lists the
+//!    system's own programs as packages, with the app of the mode; removing and
 //!    installing the catalog program again succeeds and, on mutable, leaves the receipt in the
 //!    current schema; the `/etc/profile` line and the `/home` file are
 //!    there; the init system reports nothing failed; the login screen works (`login.sh`); a
@@ -865,6 +866,8 @@ fn update_from(
         to.serial,
         report["entries"]
     );
+    let list = ok(console, &format!("cat /{}", levitate_recipe::own_programs::LIST), Budget::Command)?;
+    super::app_update::own_programs_listed(&list, &installed, mode)?;
     let (runs, output) = program_runs(console, &changes.package)?;
     let program = if runs {
         format!("{} runs", changes.package)

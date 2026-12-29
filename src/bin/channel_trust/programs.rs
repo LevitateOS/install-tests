@@ -3,12 +3,17 @@
 //! Recipe reads and writes with `--root`; no command touches this computer's system.
 
 use super::*;
+use levitate_recipe::system;
 use std::os::unix::fs::PermissionsExt;
 
 /// The release of a [`Root`], and the newest one when a list says nothing else.
 const SERIAL: u64 = 5;
 /// The programs of a [`Root`], all part of its system.
 const PROGRAMS: [(&str, &str); 3] = [("recab", "0.9.0"), ("recmcp", "1.0.0"), ("recipe", "0.6.0")];
+
+/// What 1.3's installer puts on an A/B system for the Recab app.
+const MENU_ENTRY: &str = "usr/share/applications/org.levitateos.recab.desktop";
+const ICON: &str = "usr/share/icons/hicolor/scalable/apps/org.levitateos.recab.svg";
 
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -151,10 +156,64 @@ impl Root {
 
     /// The same as a system of release `serial`.
     fn of(w: &World, recipe: &Path, serial: u64) -> Result<Self> {
+        Self::laid(w, recipe, serial, |_| Ok(()))
+    }
+
+    /// A system of release 1.3: its programs are files of the base, with no list and no recipes of
+    /// them, and the Recab app has a menu entry that no package owns. recupdate kept signed updates
+    /// of three programs of it, and they are installed: recab, the Recab app and Firefox.
+    fn of_1_3(w: &World, recipe: &Path) -> Result<Self> {
+        let root = Self::laid(w, recipe, SERIAL, |dir| {
+            fs::remove_file(dir.join("usr/lib/recipe/own-programs.json"))?;
+            for (name, _) in PROGRAMS {
+                fs::remove_file(dir.join(format!("usr/lib/recipe/system-recipes/{name}.rhai")))?;
+            }
+            script(&dir.join("usr/bin"), "recab-gui", "echo 'recab-gui 0.9.0'")?;
+            Ok(())
+        })?;
+        let mut receipt = system::read_receipt(&root.dir)?;
+        for name in ["recab", "recab-gui", "firefox"] {
+            let text = program(name, "0.9.5", 0);
+            let folder = format!("var/lib/recupdate/app-updates/{SERIAL}");
+            let kept = root.dir.join(&folder).join(format!("{name}.rhai"));
+            fs::create_dir_all(root.dir.join(&folder))?;
+            fs::write(&kept, recipe_of(name, "0.9.5", &text))?;
+            let mut files = vec![(format!("usr/bin/{name}"), text, 0o755)];
+            if name == "recab-gui" {
+                files.push((MENU_ENTRY.to_owned(), "[Desktop Entry]\n".to_owned(), 0o644));
+                files.push((ICON.to_owned(), "<svg/>\n".to_owned(), 0o644));
+            }
+            let base = receipt.packages.get_mut(system::BASE_PACKAGE).context("no base")?;
+            let mut package = base.clone();
+            package.name = name.to_owned();
+            package.version = "0.9.5".to_owned();
+            package.recipe = Path::new("/").join(&folder).join(format!("{name}.rhai"));
+            package.recipe_digest = levitate_recipe::needs::declaration(&kept, None)?.producer_digest()?;
+            package.files.clear();
+            for (path, text, mode) in files {
+                let file = root.dir.join(&path);
+                fs::create_dir_all(file.parent().context("no folder")?)?;
+                fs::write(&file, &text)?;
+                fs::set_permissions(&file, fs::Permissions::from_mode(mode))?;
+                let mut entry = base.files.get("usr/bin/recmcp").context("no recmcp")?.clone();
+                entry.mode = mode;
+                entry.sha256 = Some(digest(text.as_bytes()));
+                base.files.remove(&path);
+                package.files.insert(path, entry);
+            }
+            receipt.packages.insert(name.to_owned(), package);
+        }
+        fs::write(root.dir.join(system::RECEIPT), serde_json::to_vec(&receipt)?)?;
+        Ok(root)
+    }
+
+    /// A system of release `serial` whose base `change` changed before it was recorded.
+    fn laid(w: &World, recipe: &Path, serial: u64, change: impl Fn(&Path) -> Result<()>) -> Result<Self> {
         w.serve_list(1, &[], &w.root);
         let mut m = w.machine(recipe)?;
         let dir = m.dir.join("root");
         base(w, &dir, &PROGRAMS, &[&w.old, &w.new, &w.root])?;
+        change(&dir)?;
         // The root's own keys and record count.
         m.env.retain(|(name, _)| !["RECUPDATE_KEYS_DIR", "RECUPDATE_RELEASE_FILE"].contains(&name.as_str()));
         fs::write(m.dir.join("cmdline"), "")?;
@@ -254,9 +313,22 @@ impl Root {
 
     /// Apply release `serial` with `programs` and `keys`, made in a folder of this machine.
     fn apply(&self, w: &World, serial: u64, programs: &[(&str, &str)], keys: &[&Key]) -> Result<Output> {
+        self.apply_with(w, serial, programs, keys, |_| Ok(()))
+    }
+
+    /// [`Root::apply`], where `change` changed the new base.
+    fn apply_with(
+        &self,
+        w: &World,
+        serial: u64,
+        programs: &[(&str, &str)],
+        keys: &[&Key],
+        change: impl Fn(&Path) -> Result<()>,
+    ) -> Result<Output> {
         let folder = self.m.dir.join(format!("release-{serial}"));
         let tree = folder.join("tree");
         base(w, &tree, programs, keys)?;
+        change(&tree)?;
         let pack = |name: &str, from: &Path| -> Result<Value> {
             let file = folder.join(name);
             let status = Command::new("tar")
@@ -278,6 +350,23 @@ impl Root {
         fs::write(folder.join("release.json"), serde_json::to_vec(&m)?)?;
         self.recipe(&["apply-release", &folder.display().to_string()])
     }
+}
+
+/// Make an A/B system of both: `booted` runs, and changes go into `other`.
+fn pair(booted: &mut Root, other: &Root) -> Result<()> {
+    fs::create_dir_all(booted.dir.join("run/recab"))?;
+    fs::create_dir_all(booted.dir.join("run/lock"))?;
+    fs::write(booted.dir.join("run/recab/settings"), "shared\n")?;
+    fs::write(booted.m.dir.join("cmdline"), "recab.immutable\n")?;
+    let status = json!({"booted": "A", "other": "B", "other_mount": other.dir});
+    let recab = script(
+        &booted.m.dir.join("bin"),
+        "recab",
+        &format!("[ \"$1\" != status ] || echo '{status}'"),
+    )?;
+    booted.m.set("RECIPE_BOOTED_ROOT", &booted.dir.display().to_string());
+    booted.m.set("RECIPE_RECAB_BIN", &recab.display().to_string());
+    Ok(())
 }
 
 fn unreached(out: &Output, what: &str) -> Result<()> {
@@ -564,6 +653,44 @@ pub fn cases<'a>(w: &'a World, recipe: &'a Path, recupdate: &'a Path) -> Vec<Cas
             }),
         ),
         (
+            "a 1.3 root with updates recupdate kept: a new release brings its own version of each, as packages",
+            Box::new(move || {
+                let root = Root::of_1_3(w, recipe)?;
+                for name in ["recab", "recab-gui", "firefox"] {
+                    root.has(name, "0.9.5")?;
+                }
+                let programs = [("recab", "1.0.0"), ("recmcp", "1.2.0"), ("recab-gui", "1.0.0"), ("firefox", "1.0.0")];
+                let out = root.apply_with(w, 6, &programs, &[&w.old, &w.new, &w.root], |tree| {
+                    // Firefox is a package of the release and not one of our own programs, and the
+                    // base holds the app for 1.3 alone.
+                    fs::remove_file(tree.join("usr/bin/firefox"))?;
+                    let file = tree.join("usr/lib/recipe/own-programs.json");
+                    let mut list: Value = serde_json::from_slice(&fs::read(&file)?)?;
+                    let programs = list["programs"].as_array_mut().context("no programs")?;
+                    programs.retain(|program| program["name"] != "firefox");
+                    programs[2]["for_1_3"] = json!({"menu_entry": MENU_ENTRY, "icon": ICON});
+                    fs::write(&file, serde_json::to_vec(&list)?)?;
+                    Ok(())
+                })?;
+                ok(&out, "apply-release")?;
+                for (name, version) in programs {
+                    root.has(name, version)?;
+                }
+                let written: Value = serde_json::from_slice(&fs::read(root.dir.join(system::RECEIPT))?)?;
+                let names: Vec<&String> = written["packages"].as_object().context("no packages")?.keys().collect();
+                ensure!(names == ["base", "firefox"], "the records on the disk name {names:?}");
+                ensure!(!written.to_string().contains("app-updates"), "a record still names a kept update");
+                let shown = system::read_receipt(&root.dir)?;
+                ensure!(shown.packages["recab-gui"].files.contains_key(MENU_ENTRY), "the app has no menu entry");
+                let out = root.recipe(&["release-state", "--json"])?;
+                let state: Value = serde_json::from_slice(&out.stdout)?;
+                ensure!(state["unfinished"] == json!([]), "release-state: {state}");
+                update(1, "1.1.0").set("serial", json!(6)).serve(w, &w.old);
+                root.update("recab")?;
+                root.has("recab", "1.1.0")
+            }),
+        ),
+        (
             "an update for a newer release than the root's: said, not installed",
             Box::new(move || {
                 let root = Root::new(w, recipe)?;
@@ -579,18 +706,7 @@ pub fn cases<'a>(w: &'a World, recipe: &'a Path, recupdate: &'a Path) -> Vec<Cas
             Box::new(move || {
                 let mut booted = Root::of(w, recipe, SERIAL + 1)?;
                 let other = Root::new(w, recipe)?;
-                fs::create_dir_all(booted.dir.join("run/recab"))?;
-                fs::create_dir_all(booted.dir.join("run/lock"))?;
-                fs::write(booted.dir.join("run/recab/settings"), "shared\n")?;
-                fs::write(booted.m.dir.join("cmdline"), "recab.immutable\n")?;
-                let status = json!({"booted": "A", "other": "B", "other_mount": other.dir});
-                let recab = script(
-                    &booted.m.dir.join("bin"),
-                    "recab",
-                    &format!("[ \"$1\" != status ] || echo '{status}'"),
-                )?;
-                booted.m.set("RECIPE_BOOTED_ROOT", &booted.dir.display().to_string());
-                booted.m.set("RECIPE_RECAB_BIN", &recab.display().to_string());
+                pair(&mut booted, &other)?;
                 let mut list = update(1, "1.0.0").set("serial", json!(SERIAL + 1));
                 list.value["recipes"][0]["min_serial"] = json!(SERIAL + 1);
                 list.serve(w, &w.old);
@@ -610,6 +726,36 @@ pub fn cases<'a>(w: &'a World, recipe: &'a Path, recupdate: &'a Path) -> Vec<Cas
                 ensure!(other.version("recipe")? == "0.7.0", "recipe is {}", other.version("recipe")?);
                 ensure!(booted.kept().contains(&2), "kept: {:?}", booted.kept());
                 Ok(())
+            }),
+        ),
+        (
+            "A/B with 1.3 in the other root: its kept updates stay, are not removed, and `recab copy` is named",
+            Box::new(move || {
+                let mut booted = Root::of(w, recipe, SERIAL + 1)?;
+                let other = Root::of_1_3(w, recipe)?;
+                pair(&mut booted, &other)?;
+                let listed = |name: &str| {
+                    let text = recipe_of(name, "1.0.0", &program(name, "1.0.0", 0));
+                    let mut list = List::new(&w.os, 1).with(name, "1.0.0", text).set("serial", json!(SERIAL + 1));
+                    list.value["recipes"][0]["min_serial"] = json!(SERIAL + 1);
+                    list.serve(w, &w.old);
+                };
+                // recab has a kept update there, and recmcp is as 1.3 brought it.
+                for name in ["recab", "recmcp"] {
+                    fs::remove_dir_all(booted.signed()).ok();
+                    listed(name);
+                    let out = booted.m.run(&["--system", "--no-effects", "update", name], &[])?;
+                    refused(&out, &format!("update {name}"), "Run recab copy, then this again.")?;
+                    let out = booted.m.run(&["--system", "updates", "--json"], &[])?;
+                    let said: Value = serde_json::from_slice(&out.stdout)?;
+                    ensure!(said["updates"] == json!([]) && said.to_string().contains("Run recab copy"), "updates says {said}");
+                }
+                let out = booted.m.run(&["--system", "--no-effects", "remove", "recab"], &[])?;
+                refused(&out, "remove recab", "would leave the system without it")?;
+                let out = other.recipe(&["release-state", "--json"])?;
+                let state: Value = serde_json::from_slice(&out.stdout)?;
+                ensure!(state["unfinished"] == json!([]), "release-state: {state}");
+                other.has("recab", "0.9.5")
             }),
         ),
         (

@@ -2163,10 +2163,10 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "the new entry is not the one systemd-boot started (LoaderEntrySelected), or loader.conf and LoaderEntryDefault disagree",
         ],
         ScenarioId::AppUpdate => &[
-            "the installed release carries no firefox, or a recupdate or Recipe from before app updates",
+            "the installed release carries no firefox, or a base from before release 1.4 (no /usr/lib/recipe/own-programs.json)",
             "the guest has no route to the internet: the first install of firefox takes its packages from upstream or the LevitateOS mirror",
-            "recupdate refused the good update: its line is in the error (tools/recupdate/src/app_updates.rs)",
-            "Recipe ignored the kept update: /var/lib/recupdate/app-updates or a folder above it is not root's alone (tools/recipe/src/sources.rs)",
+            "Recipe refused the good list: its line is in the error (tools/recipe/src/program_updates.rs)",
+            "Recipe ignored the list it kept: /var/lib/recipe/signed or a folder above it is not root's alone (tools/recipe/src/program_updates.rs)",
         ],
         ScenarioId::MachineState10 => &[
             "the published 1.0 could not be downloaded from GitHub, or its installer failed on this host (the from-1.0 folder of the run)",

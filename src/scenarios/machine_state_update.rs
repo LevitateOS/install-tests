@@ -239,6 +239,13 @@ fn sha256_file(path: &Path) -> Result<(String, u64)> {
     Ok((format!("{:x}", hash.finalize()), size))
 }
 
+/// A signing key for one run.
+pub(super) fn throwaway_key() -> Result<SigningKey> {
+    let mut seed = [0u8; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
 /// A release served from the host as a channel, signed with a throwaway key.
 pub(super) struct Channel {
     pub base: String,
@@ -249,12 +256,6 @@ pub(super) struct Channel {
 
 impl Channel {
     pub fn start(release: &ServedRelease, gateway: &str) -> Result<Self> {
-        Self::start_changed(release, gateway, None)
-    }
-
-    /// Like [`start`](Self::start), with the first text of `change` replaced by
-    /// the second in the served manifest after it was signed.
-    pub fn start_changed(release: &ServedRelease, gateway: &str, change: Option<(&str, &str)>) -> Result<Self> {
         let gateway: Ipv4Addr = gateway
             .trim()
             .parse()
@@ -285,22 +286,17 @@ impl Channel {
             served.insert(name.clone(), Served::File(file.clone()));
         }
         let bytes = serde_json::to_vec_pretty(&manifest)?;
-        let mut seed = [0u8; 32];
-        fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
-        let key = SigningKey::from_bytes(&seed);
+        let key = throwaway_key()?;
         let signature = format!("{}\n", STANDARD.encode(key.sign(&bytes).to_bytes()));
-        let bytes = match change {
-            None => bytes,
-            Some((from, to)) => {
-                let text = String::from_utf8(bytes)?;
-                ensure!(text.contains(from), "the channel does not contain the text to change: {from}");
-                text.replace(from, to).into_bytes()
-            }
-        };
         for name in ["stable.json", "release.json"] {
             served.insert(name.into(), Served::Bytes(bytes.clone()));
             served.insert(format!("{name}.sig"), Served::Bytes(signature.clone().into_bytes()));
         }
+        Self::serve(listener, base, served, &key)
+    }
+
+    /// Serve `served` on `listener`, whose address for the guest is `base`, signed with `key`.
+    pub fn serve(listener: TcpListener, base: String, served: HashMap<String, Served>, key: &SigningKey) -> Result<Self> {
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let served = Arc::new(served);
@@ -343,10 +339,12 @@ impl Channel {
     /// The guest command that puts this channel's key where [`Self::env`]
     /// points recupdate.
     pub fn guest_setup(&self) -> String {
-        format!(
-            "mkdir -p {GUEST_KEYS_DIR} && printf '%s\\n' {} > {GUEST_KEYS_DIR}/scenario.pub",
-            shell_quote(&self.public_key)
-        )
+        self.key_in(GUEST_KEYS_DIR)
+    }
+
+    /// The guest command that puts this channel's key into the folder `dir`.
+    pub fn key_in(&self, dir: &str) -> String {
+        format!("mkdir -p {dir} && printf '%s\\n' {} > {dir}/scenario.pub", shell_quote(&self.public_key))
     }
 
     /// The environment that points recupdate (and recab, which hands it on)
