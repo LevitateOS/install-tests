@@ -33,7 +33,10 @@
 //! 5. The update itself: `recab update --json` on A/B, `recupdate apply --json` on mutable, the
 //!    old system's own programs; what they print goes to `update.log`. Then a reboot. From
 //!    LevitateOS 1.2 (serial 4) on mutable, a first run that ends for lack of disk space
-//!    (`update-first.log`) is followed by the second one it asks for.
+//!    (`update-first.log`) is followed by the second one it asks for. From later releases on
+//!    mutable the power is cut once while the new base is put in place (`stop_while_committing`): there is
+//!    no second root to go back to, so the system must start again and the same command must
+//!    finish the update.
 //! 6. From serial 1 the update has a second step (`super::finish_update`): the published 1.0's
 //!    Recipe wrote the new base alone. The system boots the new base; every set-user-ID and
 //!    set-group-ID file has its bit (the 1.0 Recipe loses them, and the new initramfs has them
@@ -102,6 +105,10 @@ const RECUPDATE_CACHE: &str = "/var/cache/recupdate";
 const PERIODIC_NOTICE: &str = "/etc/periodic/hourly/recupdate-notice";
 /// The systemd daily notice service.
 const NOTICE_SERVICE: &str = "recupdate-notice.service";
+/// How long after the first file of the new base went into place the power is cut, in seconds.
+const CUT_AFTER: &str = "0.2";
+/// What the update whose power is cut printed.
+const CUT_LOG: &str = "/var/tmp/update-cut.log";
 /// What a program prints when the loader cannot find a library (glibc, musl).
 const LOADER_ERRORS: &[&str] = &["error while loading shared libraries", "Error loading shared library", "Error relocating"];
 
@@ -605,6 +612,27 @@ fn daily_notice(console: &mut Console, init: InitSystem, env: &str, to: u64) -> 
     Ok(())
 }
 
+/// Start `update` and stop it while Recipe puts the new base in place (its journal says
+/// `committing` and the staged receipt is still there), as far in as `CUT_AFTER`. The caller then
+/// drops the VM, which cuts the power. Returns what was in place and what was not.
+fn stop_while_committing(console: &mut Console, update: &str) -> Result<String> {
+    let script = format!(
+        "J=/usr/lib/recipe/change.json; N=/usr/lib/recipe/system.json.new; \
+         setsid sh -c {update} > {CUT_LOG} 2>&1 < /dev/null & pid=$!; hit=0; \
+         while kill -0 $pid 2>/dev/null; do \
+           if [ -e $N ] && head -c 4096 $J 2>/dev/null | grep -q '\"phase\":\"committing\"'; then \
+             sleep {CUT_AFTER}; pkill -STOP -x 'recipe|recupdate'; hit=1; break; fi; \
+           sleep 0.02; \
+         done; \
+         if [ $hit = 1 ] && [ -e $N ] && [ -e $J ]; then echo \"stopped while committing\"; head -c 300 $J; echo; tail -n 3 {CUT_LOG}; \
+         else pkill -CONT -x 'recipe|recupdate'; wait $pid; echo \"missed, exit $?\"; tail -n 20 {CUT_LOG}; exit 1; fi",
+        update = shell_quote(update),
+    );
+    ok(console, &script, Budget::Setup).with_context(|| {
+        format!("the update was not caught while the new base was put in place; `{update}` ended first")
+    })
+}
+
 /// `recupdate check` refuses `channel`, which names `serial`, below the installed `installed`.
 fn refuses_lower(console: &mut Console, channel: &ReleaseChannel, serial: u64, installed: u64) -> Result<()> {
     ok(console, &channel.guest_setup(), Budget::Command)?;
@@ -684,6 +712,19 @@ fn update_from(
             InstallMode::Ab => format!("env {env} recab update --json 2>&1"),
             InstallMode::Mutable => format!("env {env} recupdate apply --json 2>&1"),
         };
+        if mode == InstallMode::Mutable && !(from.os == "levitateos" && from.serial == 4) && from.serial != 1 {
+            eprintln!("    -> Update {}-{} and cut the power while the new base is put in place", from.os, from.serial);
+            let cut = stop_while_committing(console, &update)?;
+            // Dropping the VM destroys the domain.
+            drop(vm_changed);
+            vm_changed = machine.boot().context("the system does not start after the power was cut in the update")?;
+            let console = vm_changed.console()?;
+            super::guest_shell::network(console)?;
+            let (_, state) = run_code(console, "recipe --system installed --json 2>&1 | tail -c 2000", Budget::Stage)?;
+            fs::write(dir.join("update-cut.log"), format!("{cut}\n\nafter the restart, recipe --system installed ends with:\n{state}\n"))?;
+            ok(console, &channel.guest_setup(), Budget::Command)?;
+        }
+        let console = vm_changed.console()?;
         eprintln!("    -> Update {}-{} to serial {} ({update})", from.os, from.serial, to.serial);
         let (mut code, mut output) = run_code(console, &update, Budget::Setup)?;
         // The Recipe of the published LevitateOS 1.2 (serial 4) keeps one copy of desktop-libs
