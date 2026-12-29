@@ -339,8 +339,7 @@ cargo xtask test busybox-reproducible levitate
 from their own ISOs, changes each as a person does, updates it to the newest
 local release build through a signed local channel with its own `recab
 update` (A/B) or `recupdate apply` (mutable), and checks the updated system
-(the module comment lists every check). On one root the power is cut once while the
-new base is put in place, and the same command must finish the update. An update from 1.0 has two steps
+(the module comment lists every check). An update from 1.0 has two steps
 (`docs/release-engineering.md`, section 6): the updated system runs the same
 command again for its groups. `src/scenarios/finish_update.rs` does and checks
 the second one, here and in `machine-state-1.0`, `late-update-from-1.0` and
