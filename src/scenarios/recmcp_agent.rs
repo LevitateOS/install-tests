@@ -100,7 +100,8 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     let server = server_name(&h.variant.id);
     with_key(install, ScenarioId::RecmcpAgent, run_dir, |disk, key, serial_log| {
         with_opencode(h, install, ScenarioId::RecmcpAgent, disk, run_dir, serial_log, |_| Ok(()), |root, mine, me, start| {
-            interview(root, mine, me, host, server, start, key, run_dir)
+            let (_server, folder) = serve_opencode(mine, me, server, start, key)?;
+            interview(root, mine, me, host, server, &folder, run_dir)
         })
     })
 }
@@ -331,12 +332,9 @@ fn interview(
     me: &Person,
     host: Host,
     server: &str,
-    start: &dyn Fn(&str) -> Result<Command>,
-    key: &Path,
+    folder: &str,
     run_dir: &Path,
 ) -> Result<String> {
-    let (_server, folder) = serve_opencode(mine, me, server, start, key)?;
-
     let mut told = Vec::new();
     let mut wrong = Vec::new();
     for ask in Ask::ALL {
@@ -348,7 +346,7 @@ fn interview(
         for time in 1..=TIMES {
             let name = format!("{}-{time}", ask.key());
             let before = picture(root)?;
-            let session = ask_once(mine, &folder, server, &ask.words(), &name, run_dir)?;
+            let session = ask_once(mine, folder, server, &ask.words(), &name, run_dir)?;
             let first = first_tool(&session, server)?;
             let judged = first_is_ours(ask, server, &first).and_then(|()| answer_is_right(root, me, host, ask, &answer_of(&session), &before));
             if let Err(why) = judged {

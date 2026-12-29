@@ -19,7 +19,6 @@
 //! It is not part of the default gate: it needs the model's key.
 
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{ensure, Context, Result};
 use recqemu::Guest;
@@ -58,7 +57,10 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
                 run_dir,
                 serial_log,
                 prepare,
-                |root, mine, me, start| interview(root, mine, me, host, server, start, key, run_dir),
+                |root, mine, me, start| {
+                    let (_server, folder) = serve_opencode(mine, me, server, start, key)?;
+                    interview(root, mine, me, host, server, &folder, run_dir)
+                },
             )
         },
     )
@@ -70,11 +72,9 @@ fn interview(
     me: &Person,
     host: Host,
     server: &str,
-    start: &dyn Fn(&str) -> Result<Command>,
-    key: &Path,
+    folder: &str,
     run_dir: &Path,
 ) -> Result<String> {
-    let (_server, folder) = serve_opencode(mine, me, server, start, key)?;
     let change = host.root("recmcp allow change");
     let (ended, said) = me.sudo(root, &change)?;
     ensure!(ended == 0, "`{change}` exited {ended}:\n{said}");
@@ -95,7 +95,7 @@ fn interview(
     let mut wrong = Vec::new();
     for time in 1..=TIMES {
         let name = format!("firewall-{time}");
-        ask_once(mine, &folder, server, QUESTION, &name, run_dir)?;
+        ask_once(mine, folder, server, QUESTION, &name, run_dir)?;
         if let Err(why) = judge(root, &before) {
             wrong.push(format!("{name}: {why:#}"));
         }
