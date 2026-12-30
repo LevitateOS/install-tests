@@ -149,14 +149,14 @@ secret_kept() {
         as_user "timeout 20 secret-tool clear app levitate-test"
 }
 
-# D-Bus starts recsecret for the Secret Service when nothing runs it, as after
-# an automatic login, where PAM has no password to open the store with.
+# D-Bus starts KDE Wallet for the Secret Service when nothing runs it, as after
+# an automatic login, where PAM has no password to start it with.
 secrets_start_on_demand() {
-    for pid in $(pids_named recsecret); do kill "$pid"; done
-    eventually '! runs recsecret "$USER_ID"' >/dev/null || { echo "recsecret does not stop"; return 1; }
+    for pid in $(pids_named ksecretd); do kill "$pid"; done
+    eventually '! runs ksecretd "$USER_ID"' >/dev/null || return 1
     # The answer is `u 1` for started, `u 2` for already running.
     started=$(as_user "timeout 30 busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus StartServiceByName su org.freedesktop.secrets 0") || return 1
-    [ "$started" = "u 1" ] && runs recsecret "$USER_ID"
+    [ "$started" = "u 1" ] && runs ksecretd "$USER_ID"
 }
 
 scenario_header "Session ($SCENARIO_SESSION_PHASE)"
