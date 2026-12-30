@@ -11,7 +11,7 @@
 //! 2. `recipe --system install micro` goes into the first root as it is, without a
 //!    question, although that root lacks jq. `recab boot-other` warns that the
 //!    first root is older and names jq; `--older` starts it: micro, no jq.
-//! 3. `recab copy` brings micro to the second root, which keeps its jq. It is
+//! 3. `recab merge` brings micro to the second root, which keeps its jq. It is
 //!    started and has both.
 //! 4. A bad change: ripgrep goes into the first root and its `/sbin/init` is
 //!    removed, so it cannot start. `recab copy --fresh` drops all of it, and
@@ -25,14 +25,14 @@
 //!    program's file under `/usr` is changed by hand there; it is started. The
 //!    first root gets micro, `ab-program` 0.2, a file made by hand, and other
 //!    content for the second root's file.
-//! 2. `recab copy` stops at the two clashes, one of them `package:ab-program`,
+//! 2. `recab merge` stops at the two clashes, one of them `package:ab-program`,
 //!    writes nothing, and its JSON error carries the plan. `--take` keeps the
 //!    first root's side of both. After the restart into the first root it has
 //!    jq, micro, the program's 0.2 without the change by hand, and every file.
 //! 3. The second root gets ripgrep and files by hand, one of them a clash.
-//!    `recab copy`, taking the running root's side, is killed while
+//!    `recab merge`, taking the running root's side, is killed while
 //!    `recipe replay` waits for Recipe's change lock. The half-made root
-//!    cannot be started. `recab copy` again finishes it, and after a restart it
+//!    cannot be started. `recab merge` again finishes it, and after a restart it
 //!    has every change.
 //!
 //! A file is only written into a root while it is the other one: the running
@@ -130,7 +130,7 @@ fn recab_json(sys: &mut Sys, arguments: &str) -> Result<Value> {
 /// jq into the other root, which is then the running one.
 fn start_with_jq(machine: &mut Machine, mut sys: Sys, other: Slot) -> Result<Sys> {
     network(sys.console()?)?;
-    sys.ok("recab copy 2>&1", Budget::Stage)?;
+    sys.ok("recab merge 2>&1", Budget::Stage)?;
     install(&mut sys, "jq")?;
     sys.ok("recab boot-other 2>&1", Budget::Stage)?;
     restart(machine, sys, other)
@@ -160,8 +160,8 @@ pub(super) fn run_older_root(h: &Harness, run: &InstallRun, run_dir: &Path) -> R
     ensure!(has(&mut sys, "", "micro")? && !has(&mut sys, "", "jq")?, "root {first} should have micro and not jq");
 
     // 3. The copy keeps what the second root has.
-    let copied = recab_json(&mut sys, "copy")?;
-    ensure!(copied["put_back"] == json!(["package:jq"]), "recab copy should put jq back into root {second}: {copied}");
+    let copied = recab_json(&mut sys, "merge")?;
+    ensure!(copied["put_back"] == json!(["package:jq"]), "recab merge should put jq back into root {second}: {copied}");
     sys.ok("recab boot-other 2>&1", Budget::Stage)?;
     let mut sys = restart(&mut machine, sys, second)?;
     ensure!(has(&mut sys, "", "micro")? && has(&mut sys, "", "jq")?, "root {second} should have micro and jq");
@@ -174,7 +174,7 @@ pub(super) fn run_older_root(h: &Harness, run: &InstallRun, run_dir: &Path) -> R
     refused(&mut sys, "recab boot-other", &["cannot start"])?;
     sys.ok("recab copy --fresh 2>&1", Budget::Stage)?;
     install(&mut sys, "fd")?;
-    let copied = recab_json(&mut sys, "copy")?;
+    let copied = recab_json(&mut sys, "merge")?;
     ensure!(copied["put_back"] == json!(["package:fd"]), "after recab copy --fresh only fd is root {first}'s own: {copied}");
     ensure!(has(&mut sys, mount, "fd")? && has(&mut sys, mount, "jq")?, "fd or jq is not in root {first}");
     ensure!(!has(&mut sys, mount, "rg")?, "the dropped ripgrep came back");
@@ -185,12 +185,12 @@ pub(super) fn run_older_root(h: &Harness, run: &InstallRun, run_dir: &Path) -> R
     sys.poweroff()?;
 
     Ok(format!(
-        "{} boots: micro went into the older root {first} without a question; boot-other warned that it lacks jq and --older started it; recab copy kept jq in root {second} and brought micro; a broken root {first} with ripgrep was made whole by recab copy --fresh, ripgrep did not come back with the next install and copy, and it started",
+        "{} boots: micro went into the older root {first} without a question; boot-other warned that it lacks jq and --older started it; recab merge kept jq in root {second} and brought micro; a broken root {first} with ripgrep was made whole by recab copy --fresh, ripgrep did not come back with the next install and copy, and it started",
         machine.boots
     ))
 }
 
-/// `recab copy`, killed once `recipe replay` waits for the change lock the
+/// `recab merge`, killed once `recipe replay` waits for the change lock the
 /// scenario holds.
 fn cut_off_copy(sys: &mut Sys, take: &str) -> Result<()> {
     sys.sh(&format!("rm -f {LOG} {PID} {RELEASE} && mkdir -p {CHANGE_DIR}"))?;
@@ -198,7 +198,7 @@ fn cut_off_copy(sys: &mut Sys, take: &str) -> Result<()> {
         "setsid flock {CHANGE_DIR}/change.lock -c \"while [ ! -e {RELEASE} ]; do sleep 0.2; done\" </dev/null >/dev/null 2>&1 &"
     ))?;
     let script = format!(
-        "set -m; recab copy --take {take} > {LOG} 2>&1 < /dev/null & pid=$!; echo $pid > {PID}; \
+        "set -m; recab merge --take {take} > {LOG} 2>&1 < /dev/null & pid=$!; echo $pid > {PID}; \
          i=0; while ! grep -q 'Waiting for another system change' {LOG} && kill -0 $pid 2>/dev/null && [ $i -lt 1700 ]; do sleep 0.5; i=$((i+1)); done; \
          if grep -q 'Waiting for another system change' {LOG} && kill -9 -- -$pid; then echo killed; else echo ended; fi"
     );
@@ -206,10 +206,10 @@ fn cut_off_copy(sys: &mut Sys, take: &str) -> Result<()> {
     sys.sh(&format!("touch {RELEASE}"))?;
     if !out.lines().any(|line| line.trim() == "killed") {
         let log = sys.probe(&format!("cat {LOG}"))?;
-        anyhow::bail!("`recab copy` was not cut off while recipe replay waited; it printed:\n{log}");
+        anyhow::bail!("`recab merge` was not cut off while recipe replay waited; it printed:\n{log}");
     }
     sys.ok(&format!("timeout 60 flock {RECAB_LOCK} -c true"), Budget::Stage)
-        .context("recab's lock is still held after recab copy and its replay were killed")?;
+        .context("recab's lock is still held after recab merge and its replay were killed")?;
     Ok(())
 }
 
@@ -233,7 +233,7 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
     // Into second: jq (no copy before it, the roots are the same), a file by
     // hand and a change by hand to the program's file. First has nothing of its
     // own, so second may be started.
-    sys.ok("recab copy 2>&1", Budget::Stage)?;
+    sys.ok("recab merge 2>&1", Budget::Stage)?;
     install(&mut sys, "jq")?;
     write(&mut sys, &format!("{mount}/usr/share/ab-clash"), "of the second root")?;
     write(&mut sys, &format!("{mount}{PROGRAM_FILE}"), "changed by hand")?;
@@ -253,10 +253,10 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
     // its own.
     let clash = "file:/usr/share/ab-clash";
     let package = format!("package:{PROGRAM}");
-    refused(&mut sys, "recab copy", &[clash, &package, "--take"])?;
-    let (code, output) = sys.code("recab --json copy 2>&1 >/dev/null", Budget::Stage)?;
-    ensure!(code == 21, "`recab --json copy` with clashes exited {code}:\n{output}");
-    let plan = parse_json("recab --json copy", &output)?["plan"].take();
+    refused(&mut sys, "recab merge", &[clash, &package, "--take"])?;
+    let (code, output) = sys.code("recab --json merge 2>&1 >/dev/null", Budget::Stage)?;
+    ensure!(code == 21, "`recab --json merge` with clashes exited {code}:\n{output}");
+    let plan = parse_json("recab --json merge", &output)?["plan"].take();
     ensure!(
         !has(&mut sys, mount, "jq")? && has(&mut sys, mount, "micro")?,
         "the stopped copy wrote into root {first}"
@@ -267,15 +267,15 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
         clashes.len() == 2 && clashes.iter().any(|c| c["id"] == clash) && of_program.is_some(),
         "the plan should name the two clashes {clash} and {package}: {plan}"
     );
-    let dry = recab_json(&mut sys, "copy --dry-run")?;
-    ensure!(dry["clashes"] == plan["clashes"], "`recab copy --dry-run` gives other clashes than the error: {dry}");
+    let dry = recab_json(&mut sys, "merge --dry-run")?;
+    ensure!(dry["clashes"] == plan["clashes"], "`recab merge --dry-run` gives other clashes than the error: {dry}");
     let side = |root: Slot| of_program.map(|c| c[root.to_string().as_str()].clone()).unwrap_or_default();
     let by_hand = format!("0.1, with {PROGRAM_FILE} changed by hand");
     ensure!(
         side(second)["description"] == by_hand.as_str() && side(first)["version"] == "0.2",
         "the clash {package} should read '{by_hand}' for root {second} and 0.2 for root {first}: {plan}"
     );
-    sys.ok(&format!("recab copy --take {first} {clash} --take {first} {package} 2>&1"), Budget::Setup)?;
+    sys.ok(&format!("recab merge --take {first} {clash} --take {first} {package} 2>&1"), Budget::Setup)?;
     // First is still the other root: what it is to have by hand once it runs.
     write(&mut sys, &format!("{mount}/usr/share/ab-cut-first"), "of the first root")?;
     write(&mut sys, &format!("{mount}/usr/share/ab-cut-clash"), "of the first root")?;
@@ -299,10 +299,10 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
     // is; second has ripgrep and ab-cut-second of its own.
     cut_off_copy(&mut sys, &format!("{first} file:/usr/share/ab-cut-clash"))?;
     refused(&mut sys, "recab boot-other", &[])?;
-    let finished = recab_json(&mut sys, "copy")?;
+    let finished = recab_json(&mut sys, "merge")?;
     ensure!(
         finished["put_back"].to_string().contains("package:ripgrep"),
-        "the second `recab copy` should finish the first: {finished}"
+        "the second `recab merge` should finish the first: {finished}"
     );
     sys.ok("recab boot-other 2>&1", Budget::Stage)?;
     let mut sys = restart(&mut machine, sys, second)?;
@@ -318,7 +318,7 @@ pub(super) fn run_combine(h: &Harness, run: &InstallRun, run_dir: &Path) -> Resu
     sys.poweroff()?;
 
     Ok(format!(
-        "{} boots: recab copy stopped at a file clash and a program changed by hand in one root and updated in the other, wrote nothing until --take answered both, and root {first} then held jq, micro, the program's 0.2, the hand-made file and the chosen one; a copy killed during recipe replay left root {second} refused by boot-other, and the next copy finished it with every change of both roots",
+        "{} boots: recab merge stopped at a file clash and a program changed by hand in one root and updated in the other, wrote nothing until --take answered both, and root {first} then held jq, micro, the program's 0.2, the hand-made file and the chosen one; a copy killed during recipe replay left root {second} refused by boot-other, and the next copy finished it with every change of both roots",
         machine.boots
     ))
 }

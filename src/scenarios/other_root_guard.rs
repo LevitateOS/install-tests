@@ -9,25 +9,25 @@
 //!
 //! On root A:
 //!
-//! 1. `recab copy` writes `/var/lib/recab/other.json` (`holds: copy`).
-//! 2. A file written by hand into `/run/recab/other`: `recab copy` keeps it,
+//! 1. `recab merge` writes `/var/lib/recab/other.json` (`holds: copy`).
+//! 2. A file written by hand into `/run/recab/other`: `recab merge` keeps it,
 //!    `recab copy --fresh` drops it.
 //! 3. A shipped file of the other root changed in place with the same size
-//!    and its old mtime put back (`touch -r`): `recab copy` still finds and
+//!    and its old mtime put back (`touch -r`): `recab merge` still finds and
 //!    keeps it. `--fresh` drops it.
-//! 4. A hand edit, then `recipe --system install jq`: `recab copy` keeps both.
+//! 4. A hand edit, then `recipe --system install jq`: `recab merge` keeps both.
 //! 5. `recab --json update` with nothing newer: one `done` line with
 //!    `up_to_date: true`, exit 0, and `other.json`'s fingerprint and time are
 //!    unchanged. `--reinstall` applies the release (`other.json` holds
 //!    `update`), and the updated root still has jq and the hand edit.
 //! 6. A file where the mount-point folder `proc` should be, beside the hand
-//!    edit: `recab copy` recreates the filesystem (`recreated: true`), `proc` is
+//!    edit: `recab merge` recreates the filesystem (`recreated: true`), `proc` is
 //!    a folder again and the hand edit is there. `recab copy --fresh` recreates
 //!    it too, without the hand edit and jq.
 //! 7. A copy and an update killed with SIGKILL (the process group, children
 //!    included) once the other root's entries are gone and writing has begun:
 //!    afterwards `loader/entries` holds neither entry of the other root.
-//!    `recab copy` then makes it whole, with both entries.
+//!    `recab merge` then makes it whole, with both entries.
 //! 8. A restart boots root A (the shutdown check runs at each boot).
 
 use anyhow::{Context, Result, bail, ensure};
@@ -45,18 +45,22 @@ use crate::budget::Budget;
 /// The hand edit in the other root, as recab names it.
 const HAND: &str = "file:/usr/share/ms-hand-edit";
 
-/// `recab copy` must put back exactly `ids`.
+/// `recab merge` must put back exactly `ids`.
 fn expect_kept(sys: &mut Sys, ids: &[&str], why: &str) -> Result<Value> {
     let copied = copy(sys, "")?;
     let mut kept: Vec<&str> = copied["put_back"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     kept.sort_unstable();
-    ensure!(kept == ids, "{why}: `recab copy` must put back {ids:?}: {copied}");
+    ensure!(kept == ids, "{why}: `recab merge` must put back {ids:?}: {copied}");
     Ok(copied)
 }
 
-/// `recab --json copy` (with `flags`), which must succeed: its result.
+/// `recab --json merge`, or `copy` with `flags`, which must succeed: its result.
 fn copy(sys: &mut Sys, flags: &str) -> Result<Value> {
-    let command = format!("recab --json copy {flags} 2>/dev/null");
+    let command = if flags.is_empty() {
+        "recab --json merge 2>/dev/null".to_string()
+    } else {
+        format!("recab --json copy {flags} 2>/dev/null")
+    };
     let output = sys.ok(&command, Budget::Stage)?;
     parse_json(&command, &output)
 }
@@ -123,13 +127,13 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     let record = other_json(&mut sys)?;
     ensure!(
         record["holds"] == "copy" && record["changed_by_hand"] == false,
-        "after recab copy, {OTHER_JSON} does not record a copy: {record}"
+        "after recab merge, {OTHER_JSON} does not record a copy: {record}"
     );
 
     // 2. A file written by hand.
     sys.sh(&format!("printf 'by hand\\n' > {hand} && sync"))?;
     expect_kept(&mut sys, &[HAND], "after a hand-written file in the other root")?;
-    sys.sh(&format!("test -f {hand}")).context("recab copy lost the hand-written file")?;
+    sys.sh(&format!("test -f {hand}")).context("recab merge lost the hand-written file")?;
     copy(&mut sys, "--fresh")?;
     sys.sh(&format!("test ! -e {hand}")).context("recab copy --fresh left the hand-written file")?;
 
@@ -149,7 +153,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
         .context("recipe --system install after a hand edit of the other root")?;
     expect_kept(&mut sys, &[HAND, "package:jq"], "after a hand edit and then a Recipe system install")?;
     let own = format!("test -f {hand} && test -e {mount}/usr/lib/recipe/profile/bin/jq");
-    sys.sh(&own).context("recab copy lost jq or the hand-written file")?;
+    sys.sh(&own).context("recab merge lost jq or the hand-written file")?;
 
     // 5. Nothing newer; --reinstall.
     manifest["serial"] = json!(booted_serial(sys.console()?)?);
@@ -184,7 +188,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     let copied = copy(&mut sys, "")?;
     ensure!(
         copied["recreated"] == true,
-        "with a file in place of proc, recab copy did not recreate the other root: {copied}"
+        "with a file in place of proc, recab merge did not recreate the other root: {copied}"
     );
     sys.sh(&format!("test -d {mount}/proc && {own}"))
         .context("after the recreated copy, proc is not a folder, or jq or the hand-written file is gone")?;
@@ -196,13 +200,13 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     // 7. Interrupted copy and update.
     interrupt(&mut sys, &os_id, other, "recab copy --fresh")?;
     let left = other_entries(&mut sys, &os_id, other)?;
-    ensure!(left.is_empty(), "after recab copy was killed mid-write, the ESP still holds entries of root {other}:\n{left}");
+    ensure!(left.is_empty(), "after recab merge was killed mid-write, the ESP still holds entries of root {other}:\n{left}");
     interrupt(&mut sys, &os_id, other, &format!("env {env} recab update --reinstall"))?;
     let left = other_entries(&mut sys, &os_id, other)?;
     ensure!(left.is_empty(), "after recab update was killed mid-write, the ESP still holds entries of root {other}:\n{left}");
     drop(channel);
     copy(&mut sys, "")
-        .context("recab copy after the interrupted runs")?;
+        .context("recab merge after the interrupted runs")?;
     let back = other_entries(&mut sys, &os_id, other)?;
     ensure!(back.lines().count() == 2, "after a full copy root {other} does not have both entries:\n{back}");
 
@@ -214,7 +218,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     sys.poweroff()?;
 
     Ok(format!(
-        "{} boots: recab copy kept a hand-written file, an edit hidden by touch -r and a Recipe install in root {other}, and --fresh dropped them; recab update with nothing newer exited 0 and left the record; --reinstall applied and kept jq and the hand-written file; a file in place of proc made copy recreate the filesystem and keep both; a killed copy and a killed update left no entry of root {other}, and the next copy restored both; root {booted} restarted with /var clean",
+        "{} boots: recab merge kept a hand-written file, an edit hidden by touch -r and a Recipe install in root {other}, and --fresh dropped them; recab update with nothing newer exited 0 and left the record; --reinstall applied and kept jq and the hand-written file; a file in place of proc made copy recreate the filesystem and keep both; a killed copy and a killed update left no entry of root {other}, and the next copy restored both; root {booted} restarted with /var clean",
         machine.boots
     ))
 }

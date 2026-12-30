@@ -33,7 +33,7 @@
 //!    are `shared`, and the retired policy files the 1.0 recab wrote are still
 //!    in this first root's own `/etc` (the 1.0 recab made it).
 //! 4. machine-state runs on it. In its boot of the other root (written by the
-//!    new recab's `recab copy`), the retired policy files are gone from that
+//!    new recab's `recab merge`), the retired policy files are gone from that
 //!    root's own `/etc`. The `/etc` comparison of machine-state leaves the
 //!    retired files out, since the first root still has them.
 //! 5. The second step of an update from 1.0 (`super::finish_update`): the
@@ -237,13 +237,13 @@ pub(super) fn run(h: &Harness, install: Option<&InstallRun>, iso: &Path, run_dir
     // The 1.0 tools left no record of a copy, so recab cannot tell which root
     // made which difference: the first copy asks one question, `root`.
     super::uefi::wait_default(sys.console()?)?;
-    let (code, output) = sys.code("recab copy 2>&1", Budget::Stage)?;
+    let (code, output) = sys.code("recab merge 2>&1", Budget::Stage)?;
     ensure!(
         code == 21 && output.contains("--take"),
-        "after the 1.0 update, `recab copy` must refuse with exit 21 and ask about `root` for want of a record; it exited {code}:\n{output}"
+        "after the 1.0 update, `recab merge` must refuse with exit 21 and ask about `root` for want of a record; it exited {code}:\n{output}"
     );
     let booted = sys.booted()?;
-    sys.ok(&format!("recab copy --take {booted} root 2>&1"), Budget::Stage)?;
+    sys.ok(&format!("recab merge --take {booted} root 2>&1"), Budget::Stage)?;
     let (mut sys, evidence) = machine_state::body(&mut machine, sys, &settings, &mut on_other, retired_paths(init))?;
 
     // 5. The groups the 1.0 Recipe left.

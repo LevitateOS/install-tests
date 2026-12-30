@@ -702,7 +702,7 @@ pub fn cases<'a>(w: &'a World, recipe: &'a Path, recupdate: &'a Path) -> Vec<Cas
             }),
         ),
         (
-            "A/B with an older other root: `recab copy` is named; an update for both is written into the other",
+            "A/B with an older other root: `recab merge` is named; an update for both is written into the other",
             Box::new(move || {
                 let mut booted = Root::of(w, recipe, SERIAL + 1)?;
                 let other = Root::new(w, recipe)?;
@@ -713,7 +713,7 @@ pub fn cases<'a>(w: &'a World, recipe: &'a Path, recupdate: &'a Path) -> Vec<Cas
                 let update_recab = ["--system", "--no-effects", "update", "recab"];
                 let out = booted.m.run(&update_recab, &[])?;
                 refused(&out, "update", "and the other root (B) has")?;
-                refused(&out, "update", "Run recab copy, then this again.")?;
+                refused(&out, "update", "Run recab merge, then this again.")?;
                 other.has("recab", "0.9.0")?;
                 update(2, "1.0.0").set("serial", json!(SERIAL + 1)).serve(w, &w.old);
                 ok(&booted.m.run(&update_recab, &[])?, "update for both")?;
@@ -729,7 +729,7 @@ pub fn cases<'a>(w: &'a World, recipe: &'a Path, recupdate: &'a Path) -> Vec<Cas
             }),
         ),
         (
-            "A/B with 1.3 in the other root: its kept updates stay, are not removed, and `recab copy` is named",
+            "A/B with 1.3 in the other root: its kept updates stay, are not removed, and `recab merge` is named",
             Box::new(move || {
                 let mut booted = Root::of(w, recipe, SERIAL + 1)?;
                 let other = Root::of_1_3(w, recipe)?;
@@ -745,10 +745,10 @@ pub fn cases<'a>(w: &'a World, recipe: &'a Path, recupdate: &'a Path) -> Vec<Cas
                     fs::remove_dir_all(booted.signed()).ok();
                     listed(name);
                     let out = booted.m.run(&["--system", "--no-effects", "update", name], &[])?;
-                    refused(&out, &format!("update {name}"), "Run recab copy, then this again.")?;
+                    refused(&out, &format!("update {name}"), "Run recab merge, then this again.")?;
                     let out = booted.m.run(&["--system", "updates", "--json"], &[])?;
                     let said: Value = serde_json::from_slice(&out.stdout)?;
-                    ensure!(said["updates"] == json!([]) && said.to_string().contains("Run recab copy"), "updates says {said}");
+                    ensure!(said["updates"] == json!([]) && said.to_string().contains("Run recab merge"), "updates says {said}");
                 }
                 let out = booted.m.run(&["--system", "--no-effects", "remove", "recab"], &[])?;
                 refused(&out, "remove recab", "would leave the system without it")?;

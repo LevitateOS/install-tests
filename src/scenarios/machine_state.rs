@@ -17,7 +17,7 @@
 //!    the evidence, never passed silently.
 //! 2. Restart: everything is still there, and the user logs in on the serial
 //!    console with the changed password.
-//! 3. `recab copy`, `recab boot-other`, restart into the other root: all still
+//! 3. `recab merge`, `recab boot-other`, restart into the other root: all still
 //!    there. `recab boot-other` again, restart into the first root: all still
 //!    there.
 //! 4. The other root's own `/etc` (`/run/recab/other/etc`) holds none of it.
@@ -28,7 +28,7 @@
 //!    kernel's default, so an option that `/proc/mounts` leaves out passes only
 //!    when the overlay module's default for it (`/sys/module/overlay/
 //!    parameters`) is off as well.
-//! 6. `/run/recab/booted` is unmounted by hand and `recab copy` runs: recab
+//! 6. `/run/recab/booted` is unmounted by hand and `recab merge` runs: recab
 //!    makes the bind again, and the other root's `/etc` equals the booted
 //!    root's shipped `/etc` (`/run/recab/booted/etc`), `fstab` aside (copy
 //!    writes the other root's root line into it).
@@ -967,15 +967,15 @@ pub(super) fn body(
     check_journal(&mut sys, init, "after a restart")?;
 
     // 3. Copy, the other root, the first root again.
-    sys.ok("recab copy 2>&1", Budget::Stage)?;
+    sys.ok("recab merge 2>&1", Budget::Stage)?;
     sys.sh("recab boot-other 2>&1")?;
     sys.reboot()?;
     let mut sys = machine.boot()?;
-    sys.expect_booted(first.other(), "after recab copy and recab boot-other")?;
+    sys.expect_booted(first.other(), "after recab merge and recab boot-other")?;
     // Fail-before: recab before topic 14 has no startup or new_failures in its status.
     super::ab_trial::clean_listing(sys.console()?, "the trial of the copied other root")?;
     sys.expect_settings("shared", "in the other root")?;
-    settings.check(&mut sys, applied, &root_password, &format!("in root {} after recab copy", first.other()))?;
+    settings.check(&mut sys, applied, &root_password, &format!("in root {} after recab merge", first.other()))?;
     on_other(&mut sys)?;
     sys.sh("recab boot-other 2>&1")?;
     sys.reboot()?;
@@ -997,19 +997,19 @@ pub(super) fn body(
         .with_context(|| format!("unmounting {BOOTED} by hand"))?;
     let gone = sys.probe(&format!("findmnt -n {BOOTED}"))?;
     ensure!(gone.is_empty(), "{BOOTED} is still mounted after umount: {gone}");
-    sys.ok("recab copy 2>&1", Budget::Stage)
-        .with_context(|| format!("recab copy with {BOOTED} unmounted"))?;
+    sys.ok("recab merge 2>&1", Budget::Stage)
+        .with_context(|| format!("recab merge with {BOOTED} unmounted"))?;
     let back = sys.probe(&format!("findmnt -n -o SOURCE,OPTIONS {BOOTED}"))?;
-    ensure!(!back.is_empty(), "recab copy ran without {BOOTED} and did not bind the booted root there again");
+    ensure!(!back.is_empty(), "recab merge ran without {BOOTED} and did not bind the booted root there again");
     let mut left_out = vec!["fstab"];
     left_out.extend_from_slice(exclude);
     trees_equal(&mut sys, &format!("{BOOTED}/etc"), &format!("{other}/etc"), &left_out)
-        .context("after recab copy, the other root's /etc is not the booted root's shipped /etc")?;
+        .context("after recab merge, the other root's /etc is not the booted root's shipped /etc")?;
 
     Ok((
         sys,
         format!(
-            "{} kept across a restart, recab copy into root {}, a boot of it and a boot back; none of it in root {}'s own /etc; the upper has no redirect or metacopy attribute and the overlay runs with index, metacopy, redirect_dir and xino off; with {BOOTED} unmounted by hand recab copy bound it again and wrote the shipped /etc",
+            "{} kept across a restart, recab merge into root {}, a boot of it and a boot back; none of it in root {}'s own /etc; the upper has no redirect or metacopy attribute and the overlay runs with index, metacopy, redirect_dir and xino off; with {BOOTED} unmounted by hand recab merge bound it again and wrote the shipped /etc",
             settings.describe(applied),
             first.other(),
             first.other()

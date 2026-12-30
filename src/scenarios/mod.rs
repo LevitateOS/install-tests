@@ -2149,7 +2149,7 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
         ScenarioId::MachineState | ScenarioId::MachineStateMutable => &[
             "the installed initramfs did not mount the overlay on /etc (see /run/recab/settings and the boot log)",
             "a tool wrote outside /etc, or the install lacks tzdata, NetworkManager or CUPS it was expected to have",
-            "recab copy read / instead of /run/recab/booted, or did not bind it again",
+            "recab merge read / instead of /run/recab/booted, or did not bind it again",
         ],
         ScenarioId::MachineStateUpdate => &[
             "Recipe did not add the release's system account to the running /etc and the root's own files",
@@ -2278,7 +2278,7 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
         ],
         ScenarioId::AbLock => &[
             "Recipe did not take /run/lock/recab.lock before change.lock, or wrote no holder line",
-            "recab copy did not print the holder while it waited (target.rs lock)",
+            "recab merge did not print the holder while it waited (target.rs lock)",
             "a process still holds recab's lock after Recipe and copy ended: a passed descriptor leaked",
             "a ginux CLI, guard or helper held the passed lock while Recipe ran: Recipe must set FD_CLOEXEC on the adopted descriptor before it starts a program (tools/recipe/src/bin/recipe/recab_lock.rs adopt)",
             "the guest has no route to the internet for the Recipe install (its default gateway, DNS)",
@@ -2286,15 +2286,15 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
         ScenarioId::AbOlderRoot => &[
             "something copied the running system over the older root before Recipe's install into it",
             "boot-other picked the older root without --older (tools/recab src/ab.rs require_not_older)",
-            "recab copy did not put the other root's own program back (tools/recab src/copy.rs)",
+            "recab merge did not put the other root's own program back (tools/recab src/copy.rs)",
             "a change dropped with --fresh came back: a leftover in /var/lib/recab/combine, or Recipe wrote it again",
             "the guest has no route to the internet for the Recipe installs (its default gateway, DNS)",
         ],
         ScenarioId::AbCombine => &[
-            "recab copy did not compare both roots with the base, or merged a clash without --take (tools/recab src/copy.rs)",
+            "recab merge did not compare both roots with the base, or merged a clash without --take (tools/recab src/copy.rs)",
             "a program's file changed by hand did not make its update in the other root a clash, or the answer did not put the update back (tools/recab src/copy.rs in_the_way)",
             "recipe replay did not wait on the change lock, so the kill did not land in it",
-            "the second recab copy did not finish from the saved plan in /var/lib/recab/combine",
+            "the second recab merge did not finish from the saved plan in /var/lib/recab/combine",
             "the guest has no route to the internet for the Recipe installs (its default gateway, DNS)",
         ],
         ScenarioId::FirmwareEntryPrepopulated => &[
@@ -2331,7 +2331,7 @@ fn failure_hints(scenario: ScenarioId) -> &'static [&'static str] {
             "the new recab's fstab::for_slot did not rewrite the /boot line on the second A/B update",
         ],
         ScenarioId::OtherRootGuard => &[
-            "recab copy or update did not put back what the other root had of its own (tools/recab src/copy.rs)",
+            "recab merge or update did not put back what the other root had of its own (tools/recab src/copy.rs)",
             "Recipe did not call recab other-check and other-written around its writes",
             "recab update did not compare the channel's serial before step 1",
             "the guest has no route to the internet for the Recipe installs (its default gateway, DNS)",

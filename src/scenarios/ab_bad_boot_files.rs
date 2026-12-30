@@ -11,7 +11,7 @@
 //!    `recab boot-other`, restart: B's initramfs stops
 //!    with "Kernel and initramfs releases differ" and restarts by itself (no
 //!    power cut); the next boot is root A, the default, with nothing picked.
-//! 3. `recab copy` gives B the booted root's boot files again; `recab
+//! 3. `recab merge` gives B the booted root's boot files again; `recab
 //!    boot-other`, restart: B starts, lists cleanly and becomes the default.
 //!    Now B's entries are plain and A's carry the option.
 //! 4. loader.conf and `LoaderEntryDefault` name a missing entry. `recab
@@ -125,7 +125,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     );
 
     // 3. Whole boot files again, and the role swap.
-    sys.ok("recab copy 2>&1", Budget::Stage)?;
+    sys.ok("recab merge 2>&1", Budget::Stage)?;
     let booted_initrd = format!(
         "{}/{}/{}",
         recpart::policy::ESP_MOUNT,
@@ -133,11 +133,11 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
         "initramfs.img"
     );
     sys.sh(&format!("cmp {booted_initrd} {initrd}"))
-        .context("after recab copy the other root's initramfs is not the booted root's")?;
+        .context("after recab merge the other root's initramfs is not the booted root's")?;
     sys.sh("recab boot-other 2>&1")?;
     sys.reboot()?;
     let mut sys = machine.boot()?;
-    sys.expect_booted(other, "after recab copy and boot-other")?;
+    sys.expect_booted(other, "after recab merge and boot-other")?;
     let now = clean_listing(sys.console()?, &format!("the trial of root {other}, a copy of root {first}"))?;
     ensure!(
         slot(&now["boot_default"]) == Some(other),

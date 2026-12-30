@@ -22,7 +22,7 @@
 //!    after `recfirewall load`.
 //! 6. /etc/motd is set back for the next start. /etc/reclogin.conf and
 //!    /etc/sudoers are refused and stay.
-//! 7. A restart is refused while `recipe --system install` or `recab copy`
+//! 7. A restart is refused while `recipe --system install` or `recab merge`
 //!    writes the other root, and both then end well. After them it restarts.
 //! 8. After the restart: motd is as shipped, the two other files are as the
 //!    person made them, the port is open until it is closed, and every change
@@ -612,7 +612,7 @@ fn out_of_reach(guest: &mut dyn Guest, me: &Person, other: &Person, host: Host) 
 /// The slow change is a copy of the running root into the spare one. While it
 /// runs, every recmcp of the person's is killed; the copy ends well.
 fn caller_killed(guest: &mut dyn Guest, mcp: &mut Mcp, me: &Person, command: &str, log: &Path) -> Result<()> {
-    let begun = mcp.consented(guest, "prepare_root", json!({ "what": "copy" }))?;
+    let begun = mcp.consented(guest, "prepare_root", json!({ "what": "merge" }))?;
     let run = begun["run"].as_str().with_context(|| format!("the copy names no run: {begun}"))?;
     let now = mcp.plain(guest, "run_status", json!({ "run": run }))?;
     ensure!(now["state"] == "running", "the copy was not running any more when its caller should be killed: {now}");

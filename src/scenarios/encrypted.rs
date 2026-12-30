@@ -12,7 +12,7 @@
 //!    wrong one, asks again and takes the right one. Nothing else asks: on
 //!    A/B /var and the other root are open too. Their disk key is root's
 //!    alone, the same in both roots, and absent from a mutable root.
-//! 3. A/B: `recab copy` and `recab boot-other` work, and root B boots with one
+//! 3. A/B: `recab merge` and `recab boot-other` work, and root B boots with one
 //!    prompt and becomes the default.
 //! 4. The recovery key opens the disk at another boot.
 //! 5. The passphrase is typed on the VM's keyboard with the keys of the US
@@ -124,7 +124,7 @@ pub(super) fn run(h: &Harness, iso: &Path, run_dir: &Path) -> Result<String> {
         // jq is a change of root B, which a copy without --fresh keeps.
         ok(console, "recab copy --fresh 2>&1", Budget::Stage)
             .context("copying the encrypted root A to root B")?;
-        expect_open(console, mode, Slot::A, &secrets).context("after recab copy")?;
+        expect_open(console, mode, Slot::A, &secrets).context("after recab merge")?;
         ok(console, "recab boot-other 2>&1", Budget::Command)?;
         vm.shutdown_from_guest("reboot")?;
 
@@ -160,7 +160,7 @@ pub(super) fn run(h: &Harness, iso: &Path, run_dir: &Path) -> Result<String> {
     expect_no_secret(&disk.disk, run_dir, &esp, &secrets).context("after the last boot")?;
 
     let roots = match mode {
-        InstallMode::Ab => "/var and the other root opened with the disk key, the selected flavour's default root on a 32 GB disk installed jq through Recipe and a recab copy succeeded without running out of space, and recab boot-other worked and root B booted with one prompt; ",
+        InstallMode::Ab => "/var and the other root opened with the disk key, the selected flavour's default root on a 32 GB disk installed jq through Recipe and a recab merge succeeded without running out of space, and recab boot-other worked and root B booted with one prompt; ",
         InstallMode::Mutable => "",
     };
     Ok(format!(

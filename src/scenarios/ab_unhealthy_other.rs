@@ -136,8 +136,8 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     let copied = parse_json(command, &sys.ok(command, Budget::Stage)?)?;
     ensure!(copied["recreated"] == true, "recab copy --fresh did not create root {other}'s broken filesystem anew: {copied}");
     let now = status(sys.console()?)?;
-    ensure!(now["other_mount"].as_str() == Some(mount), "after recab copy root {other} is not mounted at {mount}: {now}");
-    expect_boot_other_works(&mut sys, other, "after recab copy recreated the other root")?;
+    ensure!(now["other_mount"].as_str() == Some(mount), "after recab merge root {other} is not mounted at {mount}: {now}");
+    expect_boot_other_works(&mut sys, other, "after recab merge recreated the other root")?;
 
     // 2. An unfinished Recipe write.
     let command = format!("recab --json other-check --by '{UNFINISHED}'");

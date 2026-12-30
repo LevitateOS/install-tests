@@ -152,7 +152,7 @@ fn morning(machine: &mut Machine) -> Result<String> {
     me.has_grant(guest, "prepare")?;
     sh(guest, &format!("cd {BOOTED} && {LISTING} > {OLD_ROOT} && test -s {OLD_ROOT}"))
         .context("writing down the running root")?;
-    mcp.task(guest, "prepare_root", json!({ "what": "copy" }))?;
+    mcp.task(guest, "prepare_root", json!({ "what": "merge" }))?;
     let begun = mcp.plain(guest, "install", everyone)?;
     mcp.follow(guest, &begun)?;
     let spare = recab::OTHER_MOUNT;

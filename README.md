@@ -140,7 +140,7 @@ AcornOS, zram swap, the swap service and the loaded audit rules.
 `other-root` boots an existing A/B install through an overlay several times
 (`src/scenarios/other_root.rs`): a file written into the unlocked other root
 boots with `recab boot-other`, the booted root is locked and becomes the boot
-default once `recab-started` ran; `recab copy` makes the roots equal (`recab
+default once `recab-started` ran; `recab merge` makes the roots equal (`recab
 compare --read-all`); and an other root that cannot start (its init removed), picked once,
 stops in the initramfs, after which the next boot starts the previous root.
 Each boot keeps its own `boot-NN.serial.log` in the run directory. It needs an
@@ -177,7 +177,7 @@ with `--mode mutable` mutable, and boots the disk four times (mutable three)
 2. the first boot asks on the serial console, refuses a wrong passphrase, asks again and takes
    the right one. On A/B `/var` and the other root are open with no second question, and the
    disk key is root's alone and the same in both roots;
-3. on A/B, `recab copy` and `recab boot-other` work, and root B boots with one question and
+3. on A/B, `recab merge` and `recab boot-other` work, and root B boots with one question and
    becomes the default;
 4. the recovery key opens the disk;
 5. the passphrase typed on the VM's keyboard with US keys, as by a person who chose the German

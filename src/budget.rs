@@ -27,7 +27,7 @@ pub enum Budget {
     Command,
     /// Copying and running an evidence script.
     Evidence,
-    /// One install step (recpart, recstrap, recsetup) or a recab copy or compare.
+    /// One install step (recpart, recstrap, recsetup) or a recab merge or compare.
     Stage,
     /// Unmounting a freshly installed target: the filesystem flushes its
     /// writes (a 20 GiB desktop tree on a slow disk can take longer than a

@@ -11,7 +11,7 @@
 //!
 //! 1. The system's own programs are packages: `recipe --system installed` lists each of them, and
 //!    `remove` refuses one. Firefox and rec-apps are installed from the release when they are not
-//!    there; on A/B `recab copy` then puts them into the other root too, because an update is
+//!    there; on A/B `recab merge` then puts them into the other root too, because an update is
 //!    offered for the root that changes go to.
 //! 2. A list changed after it was signed is refused by `recipe refresh system`, and `recipe --system
 //!    updates` stays without firefox.
@@ -308,7 +308,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, iso: &Path, run_dir: &Path)
     if !missing.is_empty() {
         sys = change(&mut machine, sys, mode, &format!("recipe --system install {}", missing.join(" ")))?;
         if mode == InstallMode::Ab {
-            sys.ok("recab copy 2>&1", Budget::Stage)?;
+            sys.ok("recab merge 2>&1", Budget::Stage)?;
         }
     }
     let before = installed_version(&mut sys)?;

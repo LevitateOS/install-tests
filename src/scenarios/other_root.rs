@@ -11,7 +11,7 @@
 //!    set `RECAB_RECIPE_BIN` does not stand in for it. A file is written into
 //!    B and `recab boot-other` picks B for the next boot only.
 //! 2. Root B boots: the file is there, B is locked and A unlocked, and
-//!    `recab-started` makes B the boot default. `recab copy` makes A a copy
+//!    `recab-started` makes B the boot default. `recab merge` makes A a copy
 //!    of B, and `recab compare --read-all` finds them equal.
 //!    B lists cleanly (topic 14's clean-listing check), and the trial option
 //!    `rd.emergency=reboot` is on A's entries only.
@@ -353,7 +353,7 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
         .context("root A, now the other root, already has the file")?;
     sys.expect_default(Slot::B)?;
     super::ab_trial::clean_listing(sys.vm.console()?, "the trial of root B")?;
-    sys.run("recab copy", Budget::Stage)?;
+    sys.run("recab merge", Budget::Stage)?;
     // Every file is read: a plain compare takes what the copy wrote from its own record.
     let compared = sys.run("recab --json compare --read-all", Budget::Stage)?;
     // recab prints pretty JSON, so parse it rather than match its spacing.
@@ -368,18 +368,18 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     };
     ensure!(
         equal,
-        "after recab copy the roots still differ{parse_note}:\n{compared}"
+        "after recab merge the roots still differ{parse_note}:\n{compared}"
     );
     sys.sh(&format!(
         "test \"$(cat {other}/{PROBE})\" = {}",
         shell_quote(&probe)
     ))
-    .context("recab copy did not bring the file into root A")?;
+    .context("recab merge did not bring the file into root A")?;
     ensure!(
         sys.status()?.other_bootable,
-        "after recab copy root A has no boot entry"
+        "after recab merge root A has no boot entry"
     );
-    super::ab_trial::expect_entries_follow(sys.vm.console()?, &os_id, Some(Slot::B), "after root B became the default and recab copy")?;
+    super::ab_trial::expect_entries_follow(sys.vm.console()?, &os_id, Some(Slot::B), "after root B became the default and recab merge")?;
 
     // 3. Root A made unable to start, picked once.
     sys.sh(&format!(

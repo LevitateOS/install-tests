@@ -20,7 +20,7 @@
 //!    `recab boot-other`, restart: keep made B the default during startup
 //!    without writing the baseline (`kept`, verdict `starting`, the baseline
 //!    still A's); once startup ended, B is the default, and the baseline is
-//!    B's of this boot. `recab copy` keeps jq in root A.
+//!    B's of this boot. `recab merge` keeps jq in root A.
 
 use anyhow::{Context, Result, ensure};
 use distro_contract::profile::InitSystem;
@@ -167,9 +167,9 @@ pub(super) fn run(h: &Harness, install: &InstallRun, run_dir: &Path) -> Result<S
     );
     // The copy installs jq again from its recipe, which downloads it.
     super::guest_shell::network(sys.console()?)?;
-    sys.ok("recab copy 2>&1", Budget::Stage)
-        .context("recab copy after recab keep")?;
-    sys.sh(&format!("test -e {mount}{JQ}")).with_context(|| format!("recab copy lost root {first}'s jq"))?;
+    sys.ok("recab merge 2>&1", Budget::Stage)
+        .context("recab merge after recab keep")?;
+    sys.sh(&format!("test -e {mount}{JQ}")).with_context(|| format!("recab merge lost root {first}'s jq"))?;
     sys.poweroff()?;
 
     Ok(format!(
