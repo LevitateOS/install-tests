@@ -784,18 +784,20 @@ fn update_from(
     // A program that is new in the default set comes with the update when another one needs it.
     let absent: Vec<&String> = variant.contract.desktop.recipes.iter().filter(|name| !receipt.packages.contains_key(*name)).collect();
     ensure!(absent.is_empty(), "the updated system lacks {absent:?} of this release's default set, which a new install has");
+    // The base has the program, or, from 1.4 on, the program's own package.
+    let own = |program: &str| program.rsplit('/').next().and_then(|name| receipt.packages.get(name));
     let base = receipt
         .packages
         .get(levitate_recipe::system::BASE_PACKAGE)
         .context("the updated system's Recipe receipt has no base package")?;
     for (program, sha) in &to.programs {
-        let entry = base.files.get(program.as_str()).with_context(|| {
+        let entry = [Some(base), own(program)].into_iter().flatten().find_map(|p| p.files.get(program.as_str())).with_context(|| {
             let owner = receipt.packages.values().find(|p| p.files.contains_key(program.as_str())).map(|p| p.name.clone());
-            format!("Recipe's receipt does not give {program} to the base package (owner: {owner:?})")
+            format!("Recipe's receipt gives {program} neither to the base nor to its own package (owner: {owner:?})")
         })?;
         ensure!(
             entry.sha256.as_deref() == Some(sha.as_str()),
-            "Recipe's receipt records {program} in the base with SHA-256 {:?}; the new base's is {sha}",
+            "Recipe's receipt records {program} with SHA-256 {:?}; the new base's is {sha}",
             entry.sha256
         );
     }
