@@ -49,7 +49,8 @@
 //!    stays; the catalog program runs, or the base-move check (`recupdate after-update`) lists
 //!    it; that check ran for this serial and lists no other package, and `recipe --system
 //!    installed` shows the same findings (so the old release's receipt reads) and lists the
-//!    system's own programs as packages, with the app of the mode; removing and
+//!    system's own programs as packages, with the app of the mode; the whole default set of
+//!    this release is there; removing and
 //!    installing the catalog program again succeeds and, on mutable, leaves the receipt in the
 //!    current schema; the `/etc/profile` line and the `/home` file are
 //!    there; the init system reports nothing failed; the login screen works (`login.sh`); a
@@ -780,6 +781,9 @@ fn update_from(
         ensure!(&got == sha, "/{program} on the updated system has SHA-256 {got}; the new base's has {sha}");
     }
     let receipt = guest_receipt(console, &channel, &uploads)?;
+    // A program that is new in the default set comes with the update when another one needs it.
+    let absent: Vec<&String> = variant.contract.desktop.recipes.iter().filter(|name| !receipt.packages.contains_key(*name)).collect();
+    ensure!(absent.is_empty(), "the updated system lacks {absent:?} of this release's default set, which a new install has");
     let base = receipt
         .packages
         .get(levitate_recipe::system::BASE_PACKAGE)
