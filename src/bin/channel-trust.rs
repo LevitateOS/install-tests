@@ -266,7 +266,7 @@ fn manifest(server: &Server, os: &str, serial: u64, channel: Option<(i64, i64)>,
     let mut m = json!({
         "schema": 1,
         "os": os,
-        "version": format!("1.{serial}"),
+        "version": format!("1.{serial}.0"),
         "serial": serial,
         "date": rfc3339(now())[..10].to_owned(),
         "base": archive(server, "base"),
@@ -902,7 +902,7 @@ fn says(m: &Machine, computer: &str, channel: &str) -> Result<Value> {
 
 /// The record of an update to release 4 that has begun.
 fn begun(m: &Machine, step: &str) -> Result<()> {
-    let record = json!({"schema": 1, "version": "1.1", "serial": 4, "folder": m.dir.join("cache/4"), "step": step, "reinstall": false});
+    let record = json!({"schema": 1, "version": "1.4.0", "serial": 4, "folder": m.dir.join("cache/4"), "step": step, "reinstall": false});
     fs::write(m.dir.join("state/applying.json"), serde_json::to_vec(&record)?)?;
     Ok(())
 }
