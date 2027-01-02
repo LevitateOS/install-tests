@@ -2,7 +2,8 @@
 //!
 //! No VM: the OCI layout tar must match its recorded manifest digest, load in
 //! Podman to that digest, and run the container system the AcornOS contract
-//! describes (os-release, recmcp, Recipe, the acorn account). A second container, made as
+//! describes (os-release, recmcp, Recipe, the acorn account). Another has a disk that fills up, and repairs
+//! it. A third, made as
 //! docs/ai-accounts.md section 15 says, runs the probes of agent-mark without systemd.
 
 use super::agent_mark::{WITHOUT_SYSTEMD, build_doors, judge};
@@ -148,6 +149,49 @@ fn probe_recmcp(container: &str) -> Result<usize> {
     let _ = child.kill();
     let _ = child.wait();
     result
+}
+
+/// A command in the container is what it is on any base image: process 1, as root, in `/`, with its own exit status.
+fn probe_base(image: &str) -> Result<()> {
+    let script = "test $$ = 1 && test $(id -u) = 0 && test \"$(pwd)\" = / && echo | awk '{ print \"works\" }' && wget -qO /dev/null https://github.com && exit 7";
+    let output = Command::new("podman")
+        .args(["run", "--rm", image, "sh", "-c", script])
+        .stdin(Stdio::null())
+        .output()
+        .context("running a command in the AcornOCI container")?;
+    ensure!(
+        output.status.code() == Some(7) && output.stdout == b"works\n",
+        "a command does not run as on a base image ({}):\n{}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+/// A disk fills up, and the agent program in the container is started without anybody and repairs it. The agent is a
+/// stand-in, and so is `recmcp events`, which tells of real disks alone and looks once a minute.
+fn probe_repair(image: &str, run_dir: &Path) -> Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+    const AGENT: &str = "#!/bin/sh\ngrep -q 'disk at /data' && test $(id -u) = 0 && : > /data/app.log && echo emptied\n";
+    const EVENTS: &str = "#!/bin/sh\nuntil [ $(df /data | awk 'END { print $5 + 0 }') -ge 90 ]; do sleep 1; done\n\
+        echo '{\"event\":\"disk_nearly_full\",\"at\":1,\"data\":{\"mount\":\"/data\",\"percent\":95,\"size_bytes\":1,\"free_bytes\":1}}'\nsleep 600\n";
+    let name = format!("acornoci-repair-{}", std::process::id());
+    let _guard = RemoveContainer(name.clone());
+    let fill = "head -c 19m /dev/zero > /data/app.log; sleep 600";
+    podman(&["create", "--name", &name, "--tmpfs", "/data:size=20m", image, "sh", "-c", fill], "making the container whose disk fills up")?;
+    for (file, text, to) in [("repair-agent", AGENT, "usr/local/bin/claude"), ("repair-events", EVENTS, "usr/bin/recmcp")] {
+        let from = run_dir.join(file);
+        fs::write(&from, text)?;
+        fs::set_permissions(&from, fs::Permissions::from_mode(0o755))?;
+        podman(&["cp", &from.to_string_lossy(), &format!("{name}:/{to}")], "copying a stand-in")?;
+    }
+    podman(&["start", &name], "starting the container whose disk fills up")?;
+    std::thread::sleep(Duration::from_secs(10));
+    let log = Command::new("podman").args(["logs", &name]).stdin(Stdio::null()).output().context("reading the log of the repair")?;
+    let log = String::from_utf8_lossy(&log.stderr).into_owned();
+    let done = log.lines().find(|line| line.starts_with("recagent: claude is done. The disk at /data is 0% full"));
+    done.map(str::to_owned).with_context(|| format!("the container did not repair its full disk:\n{log}"))
 }
 
 /// recagent in a container that can make marks: the report of agent-mark's script, judged.
@@ -321,25 +365,29 @@ pub(super) fn run(h: &Harness, input: &ContainerRun, run_dir: &Path) -> Result<S
             "exec",
             "-u",
             "acorn",
+            "-e",
+            "HOME=/var/home/acorn",
             &name,
             "sh",
             "-c",
-            "id -un; test -w /work && echo work-writable; test -w /var/home/acorn && echo home-writable",
+            "id -un; test -w /var/home/acorn && echo home-writable; recipe install jq >/dev/null && ~/.local/share/recipe/profile/bin/jq --version",
         ],
         "checking the acorn account in the container",
     )?;
     let lines: Vec<&str> = account.lines().map(str::trim).collect();
     ensure!(
-        lines.contains(&"acorn") && lines.contains(&"work-writable") && lines.contains(&"home-writable"),
-        "the acorn account or its writable folders are wrong:\n{account}"
+        lines.contains(&"acorn") && lines.contains(&"home-writable") && lines.iter().any(|line| line.starts_with("jq-")),
+        "the acorn account, its home or a program it installs is wrong:\n{account}"
     );
 
+    probe_base(&loaded)?;
+    let repair = probe_repair(&loaded, run_dir)?;
     let tool_count = probe_recmcp(&name)?;
     let recagent = probe_recagent(&variant.repo_root, &loaded, run_dir)?;
     let evidence = format!(
         "AcornOCI {} manifest {digest} (tar SHA-256 {}), loaded by {podman_version} with the same digest; \
          /etc/os-release is NAME={} ID={} VERSION_ID={}, the image carries recipe and recmcp, \
-         acorn can write /work and /var/home/acorn, and recmcp answers initialize and tools/list ({tool_count} tools); recagent: {recagent}",
+         BusyBox and HTTPS work, the command is process 1 and keeps its exit status, acorn installs jq, {repair}, and recmcp answers initialize and tools/list ({tool_count} tools); recagent: {recagent}",
         identity.os_version,
         crate::release_cache::sha256_file(tar)?,
         distro_builder::container::NAME,
